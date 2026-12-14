@@ -73,6 +73,8 @@ When `PACKLD_CODE=auto` (default), after the native linker produces an executabl
 
 If the compressed image does not achieve at least 4 KiB net file savings (including stub overhead), or if the image uses Control Flow Guard (`GUARD_CF`), Authenticode signatures, CLR/.NET headers, overlays, or runtime relocations/`IRELATIVE` targeting `.text`, packld leaves the native binary untouched.
 
+ELF executables with a dynamic preinitialization array keep native code. The dynamic loader can run these callbacks before the executable entry point. This includes the initializer for pre-link data records. Data and DWARF compression remain available.
+
 ## Configuration
 
 | Variable | Default | Meaning |

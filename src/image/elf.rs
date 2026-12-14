@@ -142,6 +142,9 @@ pub fn pack(bytes: &[u8], codec: Codec) -> Result<Option<(Vec<u8>, CodeStats)>> 
                 break;
             }
             match tag as u32 {
+                // The dynamic loader can call these functions before e_entry.
+                // Keep their native code available, including data initializers.
+                DT_PREINIT_ARRAY | DT_PREINIT_ARRAYSZ if val != 0 => return Ok(None),
                 DT_RELA => rela_vaddr = val,
                 DT_RELASZ => rela_sz = val,
                 DT_JMPREL => jmprel_vaddr = val,

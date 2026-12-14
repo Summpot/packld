@@ -34,7 +34,8 @@ fn run(cmd: &mut Command) -> Output {
     let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
-        "{cmd:?}\n{}\n{}",
+        "{cmd:?} exited with {}\n{}\n{}",
+        output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
