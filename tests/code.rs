@@ -127,15 +127,18 @@ fn main() {
     }
     println!("sum={} drops={}", sum, DROPS.load(Ordering::SeqCst));
 }
+
+#[test]
+fn threaded_program() {
+    main();
+}
 "#,
     )
     .unwrap();
 
     let native = tmp.path().join("native.exe");
-    let zstd = tmp.path().join("zstd.exe");
-    let misa1 = tmp.path().join("misa1.exe");
-
-    let build = |out: &Path, code: &str, algo: &str, jobs: &str, lto: bool| {
+    let packed = tmp.path().join("packed.exe");
+    let build = |out: &Path, code: &str, algo: &str, jobs: &str, lto: bool, harness: bool| {
         let mut cmd = Command::new("rustc");
         cmd.arg(&src)
             .args([
@@ -154,48 +157,71 @@ fn main() {
         if lto {
             cmd.arg("-Clto=thin");
         }
+        if harness {
+            cmd.arg("--test");
+        }
         let status = cmd.status().unwrap();
         assert!(status.success(), "rustc failed for {}", out.display());
     };
 
-    build(&native, "off", "zstd", "1", false);
-    build(&zstd, "auto", "zstd", "1", true);
-    let zstd_1_bytes = fs::read(&zstd).unwrap();
-    build(&zstd, "auto", "zstd", "4", true);
-    let zstd_4_bytes = fs::read(&zstd).unwrap();
-    build(&misa1, "auto", "misa77", "2", false);
-
-    assert_wx(&native, false);
-    assert_wx(&zstd, true);
-    assert_wx(&misa1, true);
-
-    let native_len = fs::metadata(&native).unwrap().len();
-    let zstd_len = zstd_1_bytes.len() as u64;
-    let misa_len = fs::metadata(&misa1).unwrap().len();
-    assert!(
-        zstd_len < native_len - 8192,
-        "expected zstd ({zstd_len}) to shrink well below native ({native_len})"
-    );
-    assert!(
-        misa_len < native_len - 16384,
-        "expected misa77 ({misa_len}) to shrink well below native ({native_len})"
-    );
-
-    // Determinism across 1 vs 4 worker threads
-    assert_eq!(
-        zstd_1_bytes, zstd_4_bytes,
-        "zstd output must be byte-identical across 1 and 4 jobs"
-    );
-
-    let run = |p: &Path| {
-        let out = Command::new(p).output().unwrap();
+    let run = |p: &Path, harness: bool| {
+        let mut cmd = Command::new(p);
+        if harness {
+            cmd.args(["--nocapture", "--test-threads=1"]);
+        }
+        let out = cmd.output().unwrap();
         assert!(out.status.success(), "{} failed: {:?}", p.display(), out);
-        String::from_utf8(out.stdout).unwrap()
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if harness {
+            assert!(stdout.contains("sum=2128 drops=4"), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+        } else {
+            assert_eq!(stdout.trim(), "sum=2128 drops=4");
+        }
     };
-    let expected = run(&native);
-    assert_eq!(expected.trim(), "sum=2128 drops=4");
-    assert_eq!(run(&zstd), expected);
-    assert_eq!(run(&misa1), expected);
+
+    for (algo, lto, minimum) in [("zstd", true, 8192), ("misa77", false, 16384)] {
+        // Compare like-for-like compiler settings. On a 64 KiB-aligned ELF a
+        // small program may lack a whole page of net savings. Require an exact
+        // fallback there and test the same code with the larger libtest driver.
+        for harness in [false, true] {
+            build(&native, "off", algo, "1", lto, harness);
+            build(&packed, "auto", algo, "1", lto, harness);
+            let first = fs::read(&packed).unwrap();
+            build(&packed, "auto", algo, "4", lto, harness);
+            let second = fs::read(&packed).unwrap();
+            assert_eq!(
+                blake3::hash(&first),
+                blake3::hash(&second),
+                "{algo} worker count"
+            );
+
+            assert_wx(&native, false);
+            assert_wx(&packed, true);
+            run(&native, harness);
+            run(&packed, harness);
+            let original = fs::read(&native).unwrap();
+            if !harness && original.len() == first.len() {
+                use object::{Object, ObjectSegment};
+                let file = object::File::parse(original.as_slice()).unwrap();
+                assert_eq!(file.format(), object::BinaryFormat::Elf);
+                assert!(file.segments().any(|s| s.align() == 65536));
+                assert_eq!(
+                    blake3::hash(&first),
+                    blake3::hash(&original),
+                    "{algo} fallback"
+                );
+                continue;
+            }
+            assert!(
+                first.len() + minimum < original.len(),
+                "expected {algo} ({}) to shrink well below native ({})",
+                first.len(),
+                original.len()
+            );
+            break;
+        }
+    }
 }
 
 #[test]
