@@ -1,0 +1,662 @@
+use crate::config::{Config, Data, DebugFormat, Flavor};
+use crate::pack::Policy;
+use std::{
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug)]
+pub struct Input {
+    pub index: usize,
+    pub separate_name: bool,
+    pub path: PathBuf,
+    pub prefix: String,
+}
+
+pub struct Plan {
+    pub inputs: Vec<Input>,
+    pub output: PathBuf,
+    pub policy: Policy,
+    pub flavor: Flavor,
+    pub mingw: bool,
+    pub arm: bool,
+    pub query: bool,
+    pub plugin: bool,
+    pub implicit_output: bool,
+}
+
+fn msvc_option(s: &str) -> Option<String> {
+    s.strip_prefix(['-', '/']).map(str::to_ascii_lowercase)
+}
+
+fn raw_backend(name: &str) -> bool {
+    matches!(
+        name,
+        "ld" | "ld.bfd" | "ld.gold" | "ld.lld" | "ld.packld" | "rust-lld" | "lld" | "mold"
+    ) || name.ends_with("-ld")
+        || name.ends_with("-ld.lld")
+}
+
+fn stem(path: &OsStr) -> String {
+    let name = Path::new(path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
+pub fn infer(argv0: &OsStr, args: &[OsString], config: &Config) -> Flavor {
+    if let Some(flavor) = config.flavor {
+        return flavor;
+    }
+    let backend = config.real.as_deref().map(stem).unwrap_or_default();
+    if matches!(backend.as_str(), "lld-link" | "link") {
+        return Flavor::Msvc;
+    }
+    if args.iter().filter_map(|s| s.to_str()).any(|s| {
+        msvc_option(s).is_some_and(|k| {
+            [
+                "out:",
+                "libpath:",
+                "machine:",
+                "defaultlib:",
+                "pdb:",
+                "subsystem:",
+                "implib:",
+            ]
+            .iter()
+            .any(|p| k.starts_with(p))
+                || matches!(k.as_str(), "nologo" | "dll" | "debug" | "lib" | "ltcg")
+        })
+    }) || args.windows(2).any(|w| w[0] == "-flavor" && w[1] == "link")
+    {
+        return Flavor::Msvc;
+    }
+    if raw_backend(&backend) || raw_backend(&stem(argv0)) {
+        return Flavor::Ld;
+    }
+    if !backend.is_empty() {
+        return Flavor::Cc;
+    }
+    if args.iter().filter_map(|s| s.to_str()).any(|s| {
+        matches!(
+            s,
+            "-m" | "-dynamic-linker"
+                | "--dynamic-linker"
+                | "-plugin"
+                | "--start-group"
+                | "-flavor"
+                | "--as-needed"
+        ) || s.starts_with("--hash-style=")
+            || s.starts_with("-plugin-opt=")
+            || s.starts_with("--build-id")
+    }) {
+        return Flavor::Ld;
+    }
+    if cfg!(all(windows, target_env = "msvc"))
+        && !args.iter().filter_map(|s| s.to_str()).any(|s| {
+            s == "-o"
+                || s.starts_with("-Wl,")
+                || s.starts_with("-f")
+                || s.starts_with("-L")
+                || s.starts_with("-m")
+        })
+    {
+        return Flavor::Msvc;
+    }
+    Flavor::Cc
+}
+
+/// A compiler driver passes each field of a -Wl list as one ld argument.
+/// Split lists containing library paths or inputs so each can be replaced
+/// independently while retaining its position inside groups and state changes.
+pub fn expand_linker_lists(args: Vec<OsString>) -> Vec<OsString> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(body) = arg.to_str().and_then(|arg| arg.strip_prefix("-Wl,"))
+            && body.contains(',')
+            && body.split(',').any(|s| {
+                s.starts_with("-L")
+                    || s.starts_with("-l")
+                    || s.starts_with("--library")
+                    || input_path(OsStr::new(s))
+            })
+        {
+            expanded.extend(body.split(',').map(|s| OsString::from(format!("-Wl,{s}"))));
+        } else {
+            expanded.push(arg);
+        }
+    }
+    expanded
+}
+
+fn operand(arg: &OsStr) -> &OsStr {
+    arg.to_str()
+        .and_then(|s| s.strip_prefix("-Wl,"))
+        .filter(|s| !s.contains(','))
+        .map_or(arg, OsStr::new)
+}
+
+fn library_dirs(args: &[OsString], msvc: bool) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let Some(s) = operand(arg).to_str() else {
+            continue;
+        };
+        if msvc && msvc_option(s).is_some_and(|v| v.starts_with("libpath:")) {
+            paths.push(PathBuf::from(&s[9..]));
+        } else if !msvc && (s == "-L" || s == "--library-path") {
+            if let Some(next) = it.next() {
+                paths.push(operand(next).into());
+            }
+        } else if !msvc
+            && let Some(path) = s
+                .strip_prefix("-L")
+                .or_else(|| s.strip_prefix("--library-path="))
+        {
+            paths.push(path.into());
+        }
+    }
+    paths
+}
+
+fn resolve_library(dirs: &[PathBuf], lib: &str, only_static: bool, mingw: bool) -> Option<PathBuf> {
+    // The compiler may repeat these libraries during an archive rescan.
+    // Runtime helpers and CRT tables can be read before constructors execute.
+    if matches!(
+        lib,
+        "gcc"
+            | "gcc_s"
+            | "gcc_eh"
+            | "c"
+            | "c_nonshared"
+            | "m"
+            | "mvec"
+            | "pthread"
+            | "dl"
+            | "rt"
+            | "unwind"
+            | "stdc++"
+            | "c++"
+            | "c++abi"
+            | "atomic"
+            | "msvcrt"
+            | "ucrt"
+            | "mingw32"
+            | "mingwex"
+            | "winpthread"
+    ) || lib.starts_with("clang_rt.")
+    {
+        return None;
+    }
+    for dir in dirs {
+        if let Some(file) = lib.strip_prefix(':') {
+            let path = dir.join(file);
+            if path.is_file() {
+                return Some(path);
+            }
+            continue;
+        }
+        if !only_static {
+            let dynamic = if mingw {
+                vec![
+                    format!("lib{lib}.dll.a"),
+                    format!("{lib}.dll.a"),
+                    format!("{lib}.dll"),
+                    format!("lib{lib}.dll"),
+                ]
+            } else {
+                vec![format!("lib{lib}.so")]
+            };
+            if dynamic.iter().any(|name| dir.join(name).is_file()) {
+                return None;
+            }
+        }
+        let path = dir.join(format!("lib{lib}.a"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn input_path(arg: &OsStr) -> bool {
+    Path::new(arg)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ["o", "obj", "a", "lib", "rlib", "bc", "lo"]
+                .iter()
+                .any(|v| ext.eq_ignore_ascii_case(v))
+        })
+}
+
+fn target_hints(args: &[OsString], msvc: bool) -> (bool, bool) {
+    // A rustup sysroot often contains both the host and the target triple.
+    // Prefer the innermost triple, then let explicit machine settings win.
+    let mut arm = cfg!(target_arch = "aarch64");
+    let mut mingw = !msvc && cfg!(windows);
+    let mut explicit_arm = None;
+    let mut explicit_mingw = None;
+    for arg in args {
+        let s = arg.to_string_lossy().to_ascii_lowercase();
+        let a = s.rfind("aarch64-").max(s.rfind("arm64-"));
+        let x = s.rfind("x86_64-");
+        if a.is_some() || x.is_some() {
+            arm = a > x;
+        }
+        let w = s.rfind("-windows-").max(s.rfind("-mingw32"));
+        let l = s.rfind("-linux-");
+        if w.is_some() || l.is_some() {
+            mingw = w > l;
+        }
+        match s.as_str() {
+            "aarch64linux" | "elf_x86_64" | "arm64pe" | "i386pep" => {
+                explicit_arm = Some(matches!(s.as_str(), "aarch64linux" | "arm64pe"));
+                explicit_mingw = Some(matches!(s.as_str(), "arm64pe" | "i386pep"));
+            }
+            "/machine:arm64" | "-machine:arm64" => explicit_arm = Some(true),
+            "/machine:x64" | "-machine:x64" => explicit_arm = Some(false),
+            _ if s.starts_with("--target=") => {
+                explicit_arm = Some(arm);
+                explicit_mingw = Some(mingw);
+            }
+            _ => {}
+        }
+    }
+    (
+        explicit_arm.unwrap_or(arm),
+        !msvc && explicit_mingw.unwrap_or(mingw),
+    )
+}
+
+impl Plan {
+    pub fn parse(args: &[OsString], flavor: Flavor, config: &Config) -> Self {
+        let msvc = flavor == Flavor::Msvc;
+        let mut data = config.data;
+        let mut debug = if msvc { DebugFormat::Off } else { config.debug };
+        let mut query = args.is_empty();
+        let mut plugin = false;
+        let mut shared = false;
+        let (arm, mingw) = target_hints(args, msvc);
+        let mut output = PathBuf::from(if msvc { "" } else { "a.out" });
+        let mut custom = false;
+        let mut inputs = Vec::new();
+        let dirs = library_dirs(args, msvc);
+        let mut only_static = false;
+        let mut states = Vec::new();
+        let mut i = 0;
+        if mingw {
+            debug = DebugFormat::Off;
+        }
+        while i < args.len() {
+            let arg = if flavor == Flavor::Cc {
+                operand(&args[i])
+            } else {
+                args[i].as_os_str()
+            };
+            let forwarded = arg != args[i];
+            let s = arg.to_str().unwrap_or("");
+            let mut prefix = String::new();
+            let mut path = PathBuf::from(arg);
+            let mut consider = input_path(arg);
+            let mut separate_name = false;
+            if msvc {
+                if let Some(opt) = msvc_option(s) {
+                    if opt.starts_with("out:") {
+                        output = PathBuf::from(&s[5..]);
+                        consider = false;
+                    } else if opt.starts_with("wholearchive:") {
+                        prefix = s[..14].to_string();
+                        path = PathBuf::from(&s[14..]);
+                        consider = input_path(path.as_os_str());
+                    } else if opt.contains(':') || !path.is_file() {
+                        consider = false;
+                    }
+                    if matches!(opt.as_str(), "lib" | "?" | "help" | "dump") {
+                        query = true;
+                    }
+                    if opt == "dll" {
+                        shared = true;
+                    }
+                    if opt.starts_with("entry:")
+                        || opt == "nodefaultlib"
+                        || opt.starts_with("merge:")
+                        || opt.starts_with("align:")
+                        || opt.starts_with("order:")
+                        || opt == "noentry"
+                        || opt == "driver"
+                        || opt.starts_with("subsystem:native")
+                    {
+                        custom = true;
+                    }
+                }
+                if consider
+                    && !path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("lib"))
+                    && let Some(found) = dirs.iter().map(|d| d.join(&path)).find(|p| p.is_file())
+                {
+                    path = found;
+                }
+            } else {
+                if s.starts_with('-') {
+                    consider = false;
+                }
+                if s == "-o" || s == "--output" {
+                    if let Some(next) = args.get(i + 1) {
+                        output = operand(next).into();
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(out) = s
+                    .strip_prefix("--output=")
+                    .or_else(|| s.strip_prefix("-o").filter(|s| !s.is_empty()))
+                {
+                    output = out.into();
+                }
+                if matches!(
+                    s,
+                    "--version"
+                        | "--help"
+                        | "-dumpmachine"
+                        | "-dumpversion"
+                        | "-print-search-dirs"
+                        | "-###"
+                ) || flavor == Flavor::Cc
+                    && !forwarded
+                    && matches!(s, "-c" | "-E" | "-S" | "-M" | "-MM")
+                {
+                    query = true;
+                }
+                if matches!(
+                    s,
+                    "-Xlinker"
+                        | "-L"
+                        | "--library-path"
+                        | "-m"
+                        | "-B"
+                        | "-u"
+                        | "-z"
+                        | "--sysroot"
+                        | "--target"
+                        | "-target"
+                        | "--dynamic-linker"
+                        | "-dynamic-linker"
+                        | "-Map"
+                        | "-rpath"
+                        | "-rpath-link"
+                        | "-plugin"
+                        | "-plugin-opt"
+                        | "-flavor"
+                ) {
+                    if s == "-plugin" {
+                        plugin = true;
+                    }
+                    if s == "-Xlinker"
+                        && let Some(next) = args.get(i + 1).and_then(|x| x.to_str())
+                    {
+                        if matches!(next, "-r" | "--relocatable" | "-e" | "--entry" | "--script")
+                            || next.starts_with("-T")
+                            || next.starts_with("--entry=")
+                            || next.starts_with("--script=")
+                        {
+                            custom = true;
+                        }
+                        if matches!(next, "-shared" | "--shared" | "-dll") {
+                            shared = true;
+                        }
+                        if next.starts_with("--compress-debug-sections") {
+                            debug = DebugFormat::Off;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                for opt in s.strip_prefix("-Wl,").unwrap_or(s).split(',') {
+                    match opt {
+                        "-shared" | "--shared" | "-dll" => shared = true,
+                        "-static" | "--static" | "-Bstatic" | "-dn" => only_static = true,
+                        "-Bdynamic" | "-dy" => only_static = false,
+                        "--push-state" => states.push(only_static),
+                        "--pop-state" => {
+                            if let Some(state) = states.pop() {
+                                only_static = state;
+                            }
+                        }
+                        "-s" | "--strip-all" | "-S" | "--strip-debug" => debug = DebugFormat::Off,
+                        "-nostdlib" | "-nostartfiles" | "-e" | "--entry" | "-r"
+                        | "--relocatable" | "-Ur" | "--script" | "--oformat" => custom = true,
+                        _ if opt.starts_with("-T")
+                            || opt.starts_with("--script=")
+                            || opt.starts_with("--entry=")
+                            || opt.starts_with("--oformat=") =>
+                        {
+                            custom = true
+                        }
+                        _ if opt.starts_with("--compress-debug-sections") => {
+                            debug = DebugFormat::Off
+                        }
+                        _ if opt.starts_with("-flto") || opt.starts_with("-plugin-opt") => {
+                            plugin = true
+                        }
+                        _ => {}
+                    }
+                }
+                let lib = if matches!(s, "-l" | "--library") {
+                    separate_name = true;
+                    args.get(i + 1).and_then(|a| operand(a).to_str())
+                } else {
+                    s.strip_prefix("-l")
+                        .or_else(|| s.strip_prefix("--library="))
+                };
+                if let Some(lib) = lib.filter(|s| !s.is_empty())
+                    && let Some(found) = resolve_library(&dirs, lib, only_static, mingw)
+                {
+                    path = found;
+                    consider = input_path(path.as_os_str());
+                }
+            }
+            if consider && path.is_file() {
+                inputs.push(Input {
+                    index: i,
+                    separate_name,
+                    path,
+                    prefix,
+                });
+            }
+            i += 1 + usize::from(separate_name);
+        }
+        if custom {
+            data = Data::Off;
+        }
+        let implicit_output = msvc && output.as_os_str().is_empty();
+        if implicit_output {
+            let base = inputs
+                .iter()
+                .find_map(|i| {
+                    let ext = i.path.extension()?;
+                    (ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj"))
+                        .then(|| i.path.file_name())
+                        .flatten()
+                })
+                .unwrap_or_else(|| OsStr::new("a"));
+            output = Path::new(base).with_extension(if shared { "dll" } else { "exe" });
+        }
+        let policy = Policy {
+            codec: config.codec,
+            data,
+            debug,
+            shared,
+            min_bytes: config.min_bytes,
+            gnu: !msvc,
+            input_index: 0,
+            member_offset: 0,
+        };
+        Self {
+            inputs,
+            output,
+            policy,
+            flavor,
+            mingw,
+            arm,
+            query,
+            plugin,
+            implicit_output,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Codec;
+    use std::fs;
+
+    fn config() -> Config {
+        Config {
+            real: None,
+            flavor: None,
+            codec: Codec::Zstd(3),
+            data: Data::Auto,
+            debug: DebugFormat::Auto,
+            jobs: 1,
+            min_bytes: 4096,
+            trace: false,
+            deterministic: true,
+            disabled: false,
+        }
+    }
+
+    fn args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn target_architecture_and_flavor_follow_the_destination() {
+        let sysroot =
+            r"C:\rustup\stable-x86_64-pc-windows-msvc\lib\rustlib\aarch64-pc-windows-msvc\lib";
+        assert_eq!(target_hints(&args(&[sysroot]), true), (true, false));
+        assert_eq!(
+            target_hints(&args(&["/MACHINE:x64", sysroot]), true),
+            (false, false)
+        );
+        assert_eq!(
+            target_hints(&args(&["-m", "arm64pe", "x86_64-pc-linux-gnu"]), false),
+            (true, true)
+        );
+        assert_eq!(
+            target_hints(
+                &args(&[
+                    "--target=aarch64-unknown-linux-gnu",
+                    "x86_64-pc-windows-gnu"
+                ]),
+                false
+            ),
+            (true, false)
+        );
+        for (list, expected) in [
+            (&["-o", "app", "-Wl,--as-needed"][..], Flavor::Cc),
+            (&["-m", "elf_x86_64", "--as-needed"], Flavor::Ld),
+            (&["-flavor", "link", "/out:app.exe"], Flavor::Msvc),
+            (&["-flavor", "gnu", "-o", "elf"], Flavor::Ld),
+        ] {
+            assert_eq!(
+                infer(OsStr::new("packld"), &args(list), &config()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn preserve_library_search_and_push_pop_state() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "libboth.a",
+            "libboth.so",
+            "libboth.dll.a",
+            "libonly.a",
+            "libgcc.a",
+        ] {
+            fs::write(dir.path().join(name), []).unwrap();
+        }
+        let mut argv = args(&["-L"]);
+        argv.push(dir.path().into());
+        argv.extend(args(&[
+            "-lgcc",
+            "-lboth",
+            "-Wl,--push-state,-Bstatic",
+            "-l",
+            "both",
+            "-Wl,--pop-state",
+            "-lboth",
+            "--library=only",
+            "-l:libonly.a",
+            "-o",
+            "output.a",
+        ]));
+        let plan = Plan::parse(&argv, Flavor::Cc, &config());
+        assert_eq!(plan.output, Path::new("output.a"));
+        assert_eq!(plan.inputs.len(), 3);
+        assert_eq!(plan.inputs[0].index, 5);
+        assert!(plan.inputs[0].separate_name);
+        assert_eq!(plan.inputs[0].path, dir.path().join("libboth.a"));
+        assert!(!plan.inputs[1].separate_name);
+        assert_eq!(plan.inputs[2].path, dir.path().join("libonly.a"));
+    }
+
+    #[test]
+    fn compiler_forwarded_libraries_keep_their_group_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("libexample.a");
+        fs::write(&archive, []).unwrap();
+        let forwarded = format!(
+            "-Wl,--start-group,-L,{},-l,example,{},--end-group",
+            dir.path().display(),
+            archive.display()
+        );
+        let argv = expand_linker_lists(args(&["-Wl,-S", &forwarded]));
+        let plan = Plan::parse(&argv, Flavor::Cc, &config());
+        assert!(!plan.query);
+        assert_eq!(plan.inputs.len(), 2);
+        assert_eq!(plan.inputs[0].path, archive);
+        assert_eq!(plan.inputs[0].index, 4);
+        assert!(plan.inputs[0].separate_name);
+        assert_eq!(plan.inputs[1].path, archive);
+        assert_eq!(plan.inputs[1].index, 6);
+        assert_eq!(argv[7], "-Wl,--end-group");
+    }
+
+    #[test]
+    fn custom_entry_points_and_non_link_actions_do_not_get_a_runtime() {
+        for opt in [
+            "-nostdlib",
+            "-nostartfiles",
+            "-Wl,-e,start",
+            "-Wl,-T,layout.ld",
+            "-r",
+            "--relocatable",
+        ] {
+            let plan = Plan::parse(&args(&[opt]), Flavor::Cc, &config());
+            assert_eq!(plan.policy.data, Data::Off, "{opt}");
+        }
+        for opt in [
+            "/NODEFAULTLIB",
+            "/NOENTRY",
+            "/ENTRY:Start",
+            "/ALIGN:512",
+            "/MERGE:.data=.text",
+        ] {
+            let plan = Plan::parse(&args(&[opt]), Flavor::Msvc, &config());
+            assert_eq!(plan.policy.data, Data::Off, "{opt}");
+        }
+        assert!(Plan::parse(&args(&["-S"]), Flavor::Cc, &config()).query);
+        let strip = Plan::parse(&args(&["-S"]), Flavor::Ld, &config());
+        assert!(!strip.query);
+        assert_eq!(strip.policy.debug, DebugFormat::Off);
+    }
+}

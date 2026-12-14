@@ -1,0 +1,592 @@
+use object::{Object, ObjectSection, ObjectSegment, SegmentFlags, elf, pe};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const PACKLD: &str = env!("CARGO_BIN_EXE_packld");
+const MSVC: bool = cfg!(target_env = "msvc");
+
+fn program(cmd: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> Command {
+    let mut command = Command::new(cmd);
+    if MSVC && matches!(command.get_program().to_str(), Some("clang" | "clang++")) {
+        command.arg(format!("--target={}-pc-windows-msvc", env::consts::ARCH));
+    }
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().starts_with("PACKLD_") {
+            command.env_remove(key);
+        }
+    }
+    let mut paths = vec![Path::new(PACKLD).parent().unwrap().to_path_buf()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    command
+        .current_dir(cwd)
+        .env("PATH", env::join_paths(paths).unwrap());
+    if MSVC && let Some(tool) = find_msvc_tools::find_tool(env::consts::ARCH, "cl.exe") {
+        for (k, v) in tool.env() {
+            if k != "PATH" {
+                command.env(k, v);
+            }
+        }
+    }
+    command
+}
+
+fn run(cmd: &mut Command) -> Output {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd:?}\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn exe(root: &Path, name: &str) -> PathBuf {
+    root.join(format!("{name}{}", env::consts::EXE_SUFFIX))
+}
+
+fn source(file: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/c")
+        .join(file)
+}
+
+fn archive(root: &Path) -> PathBuf {
+    for name in ["asset", "unused", "tail"] {
+        run(program("clang", root)
+            .args(["-O2", "-ffunction-sections", "-fdata-sections", "-c"])
+            .arg(source(&format!("{name}.c")))
+            .arg("-o")
+            .arg(format!("{name}.o")));
+    }
+    let lib = root.join(if MSVC { "assets.lib" } else { "libassets.a" });
+    if MSVC {
+        run(program("llvm-lib", root).args(["/out:assets.lib", "asset.o", "unused.o", "tail.o"]));
+    } else {
+        run(program("ar", root).args(["rcs", "libassets.a", "asset.o", "unused.o", "tail.o"]));
+    }
+    lib
+}
+
+fn assert_native_format(bytes: &[u8]) {
+    let file = object::File::parse(bytes).unwrap();
+    let name = if cfg!(windows) {
+        ".pkld"
+    } else {
+        "packld_assets"
+    };
+    let packed = file.section_by_name(name).expect("missing compressed data");
+    assert!(packed.size() > 32);
+    for segment in file.segments() {
+        let wx = match segment.flags() {
+            SegmentFlags::Elf { p_flags } => p_flags & elf::PF_W != 0 && p_flags & elf::PF_X != 0,
+            SegmentFlags::Coff { characteristics } => {
+                characteristics & pe::IMAGE_SCN_MEM_WRITE != 0
+                    && characteristics & pe::IMAGE_SCN_MEM_EXECUTE != 0
+            }
+            _ => false,
+        };
+        assert!(!wx, "writable executable mapping");
+    }
+}
+
+fn cxx(root: &Path, output: &Path) -> Command {
+    let mut driver = program("clang++", root);
+    if !MSVC {
+        driver.arg("-pthread");
+    }
+    driver.arg("main.o");
+    if MSVC {
+        driver.arg("assets.lib");
+    } else {
+        driver.args(["-L.", "-lassets", "-Wl,--gc-sections"]);
+    }
+    driver.arg("-o").arg(output);
+    driver
+}
+
+#[test]
+fn unmodified_rust_static_and_native_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plain.rs");
+    let build = |name: &str| {
+        let mut cmd = program("rustc", root);
+        cmd.arg(&source)
+            .args(["--edition=2024", "-Copt-level=2", "-Cstrip=symbols", "-o"])
+            .arg(exe(root, name));
+        cmd
+    };
+    run(&mut build("native"));
+    let native = exe(root, "native");
+    let expected = run(&mut program(&native, root)).stdout;
+    assert_eq!(String::from_utf8_lossy(&expected).trim(), "524289 123");
+    for mode in ["default", "marked", "disabled", "threshold"] {
+        let mut cmd = build(mode);
+        cmd.arg(format!("-Clinker={PACKLD}"))
+            .env("PACKLD_TRACE", "1");
+        match mode {
+            "marked" => {
+                cmd.env("PACKLD_DATA", "marked");
+            }
+            "disabled" => {
+                cmd.env("PACKLD_DISABLE", "1")
+                    .env("PACKLD_ALGORITHM", "invalid");
+            }
+            "threshold" => {
+                cmd.env("PACKLD_MIN_BYTES", "1048576");
+            }
+            _ => {}
+        }
+        let link = run(&mut cmd);
+        let log = String::from_utf8_lossy(&link.stderr);
+        let output = exe(root, mode);
+        let bytes = fs::read(&output).unwrap();
+        if mode == "default" {
+            assert!(log.contains("assets=1 "), "{log}");
+            assert_native_format(&bytes);
+            assert!(bytes.len() as u64 + 300_000 < native.metadata().unwrap().len());
+        } else {
+            assert!(log.contains("assets=0 "), "{log}");
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            for name in [".pkld", "packld_assets"] {
+                assert!(file.section_by_name(name).is_none());
+            }
+        }
+        assert_eq!(run(&mut program(&output, root)).stdout, expected);
+    }
+}
+
+#[test]
+fn fuse_ld_static_archive_cpp_and_reproducibility() {
+    let dir = tempfile::Builder::new()
+        .prefix("C++ archive ")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    let lib = archive(root);
+    let original = fs::read(&lib).unwrap();
+    run(program("clang++", root)
+        .args(["-std=c++17", "-O2", "-c"])
+        .arg(source("main.cpp"))
+        .args(["-o", "main.o"]));
+    let native = exe(root, "native");
+    run(&mut cxx(root, &native));
+    let expected = run(&mut program(&native, root)).stdout;
+    assert_eq!(
+        String::from_utf8_lossy(&expected).replace('\r', ""),
+        "threads\ndestructor\n"
+    );
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::symlink(PACKLD, root.join("ld.packld")).unwrap();
+    for codec in ["zstd", "misa77"] {
+        let output = exe(root, codec);
+        let mut baseline = None;
+        for workers in ["1", "4"] {
+            let mut cmd = cxx(root, &output);
+            cmd.env("PACKLD_JOBS", workers)
+                .env("PACKLD_ALGORITHM", codec)
+                .env("PACKLD_DATA", "marked")
+                .env("PACKLD_TRACE", "1");
+            if MSVC {
+                cmd.arg("-fuse-ld=packld");
+            } else if cfg!(target_os = "linux") && workers == "4" {
+                cmd.arg(format!("-B{}/", root.display()))
+                    .arg("-fuse-ld=packld");
+            } else {
+                cmd.arg(format!("-fuse-ld={PACKLD}"))
+                    .env("PACKLD_FLAVOR", "ld");
+            }
+            let log = run(&mut cmd);
+            let messages = String::from_utf8_lossy(&log.stderr);
+            assert!(
+                messages.contains("assets=1 ")
+                    && messages.contains("members=")
+                    && !messages.contains("members=0 "),
+                "{messages}"
+            );
+            let bytes = fs::read(&output).unwrap();
+            assert_native_format(&bytes);
+            assert!((bytes.len() as u64) + 1_000_000 < native.metadata().unwrap().len());
+            let hash = blake3::hash(&bytes);
+            assert_eq!(*baseline.get_or_insert(hash), hash);
+        }
+        assert_eq!(run(&mut program(&output, root)).stdout, expected);
+    }
+    assert_eq!(
+        blake3::hash(&fs::read(&lib).unwrap()),
+        blake3::hash(&original)
+    );
+    assert!(!fs::read_dir(root).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".packld-")
+    }));
+}
+
+#[cfg(target_env = "msvc")]
+#[test]
+fn repeated_debug_links_and_large_utf16_response() {
+    let dir = tempfile::Builder::new()
+        .prefix("link test ")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    let lib = archive(root);
+    run(program("clang", root)
+        .args(["-c", "-g"])
+        .arg(source("plugin.c"))
+        .args(["-o", "plugin.o"]));
+    let search = (0..700)
+        .map(|i| format!("/LIBPATH:\"directory with spaces number {i}\"\n"))
+        .collect::<String>();
+    assert!(search.len() > 24000);
+    rsp(&root.join("paths.rsp"), &search);
+    let sysroot = run(program("rustc", root).args(["--print", "sysroot"]));
+    let host = format!("{}-pc-windows-msvc", env::consts::ARCH);
+    let lld = Path::new(std::str::from_utf8(&sysroot.stdout).unwrap().trim())
+        .join("lib/rustlib")
+        .join(host)
+        .join("bin/rust-lld.exe");
+    for (name, backend) in [("application", None), ("application-lld", Some(&lld))] {
+        let output = exe(root, name);
+        let pdb = output.with_extension("pdb");
+        let mut hash = None;
+        for jobs in ["1", "4"] {
+            let mut link = rust_link(root, &output, &lib, "plugin.o");
+            link.arg("-Cdebuginfo=2")
+                .arg("-Clink-arg=@paths.rsp")
+                .env("PACKLD_JOBS", jobs);
+            if let Some(program) = backend {
+                link.env("PACKLD_REAL_LINKER", program);
+            }
+            run(&mut link);
+            let bytes = fs::read(&output).unwrap();
+            assert_native_format(&bytes);
+            assert_eq!(
+                *hash.get_or_insert_with(|| blake3::hash(&bytes)),
+                blake3::hash(&bytes)
+            );
+            assert!(pdb.metadata().unwrap().len() > 1024);
+        }
+        run(&mut program(&output, root));
+        let before = blake3::hash(&fs::read(&pdb).unwrap());
+        let bad = program(PACKLD, root)
+            .args([
+                "/nologo",
+                "/debug",
+                "/out:broken.exe",
+                &format!("/pdb:{name}.pdb"),
+                "missing.obj",
+            ])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        assert_eq!(before, blake3::hash(&fs::read(&pdb).unwrap()));
+    }
+}
+
+#[test]
+fn thin_archive_keeps_relative_members_and_lazy_extraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    archive(root);
+    fs::create_dir(root.join("nested")).unwrap();
+    let name = if MSVC {
+        "nested/thin.lib"
+    } else {
+        "nested/libthin.a"
+    };
+    run(program("llvm-ar", root).args(["crsT", name, "asset.o", "unused.o", "tail.o"]));
+    let lib = root.join(name);
+    let original = fs::read(&lib).unwrap();
+    assert!(original.starts_with(b"!<thin>\n"));
+    let asset = fs::read(root.join("asset.o")).unwrap();
+    run(program("clang", root)
+        .arg("-c")
+        .arg(source("plugin.c"))
+        .args(["-o", "plugin.o"]));
+    let output = exe(root, "from_thin");
+    let mut cmd = rust_link(root, &output, &lib, "plugin.o");
+    if MSVC {
+        cmd.env("PACKLD_REAL_LINKER", "lld-link");
+    }
+    let log = run(cmd.env("PACKLD_TRACE", "1").env("PACKLD_DATA", "marked"));
+    let trace = String::from_utf8_lossy(&log.stderr);
+    assert!(trace.contains("assets=1 "), "{trace}");
+    assert_native_format(&fs::read(&output).unwrap());
+    assert_eq!(
+        String::from_utf8_lossy(&run(&mut program(&output, root)).stdout).trim(),
+        "ffi-lto"
+    );
+    assert_eq!(fs::read(lib).unwrap(), original);
+    assert_eq!(fs::read(root.join("asset.o")).unwrap(), asset);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn elf_dwarf_and_user_supplied_linker_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let members = (0..1800)
+        .map(|i| format!("int member_{i};\n"))
+        .collect::<String>();
+    fs::write(
+        root.join("types.c"),
+        format!(
+            "struct Record {{ {members} }} value;\nint main(void) {{ return value.member_1799; }}\n"
+        ),
+    )
+    .unwrap();
+    run(program("clang", root).args(["-g", "-c", "types.c", "-o", "types.o"]));
+    let original = fs::read(root.join("types.o")).unwrap();
+    for format in ["zlib", "zstd", "off"] {
+        let mut cmd = program(PACKLD, root);
+        cmd.args(["types.o", "-o", "types"])
+            .env("PACKLD_TRACE", "1");
+        if format == "off" {
+            cmd.env("PACKLD_DEBUG", "zstd")
+                .arg("-Wl,--compress-debug-sections=none");
+        } else {
+            cmd.env("PACKLD_DEBUG", format);
+        }
+        let log = run(&mut cmd);
+        let log = String::from_utf8_lossy(&log.stderr);
+        assert_eq!(log.contains("dwarf=0 "), format == "off", "{log}");
+        let binary = fs::read(root.join("types")).unwrap();
+        let file = object::File::parse(binary.as_slice()).unwrap();
+        let info = file.section_by_name(".debug_info").unwrap();
+        let object::SectionFlags::Elf { sh_flags } = info.flags() else {
+            panic!("expected ELF")
+        };
+        assert_eq!(
+            sh_flags & u64::from(elf::SHF_COMPRESSED) != 0,
+            format != "off"
+        );
+        if format != "off" {
+            let tag = u32::from_le_bytes(info.data().unwrap()[..4].try_into().unwrap());
+            assert_eq!(
+                tag,
+                if format == "zstd" {
+                    elf::ELFCOMPRESS_ZSTD
+                } else {
+                    elf::ELFCOMPRESS_ZLIB
+                }
+            );
+        }
+        let dump = run(program("readelf", root).args(["--debug-dump=info", "types"]));
+        assert!(String::from_utf8_lossy(&dump.stdout).contains("member_1799"));
+        run(&mut program(root.join("types"), root));
+    }
+    assert_eq!(fs::read(root.join("types.o")).unwrap(), original);
+}
+
+fn rust_link(root: &Path, output: &Path, lib: &Path, plugin: &str) -> Command {
+    let mut cmd = program("rustc", root);
+    let mut linker = OsString::from("-Clinker=");
+    linker.push(PACKLD);
+    let mut library = OsString::from("-Clink-arg=");
+    library.push(lib);
+    cmd.arg(source("plugin.rs"))
+        .args(["--edition=2024", "-Copt-level=2"])
+        .arg(linker)
+        .arg(format!("-Clink-arg={plugin}"))
+        .arg(library)
+        .arg("-o")
+        .arg(output);
+    cmd
+}
+
+fn rust_lld(root: &Path, cmd: &mut Command) {
+    let sysroot = run(program("rustc", root).args(["--print", "sysroot"]));
+    let info = run(program("rustc", root).arg("-vV"));
+    let info = std::str::from_utf8(&info.stdout).unwrap();
+    let host = info
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    let bin = Path::new(std::str::from_utf8(&sysroot.stdout).unwrap().trim())
+        .join("lib/rustlib")
+        .join(host)
+        .join("bin/gcc-ld");
+    let lld = exe(&bin, if MSVC { "lld-link" } else { "ld.lld" });
+    if MSVC {
+        if lld.is_file() {
+            cmd.env("PACKLD_REAL_LINKER", lld);
+        }
+    } else {
+        cmd.env("PACKLD_REAL_LINKER", "clang")
+            .arg("-Clink-arg=-fuse-ld=lld");
+        if lld.is_file() {
+            let mut path = OsString::from("-Clink-arg=-B");
+            path.push(bin);
+            cmd.arg(path);
+        }
+    }
+}
+
+#[test]
+fn rust_c_ffi_and_plugin_lto() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lib = archive(root);
+    for (plugin, archived) in [(false, false), (true, false), (false, true)] {
+        let output = exe(root, &format!("ffi-{plugin}-{archived}"));
+        let mut cc = program("clang", root);
+        if plugin || archived {
+            cc.arg("-flto=thin");
+        }
+        run(cc
+            .arg("-O2")
+            .arg("-c")
+            .arg(source("plugin.c"))
+            .args(["-o", "plugin.o"]));
+        let input = if !archived {
+            "plugin.o"
+        } else if MSVC {
+            run(program("llvm-lib", root).args(["/out:plugin.lib", "plugin.o"]));
+            "plugin.lib"
+        } else {
+            run(program("llvm-ar", root).args(["rcs", "libplugin.a", "plugin.o"]));
+            "libplugin.a"
+        };
+        let mut cmd = rust_link(root, &output, &lib, input);
+        if plugin {
+            cmd.arg("-Clinker-plugin-lto");
+        }
+        if plugin || archived {
+            rust_lld(root, &mut cmd);
+        }
+        cmd.env("PACKLD_TRACE", "1");
+        let link = run(&mut cmd);
+        if plugin || archived {
+            assert!(String::from_utf8_lossy(&link.stderr).contains("bitcode=true"));
+        }
+        let first = fs::read(&output).unwrap();
+        assert_native_format(&first);
+        run(cmd.env("PACKLD_JOBS", "1"));
+        assert_eq!(
+            blake3::hash(&first),
+            blake3::hash(&fs::read(&output).unwrap())
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run(&mut program(&output, root)).stdout).trim(),
+            "ffi-lto"
+        );
+    }
+}
+
+fn rsp(path: &Path, content: &str) {
+    let bytes = if MSVC {
+        std::iter::once(0xfeffu16)
+            .chain(content.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    } else {
+        content.as_bytes().to_vec()
+    };
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn mutable_data_marked_only_levels_and_nested_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(program("clang", root)
+        .args(["-O2", "-c"])
+        .arg(source("state.c"))
+        .args(["-o", "mutable data.o"]));
+    rsp(&root.join("data.rsp"), "\"mutable data.o\"");
+    rsp(&root.join("nested.rsp"), "@data.rsp");
+    let input = fs::read(root.join("mutable data.o")).unwrap();
+    for (codec, level, mode, count) in [
+        ("zstd", "-7", "marked", 1),
+        ("zstd", "22", "auto", 2),
+        ("zstd", "3", "off", 0),
+        ("misa77", "1", "marked", 1),
+        ("misa77", "2", "auto", 2),
+        ("misa77", "3", "auto", 2),
+        ("misa77", "4", "auto", 2),
+        ("misa77", "5", "auto", 2),
+    ] {
+        let output = exe(root, &format!("catalog-{codec}-{level}"));
+        let mut cmd = program("rustc", root);
+        cmd.arg(source("state.rs"))
+            .args(["--edition=2024", "-Copt-level=1", "-Clink-arg=@nested.rsp"])
+            .arg(format!("-Clinker={PACKLD}"))
+            .arg("-o")
+            .arg(&output)
+            .env("PACKLD_TRACE", "1")
+            .env("PACKLD_DEBUG", "off")
+            .env("PACKLD_ALGORITHM", codec)
+            .env("PACKLD_LEVEL", level)
+            .env("PACKLD_DATA", mode);
+        let log = run(&mut cmd);
+        let log = String::from_utf8_lossy(&log.stderr);
+        assert!(
+            log.contains(&format!("assets={count} ")),
+            "{codec} {level} {mode}\n{log}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run(&mut program(&output, root)).stdout).trim(),
+            "read-write"
+        );
+        if count > 0 {
+            assert_native_format(&fs::read(&output).unwrap());
+        }
+    }
+    assert_eq!(fs::read(root.join("mutable data.o")).unwrap(), input);
+}
+
+#[test]
+fn response_files_and_failed_links() {
+    let dir = tempfile::Builder::new()
+        .prefix("link input ")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    let lib = archive(root);
+    let output = exe(root, "bad link");
+    let native = if MSVC { "lld-link" } else { "cc" };
+    let content = if MSVC {
+        format!(
+            "/NOLOGO /OUT:\"{}\" /SUBSYSTEM:CONSOLE \"{}\" missing.obj",
+            output.display(),
+            lib.display()
+        )
+    } else {
+        format!(
+            "-o \"{}\" \"{}\" missing.o",
+            output.display(),
+            lib.display()
+        )
+    };
+    rsp(&root.join("inputs.rsp"), &content);
+    let actual = program(PACKLD, root)
+        .arg("@inputs.rsp")
+        .env("PACKLD_REAL_LINKER", native)
+        .env("PACKLD_TRACE", "1")
+        .output()
+        .unwrap();
+    let reference = program(native, root).arg("@inputs.rsp").output().unwrap();
+    assert!(!actual.status.success());
+    assert_eq!(actual.status.code(), reference.status.code());
+    let stderr = String::from_utf8_lossy(&actual.stderr);
+    assert!(
+        stderr.contains("assets=1") && stderr.contains("missing.o"),
+        "{stderr}"
+    );
+    assert!(!output.exists());
+    assert!(!fs::read_dir(root).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".packld-")
+    }));
+}

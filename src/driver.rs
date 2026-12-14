@@ -1,0 +1,516 @@
+use crate::{
+    args::{self, Input, Plan},
+    config::{Codec, Config, Data, DebugFormat, Flavor},
+    pack::{self, Stats},
+    response,
+};
+use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+    sync::OnceLock,
+    time::Instant,
+};
+use tempfile::TempDir;
+
+fn program_in_path(exe: &str) -> bool {
+    env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(exe).is_file()))
+}
+
+fn backend(plan: &Plan, config: &Config, bitcode: bool) -> Command {
+    if plan.flavor == Flavor::Msvc {
+        let arch = if plan.arm { "aarch64" } else { "x86_64" };
+        let tool = find_msvc_tools::find_tool(arch, "link.exe");
+        if config.real.is_none()
+            && !bitcode
+            && let Some(msvc) = &tool
+        {
+            return msvc.to_command();
+        }
+        let mut cmd = Command::new(
+            config
+                .real
+                .as_deref()
+                .unwrap_or_else(|| OsStr::new("lld-link")),
+        );
+        if let Some(msvc) = tool {
+            for (key, value) in msvc.env() {
+                if config.real.is_some() && key == "LIB" && env::var_os("LIB").is_some() {
+                    continue;
+                }
+                cmd.env(key, value);
+            }
+        }
+        return cmd;
+    }
+    if let Some(real) = &config.real {
+        if cfg!(windows) && real == "ld.lld" {
+            return Command::new("ld.lld.exe");
+        }
+        return Command::new(real);
+    }
+    match plan.flavor {
+        Flavor::Ld if plan.mingw || bitcode => {
+            Command::new(format!("ld.lld{}", env::consts::EXE_SUFFIX))
+        }
+        Flavor::Ld => Command::new("ld"),
+        Flavor::Cc if plan.mingw => {
+            let arch = if plan.arm { "aarch64" } else { "x86_64" };
+            let gcc = format!("{arch}-w64-mingw32-gcc{}", env::consts::EXE_SUFFIX);
+            if program_in_path(&gcc) {
+                Command::new(gcc)
+            } else if program_in_path(&format!("gcc{}", env::consts::EXE_SUFFIX)) {
+                Command::new("gcc")
+            } else {
+                let mut cmd = Command::new("clang");
+                cmd.arg(format!("--target={arch}-w64-windows-gnu"));
+                cmd
+            }
+        }
+        Flavor::Cc if bitcode => {
+            let mut cmd = Command::new("clang");
+            cmd.arg("-fuse-ld=lld");
+            cmd
+        }
+        _ => Command::new("cc"),
+    }
+}
+
+fn linker_arg(flavor: Flavor, option: &str) -> OsString {
+    if flavor == Flavor::Cc {
+        format!("-Wl,{option}").into()
+    } else {
+        option.into()
+    }
+}
+
+fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats) {
+    let has = |option: &str| {
+        args.iter()
+            .filter_map(|s| s.to_str())
+            .filter_map(|s| s.strip_prefix(['/', '-']))
+            .any(|s| {
+                s.split(':')
+                    .next()
+                    .is_some_and(|key| key.eq_ignore_ascii_case(option))
+            })
+    };
+    let mut extra = Vec::new();
+    for name in &stats.keep {
+        extra.push(linker_arg(plan.flavor, &format!("--undefined={name}")));
+    }
+    if plan.mingw && plan.policy.shared && stats.assets > 0 {
+        let mut hidden = vec!["packld_decode_v1"];
+        if matches!(plan.policy.codec, Codec::Zstd(_)) {
+            hidden.extend(
+                include_str!("../runtime/zstd_namespace.h")
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("#define ")?.split_whitespace().nth(1)),
+            );
+        }
+        hidden.extend(stats.keep.iter().map(String::as_str));
+        for name in hidden {
+            extra.push(linker_arg(
+                plan.flavor,
+                &format!("--exclude-symbols={name}"),
+            ));
+        }
+    }
+    if config.deterministic {
+        if plan.flavor == Flavor::Msvc {
+            if !has("brepro") && !has("brepro-") && !has("timestamp") {
+                extra.push(OsString::from("/Brepro"));
+            }
+            if !has("incremental") {
+                extra.push(OsString::from("/INCREMENTAL:NO"));
+            }
+            if !has("pdbaltpath") && has("debug") {
+                extra.push(OsString::from("/PDBALTPATH:%_PDB%"));
+            }
+        } else if plan.mingw
+            && !args
+                .iter()
+                .any(|a| a.to_string_lossy().contains("insert-timestamp"))
+        {
+            extra.push(linker_arg(plan.flavor, "--no-insert-timestamp"));
+        }
+    }
+    if !plan.mingw
+        && plan.flavor != Flavor::Msvc
+        && plan.policy.debug != DebugFormat::Off
+        && (stats.dwarf > 0 || plan.policy.debug != DebugFormat::Auto)
+    {
+        let format = if plan.policy.debug == DebugFormat::Zstd {
+            "zstd"
+        } else {
+            "zlib"
+        };
+        extra.push(linker_arg(
+            plan.flavor,
+            &format!("--compress-debug-sections={format}"),
+        ));
+    }
+    args.extend(extra);
+}
+
+struct Prepared {
+    replacement: Option<OsString>,
+    stats: Stats,
+    bitcode: bool,
+    target: Option<pack::Target>,
+}
+
+struct Staging<'a> {
+    output: &'a Path,
+    dir: OnceLock<Result<TempDir>>,
+}
+
+impl Staging<'_> {
+    fn path(&self) -> Result<&Path> {
+        self.dir
+            .get_or_init(|| workspace(self.output))
+            .as_ref()
+            .map(TempDir::path)
+            .map_err(|err| anyhow::anyhow!("{err:#}"))
+    }
+}
+
+fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -> Result<Prepared> {
+    let path = &input.path;
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let stable_path = config.deterministic && plan.flavor == Flavor::Msvc && rustc_temporary(path);
+    let mut skip = plan.policy.debug == DebugFormat::Off
+        && (plan.policy.data == Data::Off || len < plan.policy.min_bytes as u64)
+        || len < 4096;
+    let mut buf = Vec::new();
+    if skip && !stable_path {
+        let mut magic = [0; 20];
+        let count = file.read(&mut magic)?;
+        let bytes = &magic[..count];
+        if bytes.starts_with(b"!<thin>\n") {
+            buf.extend_from_slice(bytes);
+        } else {
+            let bitcode = if bytes.starts_with(b"!<arch>\n") {
+                pack::contains_bitcode(&object::read::ReadCache::new(file))
+            } else {
+                pack::is_bitcode(bytes)
+            };
+            return Ok(Prepared {
+                replacement: None,
+                stats: Stats::default(),
+                bitcode,
+                target: pack::Target::detect(bytes),
+            });
+        }
+    }
+    buf.try_reserve_exact(usize::try_from(len)?.saturating_sub(buf.len()))?;
+    file.read_to_end(&mut buf)?;
+    let thin = buf.starts_with(b"!<thin>\n");
+    if thin
+        && (plan.policy.debug != DebugFormat::Off || plan.policy.data != Data::Off)
+        && let Some(archive) = pack::materialize_thin(&buf, path)?
+    {
+        buf = archive;
+        skip = false;
+    }
+    let policy = pack::Policy {
+        input_index: input.index,
+        ..plan.policy
+    };
+    let mut result = Prepared {
+        bitcode: pack::contains_bitcode(buf.as_slice()),
+        target: pack::Target::detect(&buf),
+        replacement: None,
+        stats: Stats::default(),
+    };
+    // Flush each transformed input on its own worker. A large link should not
+    // have to retain every rewritten archive in memory until the last finishes.
+    if !skip && let Some(change) = pack::transform(&buf, &policy)? {
+        result.stats = change.stats;
+        result.replacement = Some(stage_input(staging.path()?, input, &change.bytes)?);
+    } else if stable_path && !thin {
+        result.replacement = Some(stage_input(staging.path()?, input, &buf)?);
+    }
+    Ok(result)
+}
+
+fn workspace(output: &Path) -> Result<TempDir> {
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let hash = blake3::hash(output.as_os_str().as_encoded_bytes()).to_hex();
+    let name = format!(".packld-{}", &hash[..20]);
+    // PDBs and LTO may record absolute input paths. Reserve a stable path
+    // atomically. Never share, trust or remove a pre-existing directory.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&name).rand_bytes(0);
+    match builder.tempdir_in(parent) {
+        Ok(dir) => Ok(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => tempfile::Builder::new()
+            .prefix(&name)
+            .tempdir_in(parent)
+            .map_err(Into::into),
+        Err(err) => {
+            Err(err).with_context(|| format!("creating staging directory in {}", parent.display()))
+        }
+    }
+}
+
+fn stage_input(dir: &Path, input: &Input, bytes: &[u8]) -> Result<OsString> {
+    let folder = dir.join(input.index.to_string());
+    fs::create_dir(&folder)?;
+    let path = folder.join(input.path.file_name().context("input has no filename")?);
+    fs::write(&path, bytes)?;
+    let mut value = OsString::from(&input.prefix);
+    value.push(path);
+    Ok(value)
+}
+
+// MSVC reuses a PDB even with /INCREMENTAL:NO and /Brepro. Its incremented
+// CodeView age becomes part of the PE. Link into a fresh database of the same
+// basename and publish it intact, only after a successful link.
+struct DebugDatabase {
+    _dir: TempDir,
+    staged: PathBuf,
+    output: PathBuf,
+}
+
+impl DebugDatabase {
+    fn prepare(args: &mut Vec<OsString>, plan: &Plan) -> Result<Option<Self>> {
+        let mut enabled = false;
+        let mut pdb = None;
+        for (i, arg) in args.iter().enumerate() {
+            let Some(opt) = arg.to_str().and_then(|s| s.strip_prefix(['/', '-'])) else {
+                continue;
+            };
+            let key = opt.to_ascii_lowercase();
+            if key == "debug" || key.starts_with("debug:") {
+                enabled = key != "debug:none";
+            }
+            if matches!(
+                key.as_str(),
+                "incremental" | "incremental:yes" | "debug:fastlink"
+            ) {
+                return Ok(None);
+            }
+            if key.starts_with("pdb:") {
+                if key == "pdb:none" {
+                    return Ok(None);
+                }
+                pdb = Some((i, PathBuf::from(&opt[4..])));
+            }
+        }
+        if !enabled {
+            return Ok(None);
+        }
+        let (i, output) = pdb.unwrap_or_else(|| (args.len(), plan.output.with_extension("pdb")));
+        let dir = workspace(&output)?;
+        let staged = dir
+            .path()
+            .join(output.file_name().context("missing PDB name")?);
+        let mut flag = OsString::from("/PDB:");
+        flag.push(&staged);
+        if i == args.len() {
+            args.push(flag);
+        } else {
+            args[i] = flag;
+        }
+        Ok(Some(Self {
+            _dir: dir,
+            staged,
+            output,
+        }))
+    }
+
+    fn publish(self) -> Result<()> {
+        if self.staged.is_file() {
+            fs::rename(&self.staged, &self.output)
+                .with_context(|| format!("publishing {}", self.output.display()))?;
+        }
+        Ok(())
+    }
+}
+
+fn rustc_temporary(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+        .is_some_and(|dir| dir.len() == 11 && dir.starts_with("rustc"))
+}
+
+fn runtime(dir: &Path, plan: &Plan, stats: &Stats) -> Result<Vec<OsString>> {
+    let target = stats.target.context("missing runtime target")?;
+    ensure!(
+        target.windows() == (plan.mingw || plan.flavor == Flavor::Msvc),
+        "linker and input formats disagree. Check PACKLD_FLAVOR and the target toolchain"
+    );
+    let units = target.runtime(plan.policy.codec, plan.policy.shared);
+    let mut out = vec![];
+    for (name, unit) in ["packld-init.o", "packld-decode.o"].into_iter().zip(units) {
+        let path = dir.join(name);
+        fs::write(&path, unit)?;
+        out.push(path.into_os_string());
+    }
+    Ok(out)
+}
+
+pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
+    let start = Instant::now();
+    let config = Config::read()?;
+    ensure!(
+        env::var_os("_PACKLD_ACTIVE").is_none(),
+        "recursive linker invocation. Set PACKLD_REAL_LINKER to a native linker or driver"
+    );
+    let guess = args::infer(&argv0, &original, &config);
+    let mut args = if config.disabled {
+        original.clone()
+    } else {
+        response::expand(&original, guess == Flavor::Msvc)?
+    };
+    let flavor = args::infer(&argv0, &args, &config);
+    if flavor == Flavor::Cc && !config.disabled {
+        args = args::expand_linker_lists(args);
+    }
+    let mut plan = Plan::parse(&args, flavor, &config);
+    let mut stats = Stats::default();
+    let mut bitcode = false;
+    let staging = Staging {
+        output: &plan.output,
+        dir: OnceLock::new(),
+    };
+    let mut pdb = None;
+    if !config.disabled && !plan.query {
+        if !plan.inputs.is_empty() {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(config.jobs)
+                .build()?;
+            let prepared = pool.install(|| {
+                plan.inputs
+                    .par_iter()
+                    .map(|input| {
+                        prepare(input, &plan, &config, &staging)
+                            .with_context(|| format!("preparing {}", input.path.display()))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            let detected = prepared.iter().find_map(|p| p.target);
+            let mut redundant_names = Vec::new();
+            for (input, prepared) in plan.inputs.iter().zip(prepared) {
+                bitcode |= prepared.bitcode;
+                if let Some(replacement) = prepared.replacement {
+                    stats.merge(prepared.stats)?;
+                    args[input.index] = replacement;
+                    if input.separate_name {
+                        redundant_names.push(input.index + 1);
+                    }
+                }
+            }
+            for index in redundant_names.into_iter().rev() {
+                args.remove(index);
+            }
+            if let Some(target) = stats.target.or(detected) {
+                plan.arm = target.arm();
+                if plan.flavor != Flavor::Msvc {
+                    plan.mingw = target.windows();
+                }
+            }
+            if stats.assets > 0 {
+                let dir = staging.path()?;
+                if plan.implicit_output {
+                    let mut output = OsString::from("/OUT:");
+                    output.push(&plan.output);
+                    args.push(output);
+                }
+                let index = plan.inputs[0].index + usize::from(flavor == Flavor::Msvc);
+                args.splice(index..index, runtime(dir, &plan, &stats)?);
+            }
+        }
+        options(&mut args, &config, &plan, &stats);
+        if config.deterministic && flavor == Flavor::Msvc {
+            pdb = DebugDatabase::prepare(&mut args, &plan)?;
+        }
+    } else {
+        if config.disabled && !plan.query {
+            for input in &plan.inputs {
+                let mut magic = [0; 20];
+                if let Ok(mut file) = fs::File::open(&input.path)
+                    && file.read_exact(&mut magic).is_ok()
+                {
+                    bitcode |= pack::is_bitcode(&magic);
+                    if let Some(target) = pack::Target::detect(&magic) {
+                        plan.arm = target.arm();
+                        plan.mingw = plan.flavor != Flavor::Msvc && target.windows();
+                        break;
+                    }
+                }
+            }
+        }
+        args = original;
+    }
+    let mut cmd = backend(&plan, &config, bitcode);
+    let generic_lld = cmd
+        .get_program()
+        .to_str()
+        .and_then(|s| Path::new(s).file_stem())
+        .and_then(OsStr::to_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("lld") || t.eq_ignore_ascii_case("rust-lld"));
+    // The generic LLD driver chooses its command-line grammar before expanding
+    // response files. Keep the dispatch arguments on the actual command line.
+    if args.first().is_some_and(|v| v == "-flavor") && args.len() >= 2 {
+        if generic_lld {
+            cmd.args(&args[..2]);
+        }
+        args.drain(..2);
+    } else if generic_lld {
+        cmd.arg("-flavor").arg(if flavor == Flavor::Msvc {
+            "link"
+        } else {
+            "gnu"
+        });
+    }
+    cmd.env("_PACKLD_ACTIVE", "1");
+    if response::needs_file(&args) {
+        response::attach(
+            &mut cmd,
+            &args,
+            plan.flavor == Flavor::Msvc,
+            staging.path()?,
+        )?;
+    } else {
+        cmd.args(&args);
+    }
+    if config.trace {
+        eprintln!(
+            "packld: backend={:?} flavor={:?} codec={:?} jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} bitcode={} prelink_ms={:.3}",
+            cmd.get_program(),
+            plan.flavor,
+            plan.policy.codec,
+            config.jobs,
+            plan.inputs.len(),
+            stats.members,
+            stats.assets,
+            stats.dwarf,
+            stats.raw,
+            stats.packed,
+            bitcode || plan.plugin,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("starting {:?} (PACKLD_REAL_LINKER)", cmd.get_program()))?;
+    if status.success()
+        && let Some(database) = pdb
+    {
+        database.publish()?;
+    }
+    Ok(status)
+}

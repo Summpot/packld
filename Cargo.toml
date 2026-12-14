@@ -1,0 +1,31 @@
+[package]
+name = "packld"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Pre-link data and debug section compression for ELF and COFF toolchains"
+include = [
+    "/src/**", "/runtime/**", "/tests/**", "/benchmarks/**",
+    "/Cargo.toml", "/Cargo.lock", "/build.rs", "/tools/package.py",
+    "/README.md", "/THIRD_PARTY_NOTICES.txt", "/.github/workflows/test.yml",
+]
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+find-msvc-tools = "0.1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+misa77 = { version = "=0.1.2", default-features = false, features = ["std", "compress", "forbid-unsafe"] }
+object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "archive", "std", "unaligned"] }
+rayon = "1.11"
+tempfile = "3"
+zstd = { version = "0.13", default-features = false }
+zstd-sys = { version = "=2.1.2", default-features = false, features = ["vendored"] }
+
+[dev-dependencies]
+libloading = "0.8.9"
+object = { version = "0.38.1", default-features = false, features = ["pe"] }
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

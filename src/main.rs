@@ -1,0 +1,49 @@
+#![forbid(unsafe_code)]
+mod args;
+mod codec;
+mod config;
+mod driver;
+mod pack;
+mod response;
+
+use std::{env, process};
+
+fn main() {
+    let mut args = env::args_os();
+    let argv0 = args.next().unwrap_or_default();
+    let args: Vec<_> = args.collect();
+    if args.len() == 1 && args[0] == "--packld-help" {
+        println!(
+            "packld {}\nUsage: packld [native linker arguments]\n\
+            PACKLD_REAL_LINKER=program   PACKLD_FLAVOR=auto|cc|ld|msvc\n\
+            PACKLD_ALGORITHM=zstd|misa77 PACKLD_LEVEL=number PACKLD_JOBS=number\n\
+            PACKLD_DATA=auto|marked|off  PACKLD_MIN_BYTES=131072\n\
+            PACKLD_DEBUG=auto|zlib|zstd|off PACKLD_DETERMINISTIC=1\n\
+            PACKLD_TRACE=1 PACKLD_DISABLE=1",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
+    if args.len() == 1 && args[0] == "--packld-version" {
+        println!("packld {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    match driver::run(argv0, args) {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                process::exit(code);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                process::exit(128 + status.signal().unwrap_or(1));
+            }
+            #[cfg(not(unix))]
+            process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("packld: {error:#}");
+            process::exit(1);
+        }
+    }
+}

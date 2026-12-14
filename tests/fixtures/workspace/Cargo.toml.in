@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["app", "assets", "macros", "bridge"]
+
+[profile.thin]
+inherits = "release"
+lto = "thin"
+panic = "unwind"
+
+[profile.fat]
+inherits = "release"
+lto = "fat"
+panic = "unwind"
