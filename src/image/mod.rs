@@ -88,6 +88,14 @@ pub fn pack_image(path: &Path, codec: Codec, jobs: usize) -> Result<Option<CodeS
     let mut tmp = NamedTempFile::new_in(parent)
         .with_context(|| format!("creating temp image in {}", parent.display()))?;
     std::io::Write::write_all(&mut tmp, &out)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Preserve the native linker's access bits, including its umask.
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
     tmp.persist(path)
         .map_err(|e| e.error)
         .with_context(|| format!("replacing {}", path.display()))?;

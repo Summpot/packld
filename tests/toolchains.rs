@@ -147,6 +147,12 @@ fn unmodified_rust_static_and_native_fallback() {
         let log = String::from_utf8_lossy(&link.stderr);
         let output = exe(root, mode);
         let bytes = fs::read(&output).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let access = |file: &Path| file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(access(&output), access(&native), "{mode}");
+        }
         if mode == "default" {
             assert!(log.contains("assets=1 "), "{log}");
             assert_native_format(&bytes);

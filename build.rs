@@ -61,6 +61,10 @@ fn compile_unit(
         ])
         .arg(tc.zstd)
         .args(extra_flags);
+    if arch == "aarch64" {
+        // Freestanding objects have no compiler runtime for outlined atomics.
+        cc.arg("-mno-outline-atomics");
+    }
     if os == "linux" {
         cc.args(["-fPIC", "-fvisibility=hidden"]);
         cc.arg(if arch == "aarch64" {
