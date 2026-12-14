@@ -1,73 +1,30 @@
-# 构建、体积与启动基准
+# Benchmarks
 
-[原始样本和工具版本](results/windows-x86_64.json) 来自 Windows 11 x86_64、Intel Core Ultra 9 285H、Rust 1.100.0 MSVC、packld 0.1.0 和 UPX 5.3.1。packld 使用 8 个工作线程。时间单位均为毫秒，体积仅统计可执行文件。
+## Reproduce
 
-## 内嵌 8 MiB 文本目录
-
-| 方式 | 文件字节数 | 占原生体积 | 构建 P50 | 构建 P95 | 启动 P50 | 启动 P95 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 原生 | 8,523,264 | 100.00% | 354.0 | 443.1 | 13.23 | 17.95 |
-| packld Zstd 3 | 752,640 | 8.83% | 435.6 | 679.3 | 20.41 | 25.68 |
-| packld misa77 1 | 1,938,944 | 22.75% | 388.6 | 497.2 | 19.61 | 25.69 |
-| UPX 6 | 1,440,768 | 16.90% | 854.9 | 906.0 | 26.15 | 34.62 |
-
-Zstd 使文件缩小 91.17%，构建时间中位数约为 UPX 的 51%。首次输出较原生晚 7.18 ms，较 UPX 早 5.74 ms。misa77 的构建中位数低于 Zstd，文件更大。目录数据包含变化的编号、价格和路径，以及重复的键和值，压缩率受资源内容影响。
-
-## 无大型资源
-
-| 方式 | 文件字节数 | 占原生体积 | 构建 P50 | 构建 P95 | 启动 P50 | 启动 P95 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 原生 | 134,656 | 100.00% | 264.7 | 304.4 | 11.47 | 16.46 |
-| packld Zstd 3 | 134,656 | 100.00% | 302.8 | 351.2 | 11.63 | 15.47 |
-| packld misa77 1 | 134,656 | 100.00% | 313.4 | 419.4 | 11.67 | 18.11 |
-| UPX 6 | 66,560 | 49.43% | 322.7 | 357.3 | 12.49 | 19.08 |
-
-此样例没有合格的数据段，packld 不注入初始化代码，文件大小与原生相同。构建开销来自链接驱动、输入检查及可复现链接选项。UPX 可以压缩机器码，在此样例中得到最小文件。
-
-## 32 MiB 文本目录与并行度
-
-[单线程与 8 线程的原始样本](results/windows-x86_64-scaling.json) 采用同一台主机和同一版本的发布程序。该组每种方式预热构建 1 次，计时构建 9 次、启动 31 次。链接前耗时仅统计 packld 驱动在调用原生后端之前的工作。
-
-| 方式 | 文件字节数 | 占原生体积 | 链接前 P50 | 完整构建 P50 | 启动 P50 | 启动 P95 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 原生 | 33,689,088 | 100.00% | — | 597.4 | 12.90 | 19.94 |
-| Zstd 3，1 线程 | 2,508,288 | 7.45% | 81.145 | 672.0 | 36.95 | 46.84 |
-| Zstd 3，8 线程 | 2,508,288 | 7.45% | 35.540 | 641.9 | 36.78 | 58.29 |
-| misa77 1，1 线程 | 6,906,368 | 20.50% | 73.854 | 709.8 | 31.91 | 45.16 |
-| misa77 1，8 线程 | 6,906,368 | 20.50% | 42.105 | 668.9 | 33.94 | 48.00 |
-| UPX 6 | 5,534,208 | 16.43% | — | 2,392.5 | 62.43 | 70.14 |
-
-从 1 线程增加到 8 线程，Zstd 和 misa77 的链接前处理速度分别提高到 2.28 倍和 1.75 倍。完整构建还包括 rustc 和原生链接，耗时分别减少 4.48% 和 5.77%。相对 UPX，8 线程 Zstd 的完整构建耗时减少 73.17%。相对原生，它多花了约 44.5 ms 构建和 23.9 ms 启动。
-
-每种算法在两个线程配置下共构建 20 次，各自产出一个唯一的 EXE 哈希。相同算法下的启动时间差异反映测量波动，构建线程数不会改变运行时解压方式。
-
-## 测量方法
-
-- 各组构建都使用 [相同的 Rust 程序](probe.rs)，编译设置为 `-Copt-level=2 -Ccodegen-units=1 -Cstrip=symbols -Cpanic=unwind`。每种方式使用独立目录和相同的文件名。每次计时前移除上轮的 EXE 和 PDB。
-- 构建时间包括 rustc 编译和最终链接，UPX 还包括随后的 `upx -6`。资源生成、校验和计算、文件删除和 packld 自身的编译时间均不计入。
-- 启动计时从父进程创建子进程前开始，到收到子进程读取资源首尾并刷新标准输出的第一行为止。每次启动还会逐字节计算校验值，完整输出必须与原生运行一致。完整扫描发生在首次输出之后。结果反映系统文件缓存已经预热的进程启动延迟，不代表磁盘冷启动。
-- 8 MiB 目录和无大型资源两组中，每种方式各有 1 次预热构建、11 次计时构建、61 次计时启动。各组均按固定随机种子交错运行。P50 为中位数，P95 采用最近秩。JSON 中 `build_ms` 为毫秒，`start_us` 为微秒。
-- `distinct_binaries` 是含预热在内的全部构建中不同 EXE 的 SHA-256 数量。8 MiB 目录和无大型资源两组上，packld 的两种算法均为 1，原生和 UPX 各为 12。独立 PDB 不计入此项。
-
-## 复现
-
-在仓库根目录运行，需要 Python 3.10+、Rust 和 UPX。
+Use Python 3.10+, a release build of `packld`, and `upx` on `PATH` (or `--upx`).
 
 ```sh
-cargo build --release --locked
-python benchmarks/bench.py --builds 11 --starts 61 --jobs 8 --output target/benchmark.json
+cargo build --locked --offline --release
+python benchmarks/bench.py --case both --jobs 8 --builds 7 --starts 31 --output benchmarks/results/windows-x86_64.json
 ```
 
-使用发布包时，通过 `--packld` 指定解压出的可执行文件。可用 `--upx` 指定 UPX 路径。下面的命令对本地资源测量，不改写输入文件。
+## Workloads
 
-```sh
-python benchmarks/bench.py --case assets --input path/to/catalog.bin --zstd 3 --misa77 1 --upx-level 6
-```
+- **plain**: Compiles `benchmarks/probe.rs` (pure code, no large static array) with `rustc -Copt-level=2 -Ccodegen-units=1 -Cstrip=symbols`.
+- **assets**: Compiles `benchmarks/probe.rs` with an 8 MiB generated JSON Lines static array in `.packld`.
 
-使用 `--compare-jobs` 可增加两组单线程构建。默认组使用 `--jobs` 指定的线程数，后缀 `-1t` 代表单线程。该模式为 packld 启用跟踪，在 rustc 转发链接器诊断时记录 `prelink_ms`。这一项从驱动启动计到调用原生后端之前，包括解析、读取、压缩和写出临时文件。它已经包含在完整构建耗时中。`identical_across_jobs` 比较同一算法两个线程配置下的全部 EXE 哈希。
+## Measured results (Windows 11 x86_64, rustc 1.100.0, UPX 5.3.1)
 
-```sh
-python benchmarks/bench.py --case assets --mib 32 --jobs 8 --compare-jobs --builds 9 --starts 31 --output target/scaling.json
-```
+| Workload | Variant | Size (bytes) | % Native | Build P50 | Start P50 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `plain` | `native` | 134,656 | 100.00% | 311.85 ms | 6.72 ms |
+| `plain` | `packld zstd 3` | 130,048 | 96.58% | 289.59 ms | 7.19 ms |
+| `plain` | `packld misa77 1` | 113,664 | 84.41% | 290.53 ms | 7.27 ms |
+| `plain` | `upx 6` | 66,560 | 49.43% | 285.94 ms | 8.26 ms |
+| `assets` (8 MiB) | `native` | 8,523,264 | 100.00% | 349.70 ms | 8.10 ms |
+| `assets` (8 MiB) | `packld zstd 3` | 736,768 | 8.64% | 361.45 ms | 13.52 ms |
+| `assets` (8 MiB) | `packld misa77 1` | 1,917,952 | 22.50% | 362.90 ms | 12.61 ms |
+| `assets` (8 MiB) | `upx 6` | 1,440,768 | 16.90% | 868.11 ms | 20.96 ms |
 
-压缩率、启动和构建成本均会随平台、工具链、系统缓存和数据分布变化。虚拟机和 Wine 运行结果仅用于功能验证。
+For larger pure-code executables where the ~36 KiB Zstandard stub is amortized (such as `packld.exe` itself), Zstandard achieves substantially higher compression (`2,230,272` bytes -> `1,191,424` bytes, `53.42%` of native).

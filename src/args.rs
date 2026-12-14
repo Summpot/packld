@@ -514,7 +514,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Codec;
+    use crate::config::{Code, Codec};
     use std::fs;
 
     fn config() -> Config {
@@ -522,6 +522,7 @@ mod tests {
             real: None,
             flavor: None,
             codec: Codec::Zstd(3),
+            code: Code::Auto,
             data: Data::Auto,
             debug: DebugFormat::Auto,
             jobs: 1,

@@ -35,3 +35,16 @@ int packld_decode_v1(unsigned char *out, size_t size, const unsigned char *src, 
     __builtin_memcpy(out + off, src + len - suffix, suffix);
     return 1;
 }
+
+int packld_decode_ws(
+    unsigned char *out,
+    size_t size,
+    const unsigned char *src,
+    size_t len,
+    void *ws,
+    size_t ws_len
+) {
+    (void)ws;
+    (void)ws_len;
+    return packld_decode_v1(out, size, src, len);
+}

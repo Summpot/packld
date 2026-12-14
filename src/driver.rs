@@ -1,6 +1,7 @@
 use crate::{
     args::{self, Input, Plan},
-    config::{Codec, Config, Data, DebugFormat, Flavor},
+    config::{Code, Codec, Config, Data, DebugFormat, Flavor},
+    image,
     pack::{self, Stats},
     response,
 };
@@ -507,10 +508,26 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
     let status = cmd
         .status()
         .with_context(|| format!("starting {:?} (PACKLD_REAL_LINKER)", cmd.get_program()))?;
-    if status.success()
-        && let Some(database) = pdb
-    {
-        database.publish()?;
+    if status.success() {
+        if let Some(database) = pdb {
+            database.publish()?;
+        }
+        if !config.disabled && !plan.query && !plan.policy.shared && config.code != Code::Off {
+            let img_start = Instant::now();
+            if let Some(code_stats) =
+                image::pack_image(&plan.output, plan.policy.codec, config.jobs)?
+                && config.trace
+            {
+                eprintln!(
+                    "packld: code_raw={} code_packed={} code_saved={} target={:?} image_ms={:.3}",
+                    code_stats.raw,
+                    code_stats.packed,
+                    code_stats.saved,
+                    code_stats.target,
+                    img_start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
     }
     Ok(status)
 }

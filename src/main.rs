@@ -3,6 +3,7 @@ mod args;
 mod codec;
 mod config;
 mod driver;
+mod image;
 mod pack;
 mod response;
 
@@ -17,9 +18,9 @@ fn main() {
             "packld {}\nUsage: packld [native linker arguments]\n\
             PACKLD_REAL_LINKER=program   PACKLD_FLAVOR=auto|cc|ld|msvc\n\
             PACKLD_ALGORITHM=zstd|misa77 PACKLD_LEVEL=number PACKLD_JOBS=number\n\
-            PACKLD_DATA=auto|marked|off  PACKLD_MIN_BYTES=131072\n\
-            PACKLD_DEBUG=auto|zlib|zstd|off PACKLD_DETERMINISTIC=1\n\
-            PACKLD_TRACE=1 PACKLD_DISABLE=1",
+            PACKLD_CODE=auto|off         PACKLD_DATA=auto|marked|off\n\
+            PACKLD_MIN_BYTES=131072      PACKLD_DEBUG=auto|zlib|zstd|off\n\
+            PACKLD_DETERMINISTIC=1       PACKLD_TRACE=1 PACKLD_DISABLE=1",
             env!("CARGO_PKG_VERSION")
         );
         return;

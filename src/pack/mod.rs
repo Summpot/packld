@@ -4,6 +4,10 @@ mod elf;
 
 use crate::config::{Codec, Data, DebugFormat};
 use anyhow::{Result, ensure};
+
+include!(concat!(env!("OUT_DIR"), "/ranges.rs"));
+const _: usize = BUNDLE_LEN;
+static TEMPLATES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.bin"));
 pub use archive::materialize as materialize_thin;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,29 +44,92 @@ impl Target {
     }
 
     pub fn runtime(self, codec: Codec, shared: bool) -> [&'static [u8]; 2] {
-        macro_rules! rt {
-            ($triple:literal, $init:literal) => {{
-                let init = include_bytes!(concat!(env!("OUT_DIR"), "/", $triple, "-", $init, ".o"));
-                let decoder: &[u8] = match codec {
-                    Codec::Zstd(_) => {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/", $triple, "-zstd.o"))
-                    }
-                    Codec::Misa77(_) => {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/", $triple, "-misa77.o"))
-                    }
-                };
-                [init, decoder]
-            }};
-        }
-        match self {
-            Self::WindowsX64 => rt!("x86_64-windows", "init"),
-            Self::WindowsArm64 => rt!("aarch64-windows", "init"),
-            Self::LinuxX64 if shared => rt!("x86_64-linux", "shared"),
-            Self::LinuxArm64 if shared => rt!("aarch64-linux", "shared"),
-            Self::LinuxX64 => rt!("x86_64-linux", "init"),
-            Self::LinuxArm64 => rt!("aarch64-linux", "init"),
+        let (init, zstd, misa77) = match self {
+            Self::WindowsX64 => (
+                X86_64_WINDOWS_INIT,
+                X86_64_WINDOWS_ZSTD,
+                X86_64_WINDOWS_MISA77,
+            ),
+            Self::WindowsArm64 => (
+                AARCH64_WINDOWS_INIT,
+                AARCH64_WINDOWS_ZSTD,
+                AARCH64_WINDOWS_MISA77,
+            ),
+            Self::LinuxX64 => (
+                if shared {
+                    X86_64_LINUX_SHARED
+                } else {
+                    X86_64_LINUX_INIT
+                },
+                X86_64_LINUX_ZSTD,
+                X86_64_LINUX_MISA77,
+            ),
+            Self::LinuxArm64 => (
+                if shared {
+                    AARCH64_LINUX_SHARED
+                } else {
+                    AARCH64_LINUX_INIT
+                },
+                AARCH64_LINUX_ZSTD,
+                AARCH64_LINUX_MISA77,
+            ),
+        };
+        let decoder = match codec {
+            Codec::Zstd(_) => zstd,
+            Codec::Misa77(_) => misa77,
+        };
+        [&TEMPLATES[init], &TEMPLATES[decoder]]
+    }
+
+    pub fn stub(self, codec: Codec) -> Stub {
+        let (range, cfg_offset, tls_offset) = match (self, codec) {
+            (Self::WindowsX64, Codec::Zstd(_)) => (
+                X86_64_WINDOWS_ZSTD_STUB,
+                X86_64_WINDOWS_ZSTD_STUB_CFG,
+                Some(X86_64_WINDOWS_ZSTD_STUB_TLS),
+            ),
+            (Self::WindowsX64, Codec::Misa77(_)) => (
+                X86_64_WINDOWS_MISA77_STUB,
+                X86_64_WINDOWS_MISA77_STUB_CFG,
+                Some(X86_64_WINDOWS_MISA77_STUB_TLS),
+            ),
+            (Self::WindowsArm64, Codec::Zstd(_)) => (
+                AARCH64_WINDOWS_ZSTD_STUB,
+                AARCH64_WINDOWS_ZSTD_STUB_CFG,
+                Some(AARCH64_WINDOWS_ZSTD_STUB_TLS),
+            ),
+            (Self::WindowsArm64, Codec::Misa77(_)) => (
+                AARCH64_WINDOWS_MISA77_STUB,
+                AARCH64_WINDOWS_MISA77_STUB_CFG,
+                Some(AARCH64_WINDOWS_MISA77_STUB_TLS),
+            ),
+            (Self::LinuxX64, Codec::Zstd(_)) => {
+                (X86_64_LINUX_ZSTD_STUB, X86_64_LINUX_ZSTD_STUB_CFG, None)
+            }
+            (Self::LinuxX64, Codec::Misa77(_)) => {
+                (X86_64_LINUX_MISA77_STUB, X86_64_LINUX_MISA77_STUB_CFG, None)
+            }
+            (Self::LinuxArm64, Codec::Zstd(_)) => {
+                (AARCH64_LINUX_ZSTD_STUB, AARCH64_LINUX_ZSTD_STUB_CFG, None)
+            }
+            (Self::LinuxArm64, Codec::Misa77(_)) => (
+                AARCH64_LINUX_MISA77_STUB,
+                AARCH64_LINUX_MISA77_STUB_CFG,
+                None,
+            ),
+        };
+        Stub {
+            bytes: &TEMPLATES[range],
+            cfg_offset,
+            tls_offset,
         }
     }
+}
+
+pub struct Stub {
+    pub bytes: &'static [u8],
+    pub cfg_offset: usize,
+    pub tls_offset: Option<usize>,
 }
 
 #[derive(Clone, Copy)]

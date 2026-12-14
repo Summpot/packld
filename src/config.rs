@@ -22,6 +22,12 @@ pub enum Data {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Code {
+    Auto,
+    Off,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DebugFormat {
     Auto,
     Zlib,
@@ -34,6 +40,7 @@ pub struct Config {
     pub real: Option<OsString>,
     pub flavor: Option<Flavor>,
     pub codec: Codec,
+    pub code: Code,
     pub data: Data,
     pub debug: DebugFormat,
     pub min_bytes: usize,
@@ -109,6 +116,7 @@ impl Config {
                 disabled,
                 trace,
                 codec: Codec::Zstd(3),
+                code: Code::Off,
                 data: Data::Off,
                 debug: DebugFormat::Off,
                 min_bytes: 131072,
@@ -121,6 +129,11 @@ impl Config {
             &algorithm,
             number("PACKLD_LEVEL", if algorithm == "zstd" { 3 } else { 1 })?,
         )?;
+        let code = match value("PACKLD_CODE", "auto")?.as_str() {
+            "auto" => Code::Auto,
+            "off" => Code::Off,
+            _ => bail!("PACKLD_CODE expects auto or off"),
+        };
         let data = match value("PACKLD_DATA", "auto")?.as_str() {
             "auto" => Data::Auto,
             "marked" => Data::Marked,
@@ -148,6 +161,7 @@ impl Config {
             real,
             flavor,
             codec,
+            code,
             data,
             debug,
             min_bytes,

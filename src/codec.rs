@@ -92,6 +92,34 @@ impl Codec {
         record.resize(total, 0);
         Ok(Some((record, tail_offset)))
     }
+
+    /// Compress an image section in fixed-size blocks using the active Rayon pool.
+    /// Produces the 8-byte `(u32 stored, u32 raw)` + 8-byte-padded block stream
+    /// expected by `pk_unpack_blocks`.
+    pub fn compress_blocks(self, input: &[u8], block_size: usize) -> Result<Vec<u8>> {
+        let parts = input
+            .par_chunks(block_size)
+            .map(|block| self.compress(block))
+            .collect::<Result<Vec<_>>>()?;
+        let total: usize = input
+            .chunks(block_size)
+            .zip(&parts)
+            .map(|(block, compressed)| 8 + block.len().min(compressed.len()).next_multiple_of(8))
+            .sum();
+        let mut out = Vec::with_capacity(total);
+        for (block, compressed) in input.chunks(block_size).zip(parts) {
+            let stored = if compressed.len() < block.len() {
+                &compressed[..]
+            } else {
+                block
+            };
+            out.extend_from_slice(&u32::try_from(stored.len())?.to_le_bytes());
+            out.extend_from_slice(&u32::try_from(block.len())?.to_le_bytes());
+            out.extend_from_slice(stored);
+            out.resize(out.len().next_multiple_of(8), 0);
+        }
+        Ok(out)
+    }
 }
 
 pub fn dwarf(

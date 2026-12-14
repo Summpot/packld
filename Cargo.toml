@@ -16,11 +16,14 @@ blake3 = "1"
 find-msvc-tools = "0.1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 misa77 = { version = "=0.1.2", default-features = false, features = ["std", "compress", "forbid-unsafe"] }
-object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "archive", "std", "unaligned"] }
+object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "pe", "archive", "std", "unaligned"] }
 rayon = "1.11"
 tempfile = "3"
 zstd = { version = "0.13", default-features = false }
 zstd-sys = { version = "=2.1.2", default-features = false, features = ["vendored"] }
+
+[build-dependencies]
+object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "std", "unaligned"] }
 
 [dev-dependencies]
 libloading = "0.8.9"

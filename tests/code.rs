@@ -1,0 +1,286 @@
+use object::{
+    LittleEndian as LE,
+    pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE},
+    read::pe::PeFile64,
+};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::TempDir;
+
+fn packld() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_packld"))
+}
+
+#[cfg(windows)]
+fn assert_wx(path: &Path, expect_packed: bool) {
+    let bytes = fs::read(path).unwrap();
+    let pe = PeFile64::parse(bytes.as_slice()).unwrap();
+    let mut has_pkstub = false;
+    let mut has_pkdata = false;
+    let mut has_pkmeta = false;
+    for sec in pe.section_table().iter() {
+        let name = String::from_utf8_lossy(sec.raw_name());
+        let chars = sec.characteristics.get(LE);
+        let rwx = (chars & IMAGE_SCN_MEM_WRITE) != 0 && (chars & IMAGE_SCN_MEM_EXECUTE) != 0;
+        assert!(
+            !rwx,
+            "{}: section {} is RWX ({:#x})",
+            path.display(),
+            name,
+            chars
+        );
+        if name.starts_with(".pkstub") {
+            has_pkstub = true;
+            assert!((chars & IMAGE_SCN_MEM_EXECUTE) != 0);
+            assert!((chars & IMAGE_SCN_MEM_WRITE) == 0);
+        }
+        if name.starts_with(".pkdata") {
+            has_pkdata = true;
+            assert!((chars & IMAGE_SCN_MEM_EXECUTE) == 0);
+            assert!((chars & IMAGE_SCN_MEM_WRITE) == 0);
+        }
+        if name.starts_with(".pkmeta") {
+            has_pkmeta = true;
+            assert!((chars & IMAGE_SCN_MEM_EXECUTE) == 0);
+            assert!((chars & IMAGE_SCN_MEM_WRITE) != 0);
+        }
+        if expect_packed && name.starts_with(".text") {
+            assert_eq!(sec.size_of_raw_data.get(LE), 0);
+            assert!((chars & IMAGE_SCN_MEM_EXECUTE) == 0);
+            assert!((chars & IMAGE_SCN_MEM_WRITE) != 0);
+        }
+    }
+    assert_eq!(has_pkstub, expect_packed);
+    assert_eq!(has_pkdata, expect_packed);
+    assert_eq!(has_pkmeta, expect_packed);
+}
+
+#[cfg(not(windows))]
+fn assert_wx(path: &Path, _expect_packed: bool) {
+    use object::{
+        LittleEndian as LE,
+        elf::{PF_W, PF_X, PT_LOAD},
+        read::elf::{ElfFile64, ProgramHeader},
+    };
+    let bytes = fs::read(path).unwrap();
+    let elf = ElfFile64::<LE>::parse(bytes.as_slice()).unwrap();
+    for ph in elf.elf_program_headers() {
+        if ph.p_type(LE) == PT_LOAD {
+            let flags = ph.p_flags(LE);
+            assert!(
+                (flags & PF_W) == 0 || (flags & PF_X) == 0,
+                "{}: PT_LOAD is RWX ({:#x})",
+                path.display(),
+                flags
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_code_rust_threads_tls_unwind_and_lto_compress_with_wx() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("threads.rs");
+    fs::write(
+        &src,
+        r#"
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+thread_local! {
+    static TLS_VAL: Cell<u64> = const { Cell::new(17) };
+}
+
+struct DropCounter;
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+fn main() {
+    let mut handles = Vec::new();
+    for i in 0..4u64 {
+        handles.push(thread::spawn(move || {
+            TLS_VAL.with(|c| c.set(c.get() + i * 10));
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = DropCounter;
+                if i % 2 == 1 {
+                    panic!("unwind test {}", i);
+                }
+                TLS_VAL.with(|c| c.get())
+            }));
+            res.unwrap_or_else(|_| TLS_VAL.with(|c| c.get() + 1000))
+        }));
+    }
+    let mut sum = 0u64;
+    for h in handles {
+        sum += h.join().unwrap();
+    }
+    println!("sum={} drops={}", sum, DROPS.load(Ordering::SeqCst));
+}
+"#,
+    )
+    .unwrap();
+
+    let native = tmp.path().join("native.exe");
+    let zstd = tmp.path().join("zstd.exe");
+    let misa1 = tmp.path().join("misa1.exe");
+
+    let build = |out: &Path, code: &str, algo: &str, jobs: &str, lto: bool| {
+        let mut cmd = Command::new("rustc");
+        cmd.arg(&src)
+            .args([
+                "--edition=2024",
+                "-Copt-level=2",
+                "-Ccodegen-units=1",
+                "-Cstrip=symbols",
+                "-Cpanic=unwind",
+            ])
+            .arg(format!("-Clinker={}", packld().display()))
+            .arg("-o")
+            .arg(out)
+            .env("PACKLD_CODE", code)
+            .env("PACKLD_ALGORITHM", algo)
+            .env("PACKLD_JOBS", jobs);
+        if lto {
+            cmd.arg("-Clto=thin");
+        }
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "rustc failed for {}", out.display());
+    };
+
+    build(&native, "off", "zstd", "1", false);
+    build(&zstd, "auto", "zstd", "1", true);
+    let zstd_1_bytes = fs::read(&zstd).unwrap();
+    build(&zstd, "auto", "zstd", "4", true);
+    let zstd_4_bytes = fs::read(&zstd).unwrap();
+    build(&misa1, "auto", "misa77", "2", false);
+
+    assert_wx(&native, false);
+    assert_wx(&zstd, true);
+    assert_wx(&misa1, true);
+
+    let native_len = fs::metadata(&native).unwrap().len();
+    let zstd_len = zstd_1_bytes.len() as u64;
+    let misa_len = fs::metadata(&misa1).unwrap().len();
+    assert!(
+        zstd_len < native_len - 8192,
+        "expected zstd ({zstd_len}) to shrink well below native ({native_len})"
+    );
+    assert!(
+        misa_len < native_len - 16384,
+        "expected misa77 ({misa_len}) to shrink well below native ({native_len})"
+    );
+
+    // Determinism across 1 vs 4 worker threads
+    assert_eq!(
+        zstd_1_bytes, zstd_4_bytes,
+        "zstd output must be byte-identical across 1 and 4 jobs"
+    );
+
+    let run = |p: &Path| {
+        let out = Command::new(p).output().unwrap();
+        assert!(out.status.success(), "{} failed: {:?}", p.display(), out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let expected = run(&native);
+    assert_eq!(expected.trim(), "sum=2128 drops=4");
+    assert_eq!(run(&zstd), expected);
+    assert_eq!(run(&misa1), expected);
+}
+
+#[test]
+fn pure_code_cpp_exceptions_and_ctors_compress_with_wx() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("main.cpp");
+    fs::write(
+        &src,
+        r#"
+#include <cstdio>
+#include <stdexcept>
+#include <vector>
+
+struct Global {
+    int v;
+    Global() : v(42) {}
+    ~Global() { std::printf("dtor=%d\n", v); }
+} g_obj;
+
+int compute(int x) {
+    if (x < 0) throw std::runtime_error("neg");
+    return x * g_obj.v;
+}
+
+int main() {
+    std::vector<int> xs = {1, 2, 3, -1, 4};
+    int total = 0;
+    for (int x : xs) {
+        try {
+            total += compute(x);
+        } catch (const std::runtime_error &) {
+            total += 7;
+        }
+    }
+    std::printf("total=%d\n", total);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let Some(cl) = find_msvc_tools::find_tool("x86_64", "cl.exe") else {
+        return;
+    };
+    let obj = tmp.path().join("main.obj");
+    let mut compile = cl.to_command();
+    let status = compile
+        .args(["/nologo", "/EHsc", "/O2", "/MT", "/c"])
+        .arg(&src)
+        .arg(format!("/Fo{}", obj.display()))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let native = tmp.path().join("cpp-native.exe");
+    let packed = tmp.path().join("cpp-packed.exe");
+    let build = |out: &Path, code: &str| {
+        let mut cmd = Command::new(packld());
+        for (k, v) in cl.env() {
+            cmd.env(k, v);
+        }
+        let status = cmd
+            .arg("/NOLOGO")
+            .arg("/GUARD:NO")
+            .arg(format!("/OUT:{}", out.display()))
+            .arg(&obj)
+            .env("PACKLD_CODE", code)
+            .env("PACKLD_ALGORITHM", "misa77")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    build(&native, "off");
+    build(&packed, "auto");
+
+    assert_wx(&native, false);
+    assert_wx(&packed, true);
+    assert!(fs::metadata(&packed).unwrap().len() < fs::metadata(&native).unwrap().len());
+
+    let run = |p: &Path| {
+        let out = Command::new(p).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let expected = run(&native);
+    assert!(expected.contains("total=427"));
+    assert!(expected.contains("dtor=42"));
+    assert_eq!(run(&packed), expected);
+}

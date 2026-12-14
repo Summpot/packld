@@ -27,8 +27,26 @@
 #include "decompress/zstd_decompress.c"
 #include "decompress/zstd_decompress_block.c"
 
+#ifndef PACKLD_STUB_BUILD
 int packld_decode_v1(unsigned char *out, size_t size, const unsigned char *src, size_t len) {
     static ZSTD_DCtx workspace;
     ZSTD_DCtx *ctx = ZSTD_initStaticDCtx(&workspace, sizeof(workspace));
+    return ctx && ZSTD_decompressDCtx(ctx, out, size, src, len) == size;
+}
+#endif
+
+size_t packld_zstd_ws_size(void) {
+    return sizeof(ZSTD_DCtx);
+}
+
+int packld_decode_ws(
+    unsigned char *out,
+    size_t size,
+    const unsigned char *src,
+    size_t len,
+    void *ws,
+    size_t ws_len
+) {
+    ZSTD_DCtx *ctx = ZSTD_initStaticDCtx(ws, ws_len);
     return ctx && ZSTD_decompressDCtx(ctx, out, size, src, len) == size;
 }
