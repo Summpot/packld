@@ -12,6 +12,12 @@ marker:
 .section .data.rel.ro.fields,"aw",%progbits
 #endif
 .p2align 3
+#ifdef LARGE_FIRST_GAP
+// One outlier would otherwise widen all 6144 (ELF) or 8192 (COFF) gaps.
+.globl fields_start
+fields_start:
+.fill 65536,1,0x52
+#endif
 .globl fields
 fields:
 .rept 2048

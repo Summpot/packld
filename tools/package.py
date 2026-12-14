@@ -43,13 +43,13 @@ def distribution_files():
     for name in ["README.md", "THIRD_PARTY_NOTICES.txt", "Cargo.toml", "Cargo.lock", "build.rs",
                  ".github/workflows/test.yml", "tools/package.py", "tools/bootstrap.py",
                  "benchmarks/README.md", "benchmarks/bench.py", "benchmarks/prelink.py",
-                 "benchmarks/probe.rs"]:
+                 "benchmarks/probe.rs", "benchmarks/winc.py"]:
         yield name, (ROOT / name).read_bytes()
     for directory in ["src", "runtime", "tests", "benchmarks/results"]:
         for path in sorted((ROOT / directory).rglob("*")):
             relative = path.relative_to(ROOT)
             if (path.is_file() and not path.is_symlink() and "target" not in relative.parts
-                    and path.suffix in {".rs", ".c", ".cpp", ".h", ".S", ".ld", ".in", ".json"}):
+                    and path.suffix in {".rs", ".c", ".cpp", ".h", ".S", ".ld", ".in", ".json", ".svg"}):
                 yield relative.as_posix(), path.read_bytes()
 
 

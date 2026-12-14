@@ -3,8 +3,11 @@ mod early;
 #[cfg(test)]
 mod tests;
 
-use super::{CODE_BLOCK_SIZE, CodeStats, FLAG_ZSTD, StubConfig};
-use crate::{config::Codec, pack::Target};
+use super::{CodeStats, StubConfig, blocks};
+use crate::{
+    config::{Bcj, Codec},
+    pack::Target,
+};
 use anyhow::Result;
 use object::elf::*;
 
@@ -42,7 +45,13 @@ fn put_u64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-pub fn pack(bytes: &[u8], codec: Codec, has_runtime: bool) -> Result<Option<(Vec<u8>, CodeStats)>> {
+pub fn pack(
+    bytes: &[u8],
+    codec: Codec,
+    has_runtime: bool,
+    code_prefix: usize,
+    bcj: Bcj,
+) -> Result<Option<(Vec<u8>, CodeStats)>> {
     if bytes.len() < 64 || !bytes.starts_with(b"\x7fELF") || bytes[4] != 2 || bytes[5] != 1 {
         return Ok(None);
     }
@@ -158,6 +167,7 @@ pub fn pack(bytes: &[u8], codec: Codec, has_runtime: bool) -> Result<Option<(Vec
         }
         keep_until = keep_until.max(required.end);
     }
+    keep_until = keep_until.max(seg.vaddr.saturating_add(code_prefix));
     let Some(target_vaddr) = keep_until.checked_next_multiple_of(page_align) else {
         return Ok(None);
     };
@@ -186,7 +196,11 @@ pub fn pack(bytes: &[u8], codec: Codec, has_runtime: bool) -> Result<Option<(Vec
     }
 
     let raw_slice = &bytes[target_off..target_off + target_filesz];
-    let payload = codec.compress_blocks(raw_slice, CODE_BLOCK_SIZE)?;
+    let blocks::Payload {
+        bytes: payload,
+        bcj_blocks,
+        bcj_saved,
+    } = blocks::compress(codec, raw_slice, target, bcj, 1)?;
     let stub = target.stub(codec);
     let c_len = stub.bytes.len() + payload.len();
     // The compressed suffix starts on a page boundary. The load's initial
@@ -211,14 +225,10 @@ pub fn pack(bytes: &[u8], codec: Codec, has_runtime: bool) -> Result<Option<(Vec
         target_map_size: (map_end - target_vaddr) as u64,
         entry_delta: e_entry.wrapping_sub(target_vaddr + stub.cfg_offset) as i64,
         page_size: page_align as u64,
-        flags: if matches!(codec, Codec::Zstd(_)) {
-            FLAG_ZSTD
-        } else {
-            0
-        },
         ..StubConfig::default()
     };
-    stub_bytes[stub.cfg_offset..stub.cfg_offset + 120].copy_from_slice(&cfg.encode());
+    let encoded = cfg.encode();
+    stub_bytes[stub.cfg_offset..stub.cfg_offset + encoded.len()].copy_from_slice(&encoded);
 
     let mut out = Vec::with_capacity(bytes.len() - delta);
     out.extend_from_slice(&bytes[..target_off]);
@@ -262,9 +272,14 @@ pub fn pack(bytes: &[u8], codec: Codec, has_runtime: bool) -> Result<Option<(Vec
     }
 
     let stats = CodeStats {
+        bcj_blocks,
+        bcj_saved,
+        parallel_assets: 0,
         raw: target_filesz as u64,
         packed: payload.len() as u64,
         saved: delta as u64,
+        decode_jobs: 1,
+        prefix: keep_len,
         target,
     };
     Ok(Some((out, stats)))

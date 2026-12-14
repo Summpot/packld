@@ -1,0 +1,646 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 731" role="img" aria-labelledby="title desc">
+<title id="title">Winc startup · launch to first frame</title>
+<desc id="desc">Winc 0.3.539   /   Windows 11 x64   /   AMD Ryzen 7 9700X   /   60 warm launches per build and file. Each dot represents one process. Shorter times are better.</desc>
+<style>text{font:15px "Segoe UI",Arial,sans-serif;fill:#213750;font-variant-numeric:tabular-nums}.heading{font-size:26px;font-weight:650}.label{font-weight:600}.muted{fill:#50657c;font-size:14px}.budget{fill:#b44327;font-size:14px;font-weight:600}circle{fill-opacity:.43}circle:hover{fill-opacity:1;r:5px}</style>
+<rect width="100%" height="100%" fill="#fff" rx="14"/>
+<text x="22" y="40" class="heading" text-anchor="start">Winc startup · launch to first frame</text>
+<text x="22" y="69" class="muted" text-anchor="start">Winc 0.3.539   /   Windows 11 x64   /   AMD Ryzen 7 9700X   /   60 warm launches per build and file</text>
+<text x="22" y="109" class="muted" text-anchor="start">Build</text>
+<text x="218" y="109" class="muted" text-anchor="end">EXE (MiB)</text>
+<text x="801" y="109" class="muted" text-anchor="middle">&gt; 300 ms</text>
+<text x="922" y="109" class="muted" text-anchor="end">Median (ms)</text>
+<text x="1017" y="109" class="muted" text-anchor="end">P95 (ms)</text>
+<path d="M246.0 121V641" stroke="#e2eaf1"/>
+<text x="246.0" y="664" class="muted" text-anchor="middle">75</text>
+<path d="M300.67 121V641" stroke="#e2eaf1"/>
+<text x="300.67" y="664" class="muted" text-anchor="middle">100</text>
+<path d="M355.33 121V641" stroke="#e2eaf1"/>
+<text x="355.33" y="664" class="muted" text-anchor="middle">125</text>
+<path d="M410.0 121V641" stroke="#e2eaf1"/>
+<text x="410.0" y="664" class="muted" text-anchor="middle">150</text>
+<path d="M464.67 121V641" stroke="#e2eaf1"/>
+<text x="464.67" y="664" class="muted" text-anchor="middle">175</text>
+<path d="M519.33 121V641" stroke="#e2eaf1"/>
+<text x="519.33" y="664" class="muted" text-anchor="middle">200</text>
+<path d="M574.0 121V641" stroke="#e2eaf1"/>
+<text x="574.0" y="664" class="muted" text-anchor="middle">225</text>
+<path d="M628.67 121V641" stroke="#e2eaf1"/>
+<text x="628.67" y="664" class="muted" text-anchor="middle">250</text>
+<path d="M683.33 121V641" stroke="#e2eaf1"/>
+<text x="683.33" y="664" class="muted" text-anchor="middle">275</text>
+<path d="M738.0 121V641" stroke="#e2eaf1"/>
+<text x="738.0" y="664" class="muted" text-anchor="middle">300</text>
+<text x="519.33" y="109" class="budget" text-anchor="middle">200 ms budget</text>
+<path d="M519.33 120V641" stroke="#be4c2d" stroke-width="1.5" stroke-dasharray="5 5"/>
+<text x="22" y="147" class="label" text-anchor="start">large.rs</text>
+<text x="218" y="147" class="muted" text-anchor="end">3.2 MiB</text>
+<g fill="#536682"><rect x="22" y="170" width="5" height="15" rx="2.5"/>
+<text x="36" y="182" class="" text-anchor="start">Native MSVC</text>
+<text x="218" y="182" class="muted" text-anchor="end">23.44</text>
+<circle cx="327.24" cy="166.2" r="3"><title>Round 1 · 112.153 ms</title></circle>
+<circle cx="309.67" cy="178.8" r="3"><title>Round 2 · 104.118 ms</title></circle>
+<circle cx="287.39" cy="168.0" r="3"><title>Round 3 · 93.928 ms</title></circle>
+<circle cx="310.72" cy="180.6" r="3"><title>Round 4 · 104.599 ms</title></circle>
+<circle cx="295.84" cy="169.8" r="3"><title>Round 5 · 97.792 ms</title></circle>
+<circle cx="352.89" cy="182.4" r="3"><title>Round 6 · 123.881 ms</title></circle>
+<circle cx="318.09" cy="171.6" r="3"><title>Round 7 · 107.969 ms</title></circle>
+<circle cx="300.23" cy="184.2" r="3"><title>Round 8 · 99.799 ms</title></circle>
+<circle cx="316.17" cy="173.4" r="3"><title>Round 9 · 107.091 ms</title></circle>
+<circle cx="343.11" cy="186.0" r="3"><title>Round 10 · 119.409 ms</title></circle>
+<circle cx="308.45" cy="175.2" r="3"><title>Round 11 · 103.560 ms</title></circle>
+<circle cx="330.37" cy="187.8" r="3"><title>Round 12 · 113.583 ms</title></circle>
+<circle cx="314.64" cy="177.0" r="3"><title>Round 13 · 106.392 ms</title></circle>
+<circle cx="295.45" cy="166.2" r="3"><title>Round 14 · 97.615 ms</title></circle>
+<circle cx="328.98" cy="178.8" r="3"><title>Round 15 · 112.948 ms</title></circle>
+<circle cx="331.7" cy="168.0" r="3"><title>Round 16 · 114.190 ms</title></circle>
+<text x="786" y="182" class="muted" text-anchor="start">552.7</text>
+<circle cx="775" cy="177.0" r="3"><title>Round 17 · 552.733 ms</title></circle>
+<circle cx="341.08" cy="169.8" r="3"><title>Round 18 · 118.484 ms</title></circle>
+<circle cx="309.95" cy="182.4" r="3"><title>Round 19 · 104.245 ms</title></circle>
+<circle cx="313.54" cy="171.6" r="3"><title>Round 20 · 105.889 ms</title></circle>
+<circle cx="331.58" cy="184.2" r="3"><title>Round 21 · 114.136 ms</title></circle>
+<circle cx="340.03" cy="173.4" r="3"><title>Round 22 · 118.002 ms</title></circle>
+<circle cx="338.25" cy="186.0" r="3"><title>Round 23 · 117.189 ms</title></circle>
+<circle cx="353.04" cy="175.2" r="3"><title>Round 24 · 123.951 ms</title></circle>
+<circle cx="333.09" cy="187.8" r="3"><title>Round 25 · 114.827 ms</title></circle>
+<circle cx="322.93" cy="177.0" r="3"><title>Round 26 · 110.183 ms</title></circle>
+<circle cx="356.86" cy="166.2" r="3"><title>Round 27 · 125.698 ms</title></circle>
+<circle cx="305.2" cy="178.8" r="3"><title>Round 28 · 102.073 ms</title></circle>
+<circle cx="341.17" cy="168.0" r="3"><title>Round 29 · 118.521 ms</title></circle>
+<circle cx="305.15" cy="180.6" r="3"><title>Round 30 · 102.052 ms</title></circle>
+<circle cx="305.34" cy="169.8" r="3"><title>Round 31 · 102.138 ms</title></circle>
+<circle cx="334.45" cy="182.4" r="3"><title>Round 32 · 115.450 ms</title></circle>
+<circle cx="398.84" cy="171.6" r="3"><title>Round 33 · 144.897 ms</title></circle>
+<circle cx="399.85" cy="184.2" r="3"><title>Round 34 · 145.360 ms</title></circle>
+<circle cx="327.77" cy="173.4" r="3"><title>Round 35 · 112.393 ms</title></circle>
+<circle cx="373.37" cy="186.0" r="3"><title>Round 36 · 133.249 ms</title></circle>
+<circle cx="423.34" cy="175.2" r="3"><title>Round 37 · 156.101 ms</title></circle>
+<circle cx="316.12" cy="187.8" r="3"><title>Round 38 · 107.066 ms</title></circle>
+<circle cx="351.86" cy="177.0" r="3"><title>Round 39 · 123.409 ms</title></circle>
+<circle cx="332.68" cy="166.2" r="3"><title>Round 40 · 114.641 ms</title></circle>
+<circle cx="306.07" cy="178.8" r="3"><title>Round 41 · 102.469 ms</title></circle>
+<circle cx="333.73" cy="168.0" r="3"><title>Round 42 · 115.120 ms</title></circle>
+<circle cx="313.01" cy="180.6" r="3"><title>Round 43 · 105.646 ms</title></circle>
+<circle cx="371.63" cy="169.8" r="3"><title>Round 44 · 132.451 ms</title></circle>
+<circle cx="361.99" cy="182.4" r="3"><title>Round 45 · 128.046 ms</title></circle>
+<circle cx="345.72" cy="171.6" r="3"><title>Round 46 · 120.603 ms</title></circle>
+<circle cx="311.87" cy="184.2" r="3"><title>Round 47 · 105.124 ms</title></circle>
+<circle cx="322.0" cy="173.4" r="3"><title>Round 48 · 109.754 ms</title></circle>
+<circle cx="340.69" cy="186.0" r="3"><title>Round 49 · 118.302 ms</title></circle>
+<circle cx="353.75" cy="175.2" r="3"><title>Round 50 · 124.276 ms</title></circle>
+<circle cx="315.45" cy="187.8" r="3"><title>Round 51 · 106.761 ms</title></circle>
+<circle cx="322.59" cy="177.0" r="3"><title>Round 52 · 110.026 ms</title></circle>
+<circle cx="316.82" cy="166.2" r="3"><title>Round 53 · 107.388 ms</title></circle>
+<circle cx="329.37" cy="178.8" r="3"><title>Round 54 · 113.127 ms</title></circle>
+<circle cx="363.63" cy="168.0" r="3"><title>Round 55 · 128.794 ms</title></circle>
+<circle cx="303.48" cy="180.6" r="3"><title>Round 56 · 101.288 ms</title></circle>
+<circle cx="342.84" cy="169.8" r="3"><title>Round 57 · 119.286 ms</title></circle>
+<circle cx="328.38" cy="182.4" r="3"><title>Round 58 · 112.673 ms</title></circle>
+<circle cx="350.4" cy="171.6" r="3"><title>Round 59 · 122.742 ms</title></circle>
+<circle cx="310.29" cy="184.2" r="3"><title>Round 60 · 104.399 ms</title></circle>
+<path d="M329.37 163v28" stroke="#536682" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="182" class="label" text-anchor="end">113.1</text>
+<text x="1017" y="182" class="label" text-anchor="end">144.9</text>
+</g>
+<g fill="#ac601d"><rect x="22" y="212" width="5" height="15" rx="2.5"/>
+<text x="36" y="224" class="" text-anchor="start">0.1.2 · Zstd 3</text>
+<text x="218" y="224" class="muted" text-anchor="end">14.17</text>
+<circle cx="364.92" cy="208.2" r="3"><title>Round 1 · 129.382 ms</title></circle>
+<circle cx="363.68" cy="220.8" r="3"><title>Round 2 · 128.816 ms</title></circle>
+<circle cx="361.7" cy="210.0" r="3"><title>Round 3 · 127.909 ms</title></circle>
+<circle cx="358.3" cy="222.6" r="3"><title>Round 4 · 126.356 ms</title></circle>
+<circle cx="370.58" cy="211.8" r="3"><title>Round 5 · 131.972 ms</title></circle>
+<circle cx="399.93" cy="224.4" r="3"><title>Round 6 · 145.394 ms</title></circle>
+<circle cx="369.15" cy="213.6" r="3"><title>Round 7 · 131.317 ms</title></circle>
+<circle cx="357.94" cy="226.2" r="3"><title>Round 8 · 126.194 ms</title></circle>
+<circle cx="427.1" cy="215.4" r="3"><title>Round 9 · 157.818 ms</title></circle>
+<circle cx="398.15" cy="228.0" r="3"><title>Round 10 · 144.582 ms</title></circle>
+<circle cx="395.44" cy="217.2" r="3"><title>Round 11 · 143.341 ms</title></circle>
+<circle cx="373.81" cy="229.8" r="3"><title>Round 12 · 133.449 ms</title></circle>
+<circle cx="370.07" cy="219.0" r="3"><title>Round 13 · 131.737 ms</title></circle>
+<circle cx="365.02" cy="208.2" r="3"><title>Round 14 · 129.430 ms</title></circle>
+<circle cx="404.65" cy="220.8" r="3"><title>Round 15 · 147.554 ms</title></circle>
+<circle cx="412.0" cy="210.0" r="3"><title>Round 16 · 150.915 ms</title></circle>
+<circle cx="656.19" cy="222.6" r="3"><title>Round 17 · 262.588 ms</title></circle>
+<circle cx="458.77" cy="211.8" r="3"><title>Round 18 · 172.301 ms</title></circle>
+<circle cx="413.63" cy="224.4" r="3"><title>Round 19 · 151.662 ms</title></circle>
+<circle cx="406.16" cy="213.6" r="3"><title>Round 20 · 148.246 ms</title></circle>
+<circle cx="374.9" cy="226.2" r="3"><title>Round 21 · 133.950 ms</title></circle>
+<circle cx="414.32" cy="215.4" r="3"><title>Round 22 · 151.975 ms</title></circle>
+<circle cx="391.1" cy="228.0" r="3"><title>Round 23 · 141.358 ms</title></circle>
+<circle cx="384.96" cy="217.2" r="3"><title>Round 24 · 138.551 ms</title></circle>
+<circle cx="437.54" cy="229.8" r="3"><title>Round 25 · 162.595 ms</title></circle>
+<circle cx="378.87" cy="219.0" r="3"><title>Round 26 · 135.764 ms</title></circle>
+<circle cx="405.72" cy="208.2" r="3"><title>Round 27 · 148.044 ms</title></circle>
+<circle cx="348.05" cy="220.8" r="3"><title>Round 28 · 121.669 ms</title></circle>
+<circle cx="384.04" cy="210.0" r="3"><title>Round 29 · 138.127 ms</title></circle>
+<circle cx="357.72" cy="222.6" r="3"><title>Round 30 · 126.090 ms</title></circle>
+<circle cx="351.96" cy="211.8" r="3"><title>Round 31 · 123.456 ms</title></circle>
+<circle cx="358.16" cy="224.4" r="3"><title>Round 32 · 126.292 ms</title></circle>
+<circle cx="391.54" cy="213.6" r="3"><title>Round 33 · 141.556 ms</title></circle>
+<circle cx="390.93" cy="226.2" r="3"><title>Round 34 · 141.279 ms</title></circle>
+<circle cx="378.13" cy="215.4" r="3"><title>Round 35 · 135.426 ms</title></circle>
+<circle cx="407.52" cy="228.0" r="3"><title>Round 36 · 148.867 ms</title></circle>
+<circle cx="439.66" cy="217.2" r="3"><title>Round 37 · 163.564 ms</title></circle>
+<circle cx="383.34" cy="229.8" r="3"><title>Round 38 · 137.808 ms</title></circle>
+<circle cx="432.49" cy="219.0" r="3"><title>Round 39 · 160.287 ms</title></circle>
+<circle cx="413.29" cy="208.2" r="3"><title>Round 40 · 151.507 ms</title></circle>
+<circle cx="412.25" cy="220.8" r="3"><title>Round 41 · 151.030 ms</title></circle>
+<circle cx="411.55" cy="210.0" r="3"><title>Round 42 · 150.711 ms</title></circle>
+<circle cx="370.22" cy="222.6" r="3"><title>Round 43 · 131.806 ms</title></circle>
+<circle cx="432.58" cy="211.8" r="3"><title>Round 44 · 160.324 ms</title></circle>
+<circle cx="400.61" cy="224.4" r="3"><title>Round 45 · 145.705 ms</title></circle>
+<circle cx="401.63" cy="213.6" r="3"><title>Round 46 · 146.173 ms</title></circle>
+<circle cx="408.75" cy="226.2" r="3"><title>Round 47 · 149.430 ms</title></circle>
+<circle cx="377.97" cy="215.4" r="3"><title>Round 48 · 135.351 ms</title></circle>
+<circle cx="436.75" cy="228.0" r="3"><title>Round 49 · 162.234 ms</title></circle>
+<circle cx="413.45" cy="217.2" r="3"><title>Round 50 · 151.578 ms</title></circle>
+<circle cx="437.73" cy="229.8" r="3"><title>Round 51 · 162.680 ms</title></circle>
+<circle cx="366.2" cy="219.0" r="3"><title>Round 52 · 129.970 ms</title></circle>
+<circle cx="348.78" cy="208.2" r="3"><title>Round 53 · 122.005 ms</title></circle>
+<circle cx="373.74" cy="220.8" r="3"><title>Round 54 · 133.420 ms</title></circle>
+<circle cx="394.74" cy="210.0" r="3"><title>Round 55 · 143.022 ms</title></circle>
+<circle cx="357.72" cy="222.6" r="3"><title>Round 56 · 126.093 ms</title></circle>
+<circle cx="378.07" cy="211.8" r="3"><title>Round 57 · 135.398 ms</title></circle>
+<circle cx="470.68" cy="224.4" r="3"><title>Round 58 · 177.749 ms</title></circle>
+<circle cx="405.59" cy="213.6" r="3"><title>Round 59 · 147.984 ms</title></circle>
+<circle cx="378.51" cy="226.2" r="3"><title>Round 60 · 135.599 ms</title></circle>
+<path d="M391.54 205v28" stroke="#ac601d" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="224" class="label" text-anchor="end">141.6</text>
+<text x="1017" y="224" class="label" text-anchor="end">163.6</text>
+</g>
+<g fill="#315bd4"><rect x="22" y="254" width="5" height="15" rx="2.5"/>
+<text x="36" y="266" class="" text-anchor="start">0.1.3 · Zstd 9</text>
+<text x="218" y="266" class="muted" text-anchor="end">12.27</text>
+<circle cx="340.02" cy="250.2" r="3"><title>Round 1 · 117.997 ms</title></circle>
+<circle cx="342.77" cy="262.8" r="3"><title>Round 2 · 119.255 ms</title></circle>
+<circle cx="310.61" cy="252.0" r="3"><title>Round 3 · 104.548 ms</title></circle>
+<circle cx="315.49" cy="264.6" r="3"><title>Round 4 · 106.778 ms</title></circle>
+<circle cx="318.98" cy="253.8" r="3"><title>Round 5 · 108.373 ms</title></circle>
+<circle cx="327.55" cy="266.4" r="3"><title>Round 6 · 112.294 ms</title></circle>
+<circle cx="316.2" cy="255.6" r="3"><title>Round 7 · 107.105 ms</title></circle>
+<circle cx="297.63" cy="268.2" r="3"><title>Round 8 · 98.612 ms</title></circle>
+<circle cx="385.98" cy="257.4" r="3"><title>Round 9 · 139.015 ms</title></circle>
+<circle cx="348.19" cy="270.0" r="3"><title>Round 10 · 121.735 ms</title></circle>
+<circle cx="323.26" cy="259.2" r="3"><title>Round 11 · 110.331 ms</title></circle>
+<circle cx="339.76" cy="271.8" r="3"><title>Round 12 · 117.876 ms</title></circle>
+<circle cx="301.18" cy="261.0" r="3"><title>Round 13 · 100.235 ms</title></circle>
+<circle cx="321.6" cy="250.2" r="3"><title>Round 14 · 109.574 ms</title></circle>
+<circle cx="313.46" cy="262.8" r="3"><title>Round 15 · 105.848 ms</title></circle>
+<circle cx="326.36" cy="252.0" r="3"><title>Round 16 · 111.751 ms</title></circle>
+<circle cx="660.22" cy="264.6" r="3"><title>Round 17 · 264.430 ms</title></circle>
+<circle cx="421.37" cy="253.8" r="3"><title>Round 18 · 155.199 ms</title></circle>
+<circle cx="356.27" cy="266.4" r="3"><title>Round 19 · 125.428 ms</title></circle>
+<circle cx="338.5" cy="255.6" r="3"><title>Round 20 · 117.304 ms</title></circle>
+<circle cx="309.72" cy="268.2" r="3"><title>Round 21 · 104.142 ms</title></circle>
+<circle cx="372.38" cy="257.4" r="3"><title>Round 22 · 132.793 ms</title></circle>
+<circle cx="339.46" cy="270.0" r="3"><title>Round 23 · 117.742 ms</title></circle>
+<circle cx="341.99" cy="259.2" r="3"><title>Round 24 · 118.897 ms</title></circle>
+<circle cx="373.4" cy="271.8" r="3"><title>Round 25 · 133.262 ms</title></circle>
+<circle cx="433.87" cy="261.0" r="3"><title>Round 26 · 160.918 ms</title></circle>
+<circle cx="295.0" cy="250.2" r="3"><title>Round 27 · 97.409 ms</title></circle>
+<circle cx="307.84" cy="262.8" r="3"><title>Round 28 · 103.279 ms</title></circle>
+<circle cx="301.15" cy="252.0" r="3"><title>Round 29 · 100.222 ms</title></circle>
+<circle cx="327.46" cy="264.6" r="3"><title>Round 30 · 112.254 ms</title></circle>
+<circle cx="330.12" cy="253.8" r="3"><title>Round 31 · 113.468 ms</title></circle>
+<circle cx="392.72" cy="266.4" r="3"><title>Round 32 · 142.099 ms</title></circle>
+<circle cx="399.15" cy="255.6" r="3"><title>Round 33 · 145.038 ms</title></circle>
+<circle cx="403.84" cy="268.2" r="3"><title>Round 34 · 147.182 ms</title></circle>
+<circle cx="342.41" cy="257.4" r="3"><title>Round 35 · 119.089 ms</title></circle>
+<circle cx="352.2" cy="270.0" r="3"><title>Round 36 · 123.566 ms</title></circle>
+<circle cx="336.17" cy="259.2" r="3"><title>Round 37 · 116.236 ms</title></circle>
+<circle cx="349.91" cy="271.8" r="3"><title>Round 38 · 122.520 ms</title></circle>
+<circle cx="386.01" cy="261.0" r="3"><title>Round 39 · 139.030 ms</title></circle>
+<circle cx="354.61" cy="250.2" r="3"><title>Round 40 · 124.671 ms</title></circle>
+<circle cx="317.57" cy="262.8" r="3"><title>Round 41 · 107.731 ms</title></circle>
+<circle cx="390.85" cy="252.0" r="3"><title>Round 42 · 141.240 ms</title></circle>
+<circle cx="366.11" cy="264.6" r="3"><title>Round 43 · 129.927 ms</title></circle>
+<circle cx="361.11" cy="253.8" r="3"><title>Round 44 · 127.644 ms</title></circle>
+<circle cx="384.22" cy="266.4" r="3"><title>Round 45 · 138.208 ms</title></circle>
+<circle cx="318.42" cy="255.6" r="3"><title>Round 46 · 108.119 ms</title></circle>
+<circle cx="367.85" cy="268.2" r="3"><title>Round 47 · 130.724 ms</title></circle>
+<circle cx="389.36" cy="257.4" r="3"><title>Round 48 · 140.561 ms</title></circle>
+<circle cx="373.11" cy="270.0" r="3"><title>Round 49 · 133.132 ms</title></circle>
+<circle cx="330.58" cy="259.2" r="3"><title>Round 50 · 113.681 ms</title></circle>
+<circle cx="299.14" cy="271.8" r="3"><title>Round 51 · 99.301 ms</title></circle>
+<circle cx="357.04" cy="261.0" r="3"><title>Round 52 · 125.781 ms</title></circle>
+<circle cx="296.97" cy="250.2" r="3"><title>Round 53 · 98.311 ms</title></circle>
+<circle cx="333.72" cy="262.8" r="3"><title>Round 54 · 115.117 ms</title></circle>
+<circle cx="331.05" cy="252.0" r="3"><title>Round 55 · 113.896 ms</title></circle>
+<circle cx="300.44" cy="264.6" r="3"><title>Round 56 · 99.894 ms</title></circle>
+<circle cx="359.95" cy="253.8" r="3"><title>Round 57 · 127.112 ms</title></circle>
+<circle cx="332.1" cy="266.4" r="3"><title>Round 58 · 114.373 ms</title></circle>
+<circle cx="325.06" cy="255.6" r="3"><title>Round 59 · 111.157 ms</title></circle>
+<circle cx="346.83" cy="268.2" r="3"><title>Round 60 · 121.112 ms</title></circle>
+<path d="M339.76 247v28" stroke="#315bd4" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="266" class="label" text-anchor="end">117.9</text>
+<text x="1017" y="266" class="label" text-anchor="end">147.2</text>
+</g>
+<text x="22" y="316" class="label" text-anchor="start">huge.txt</text>
+<text x="218" y="316" class="muted" text-anchor="end">100.0 MiB</text>
+<g fill="#536682"><rect x="22" y="339" width="5" height="15" rx="2.5"/>
+<text x="36" y="351" class="" text-anchor="start">Native MSVC</text>
+<text x="218" y="351" class="muted" text-anchor="end">23.44</text>
+<circle cx="442.41" cy="335.2" r="3"><title>Round 1 · 164.824 ms</title></circle>
+<circle cx="333.36" cy="347.8" r="3"><title>Round 2 · 114.950 ms</title></circle>
+<circle cx="335.92" cy="337.0" r="3"><title>Round 3 · 116.122 ms</title></circle>
+<circle cx="324.79" cy="349.6" r="3"><title>Round 4 · 111.030 ms</title></circle>
+<circle cx="323.88" cy="338.8" r="3"><title>Round 5 · 110.615 ms</title></circle>
+<circle cx="312.8" cy="351.4" r="3"><title>Round 6 · 105.548 ms</title></circle>
+<circle cx="313.3" cy="340.6" r="3"><title>Round 7 · 105.777 ms</title></circle>
+<circle cx="318.45" cy="353.2" r="3"><title>Round 8 · 108.132 ms</title></circle>
+<circle cx="339.21" cy="342.4" r="3"><title>Round 9 · 117.629 ms</title></circle>
+<circle cx="338.71" cy="355.0" r="3"><title>Round 10 · 117.400 ms</title></circle>
+<circle cx="327.16" cy="344.2" r="3"><title>Round 11 · 112.117 ms</title></circle>
+<circle cx="342.82" cy="356.8" r="3"><title>Round 12 · 119.276 ms</title></circle>
+<circle cx="341.02" cy="346.0" r="3"><title>Round 13 · 118.453 ms</title></circle>
+<circle cx="344.74" cy="335.2" r="3"><title>Round 14 · 120.157 ms</title></circle>
+<circle cx="317.87" cy="347.8" r="3"><title>Round 15 · 107.868 ms</title></circle>
+<circle cx="335.74" cy="337.0" r="3"><title>Round 16 · 116.040 ms</title></circle>
+<circle cx="347.23" cy="349.6" r="3"><title>Round 17 · 121.294 ms</title></circle>
+<circle cx="385.33" cy="338.8" r="3"><title>Round 18 · 138.718 ms</title></circle>
+<circle cx="336.57" cy="351.4" r="3"><title>Round 19 · 116.420 ms</title></circle>
+<circle cx="565.89" cy="340.6" r="3"><title>Round 20 · 221.290 ms</title></circle>
+<circle cx="327.39" cy="353.2" r="3"><title>Round 21 · 112.220 ms</title></circle>
+<circle cx="409.17" cy="342.4" r="3"><title>Round 22 · 149.619 ms</title></circle>
+<circle cx="321.34" cy="355.0" r="3"><title>Round 23 · 109.453 ms</title></circle>
+<circle cx="359.67" cy="344.2" r="3"><title>Round 24 · 126.985 ms</title></circle>
+<circle cx="378.6" cy="356.8" r="3"><title>Round 25 · 135.642 ms</title></circle>
+<circle cx="330.2" cy="346.0" r="3"><title>Round 26 · 113.507 ms</title></circle>
+<circle cx="311.56" cy="335.2" r="3"><title>Round 27 · 104.981 ms</title></circle>
+<circle cx="304.09" cy="347.8" r="3"><title>Round 28 · 101.567 ms</title></circle>
+<circle cx="329.82" cy="337.0" r="3"><title>Round 29 · 113.330 ms</title></circle>
+<circle cx="329.24" cy="349.6" r="3"><title>Round 30 · 113.067 ms</title></circle>
+<circle cx="318.73" cy="338.8" r="3"><title>Round 31 · 108.260 ms</title></circle>
+<circle cx="358.54" cy="351.4" r="3"><title>Round 32 · 126.467 ms</title></circle>
+<circle cx="346.26" cy="340.6" r="3"><title>Round 33 · 120.850 ms</title></circle>
+<circle cx="342.8" cy="353.2" r="3"><title>Round 34 · 119.267 ms</title></circle>
+<circle cx="330.43" cy="342.4" r="3"><title>Round 35 · 113.613 ms</title></circle>
+<circle cx="336.66" cy="355.0" r="3"><title>Round 36 · 116.460 ms</title></circle>
+<circle cx="352.17" cy="344.2" r="3"><title>Round 37 · 123.552 ms</title></circle>
+<circle cx="312.23" cy="356.8" r="3"><title>Round 38 · 105.290 ms</title></circle>
+<circle cx="457.7" cy="346.0" r="3"><title>Round 39 · 171.815 ms</title></circle>
+<circle cx="368.74" cy="335.2" r="3"><title>Round 40 · 131.130 ms</title></circle>
+<circle cx="298.31" cy="347.8" r="3"><title>Round 41 · 98.924 ms</title></circle>
+<circle cx="356.4" cy="337.0" r="3"><title>Round 42 · 125.487 ms</title></circle>
+<circle cx="342.89" cy="349.6" r="3"><title>Round 43 · 119.309 ms</title></circle>
+<circle cx="395.0" cy="338.8" r="3"><title>Round 44 · 143.139 ms</title></circle>
+<circle cx="392.32" cy="351.4" r="3"><title>Round 45 · 141.913 ms</title></circle>
+<circle cx="354.81" cy="340.6" r="3"><title>Round 46 · 124.762 ms</title></circle>
+<circle cx="326.74" cy="353.2" r="3"><title>Round 47 · 111.924 ms</title></circle>
+<circle cx="378.0" cy="342.4" r="3"><title>Round 48 · 135.367 ms</title></circle>
+<circle cx="344.12" cy="355.0" r="3"><title>Round 49 · 119.870 ms</title></circle>
+<circle cx="413.25" cy="344.2" r="3"><title>Round 50 · 151.485 ms</title></circle>
+<circle cx="289.76" cy="356.8" r="3"><title>Round 51 · 95.013 ms</title></circle>
+<circle cx="306.83" cy="346.0" r="3"><title>Round 52 · 102.818 ms</title></circle>
+<circle cx="357.63" cy="335.2" r="3"><title>Round 53 · 126.050 ms</title></circle>
+<circle cx="353.7" cy="347.8" r="3"><title>Round 54 · 124.254 ms</title></circle>
+<circle cx="310.31" cy="337.0" r="3"><title>Round 55 · 104.410 ms</title></circle>
+<circle cx="348.62" cy="349.6" r="3"><title>Round 56 · 121.930 ms</title></circle>
+<circle cx="359.74" cy="338.8" r="3"><title>Round 57 · 127.016 ms</title></circle>
+<circle cx="318.37" cy="351.4" r="3"><title>Round 58 · 108.097 ms</title></circle>
+<circle cx="365.28" cy="340.6" r="3"><title>Round 59 · 129.548 ms</title></circle>
+<circle cx="362.02" cy="353.2" r="3"><title>Round 60 · 128.060 ms</title></circle>
+<path d="M341.02 332v28" stroke="#536682" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="351" class="label" text-anchor="end">118.5</text>
+<text x="1017" y="351" class="label" text-anchor="end">151.5</text>
+</g>
+<g fill="#ac601d"><rect x="22" y="381" width="5" height="15" rx="2.5"/>
+<text x="36" y="393" class="" text-anchor="start">0.1.2 · Zstd 3</text>
+<text x="218" y="393" class="muted" text-anchor="end">14.17</text>
+<circle cx="407.78" cy="377.2" r="3"><title>Round 1 · 148.983 ms</title></circle>
+<circle cx="388.44" cy="389.8" r="3"><title>Round 2 · 140.141 ms</title></circle>
+<circle cx="379.55" cy="379.0" r="3"><title>Round 3 · 136.073 ms</title></circle>
+<circle cx="377.64" cy="391.6" r="3"><title>Round 4 · 135.201 ms</title></circle>
+<circle cx="394.3" cy="380.8" r="3"><title>Round 5 · 142.821 ms</title></circle>
+<circle cx="389.45" cy="393.4" r="3"><title>Round 6 · 140.603 ms</title></circle>
+<circle cx="399.8" cy="382.6" r="3"><title>Round 7 · 145.338 ms</title></circle>
+<circle cx="375.62" cy="395.2" r="3"><title>Round 8 · 134.277 ms</title></circle>
+<circle cx="386.06" cy="384.4" r="3"><title>Round 9 · 139.051 ms</title></circle>
+<circle cx="391.9" cy="397.0" r="3"><title>Round 10 · 141.724 ms</title></circle>
+<circle cx="377.52" cy="386.2" r="3"><title>Round 11 · 135.148 ms</title></circle>
+<circle cx="413.53" cy="398.8" r="3"><title>Round 12 · 151.613 ms</title></circle>
+<circle cx="385.8" cy="388.0" r="3"><title>Round 13 · 138.934 ms</title></circle>
+<circle cx="392.81" cy="377.2" r="3"><title>Round 14 · 142.137 ms</title></circle>
+<circle cx="400.03" cy="389.8" r="3"><title>Round 15 · 145.442 ms</title></circle>
+<circle cx="440.34" cy="379.0" r="3"><title>Round 16 · 163.874 ms</title></circle>
+<circle cx="388.6" cy="391.6" r="3"><title>Round 17 · 140.212 ms</title></circle>
+<circle cx="465.8" cy="380.8" r="3"><title>Round 18 · 175.520 ms</title></circle>
+<circle cx="437.69" cy="393.4" r="3"><title>Round 19 · 162.664 ms</title></circle>
+<circle cx="409.43" cy="382.6" r="3"><title>Round 20 · 149.740 ms</title></circle>
+<circle cx="404.93" cy="395.2" r="3"><title>Round 21 · 147.682 ms</title></circle>
+<circle cx="435.29" cy="384.4" r="3"><title>Round 22 · 161.566 ms</title></circle>
+<circle cx="408.02" cy="397.0" r="3"><title>Round 23 · 149.095 ms</title></circle>
+<circle cx="439.71" cy="386.2" r="3"><title>Round 24 · 163.588 ms</title></circle>
+<circle cx="431.37" cy="398.8" r="3"><title>Round 25 · 159.773 ms</title></circle>
+<circle cx="413.66" cy="388.0" r="3"><title>Round 26 · 151.675 ms</title></circle>
+<circle cx="358.93" cy="377.2" r="3"><title>Round 27 · 126.646 ms</title></circle>
+<circle cx="356.6" cy="389.8" r="3"><title>Round 28 · 125.579 ms</title></circle>
+<circle cx="378.93" cy="379.0" r="3"><title>Round 29 · 135.793 ms</title></circle>
+<circle cx="367.0" cy="391.6" r="3"><title>Round 30 · 130.337 ms</title></circle>
+<circle cx="388.46" cy="380.8" r="3"><title>Round 31 · 140.149 ms</title></circle>
+<circle cx="413.23" cy="393.4" r="3"><title>Round 32 · 151.477 ms</title></circle>
+<circle cx="428.41" cy="382.6" r="3"><title>Round 33 · 158.419 ms</title></circle>
+<circle cx="392.07" cy="395.2" r="3"><title>Round 34 · 141.800 ms</title></circle>
+<circle cx="375.77" cy="384.4" r="3"><title>Round 35 · 134.346 ms</title></circle>
+<circle cx="415.83" cy="397.0" r="3"><title>Round 36 · 152.664 ms</title></circle>
+<circle cx="519.08" cy="386.2" r="3"><title>Round 37 · 199.882 ms</title></circle>
+<circle cx="389.72" cy="398.8" r="3"><title>Round 38 · 140.725 ms</title></circle>
+<circle cx="389.78" cy="388.0" r="3"><title>Round 39 · 140.752 ms</title></circle>
+<circle cx="386.77" cy="377.2" r="3"><title>Round 40 · 139.378 ms</title></circle>
+<circle cx="370.64" cy="389.8" r="3"><title>Round 41 · 132.000 ms</title></circle>
+<circle cx="419.97" cy="379.0" r="3"><title>Round 42 · 154.560 ms</title></circle>
+<circle cx="468.99" cy="391.6" r="3"><title>Round 43 · 176.978 ms</title></circle>
+<circle cx="415.57" cy="380.8" r="3"><title>Round 44 · 152.547 ms</title></circle>
+<circle cx="402.46" cy="393.4" r="3"><title>Round 45 · 146.553 ms</title></circle>
+<circle cx="428.92" cy="382.6" r="3"><title>Round 46 · 158.652 ms</title></circle>
+<circle cx="404.45" cy="395.2" r="3"><title>Round 47 · 147.461 ms</title></circle>
+<circle cx="401.57" cy="384.4" r="3"><title>Round 48 · 146.144 ms</title></circle>
+<circle cx="459.06" cy="397.0" r="3"><title>Round 49 · 172.438 ms</title></circle>
+<circle cx="406.37" cy="386.2" r="3"><title>Round 50 · 148.341 ms</title></circle>
+<circle cx="371.14" cy="398.8" r="3"><title>Round 51 · 132.230 ms</title></circle>
+<circle cx="372.26" cy="388.0" r="3"><title>Round 52 · 132.740 ms</title></circle>
+<circle cx="356.1" cy="377.2" r="3"><title>Round 53 · 125.350 ms</title></circle>
+<circle cx="430.76" cy="389.8" r="3"><title>Round 54 · 159.492 ms</title></circle>
+<circle cx="370.33" cy="379.0" r="3"><title>Round 55 · 131.858 ms</title></circle>
+<circle cx="398.26" cy="391.6" r="3"><title>Round 56 · 144.631 ms</title></circle>
+<circle cx="385.54" cy="380.8" r="3"><title>Round 57 · 138.816 ms</title></circle>
+<circle cx="384.77" cy="393.4" r="3"><title>Round 58 · 138.461 ms</title></circle>
+<circle cx="391.28" cy="382.6" r="3"><title>Round 59 · 141.441 ms</title></circle>
+<circle cx="400.36" cy="395.2" r="3"><title>Round 60 · 145.593 ms</title></circle>
+<path d="M398.26 374v28" stroke="#ac601d" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="393" class="label" text-anchor="end">144.6</text>
+<text x="1017" y="393" class="label" text-anchor="end">172.4</text>
+</g>
+<g fill="#315bd4"><rect x="22" y="423" width="5" height="15" rx="2.5"/>
+<text x="36" y="435" class="" text-anchor="start">0.1.3 · Zstd 9</text>
+<text x="218" y="435" class="muted" text-anchor="end">12.27</text>
+<circle cx="355.52" cy="419.2" r="3"><title>Round 1 · 125.088 ms</title></circle>
+<circle cx="349.87" cy="431.8" r="3"><title>Round 2 · 122.501 ms</title></circle>
+<circle cx="329.81" cy="421.0" r="3"><title>Round 3 · 113.330 ms</title></circle>
+<circle cx="308.25" cy="433.6" r="3"><title>Round 4 · 103.468 ms</title></circle>
+<circle cx="335.71" cy="422.8" r="3"><title>Round 5 · 116.027 ms</title></circle>
+<circle cx="369.85" cy="435.4" r="3"><title>Round 6 · 131.638 ms</title></circle>
+<circle cx="333.04" cy="424.6" r="3"><title>Round 7 · 114.803 ms</title></circle>
+<circle cx="326.59" cy="437.2" r="3"><title>Round 8 · 111.856 ms</title></circle>
+<circle cx="321.94" cy="426.4" r="3"><title>Round 9 · 109.730 ms</title></circle>
+<circle cx="326.86" cy="439.0" r="3"><title>Round 10 · 111.978 ms</title></circle>
+<circle cx="320.31" cy="428.2" r="3"><title>Round 11 · 108.981 ms</title></circle>
+<circle cx="366.21" cy="440.8" r="3"><title>Round 12 · 129.973 ms</title></circle>
+<circle cx="320.75" cy="430.0" r="3"><title>Round 13 · 109.183 ms</title></circle>
+<circle cx="349.29" cy="419.2" r="3"><title>Round 14 · 122.237 ms</title></circle>
+<circle cx="356.08" cy="431.8" r="3"><title>Round 15 · 125.341 ms</title></circle>
+<circle cx="395.51" cy="421.0" r="3"><title>Round 16 · 143.373 ms</title></circle>
+<circle cx="341.62" cy="433.6" r="3"><title>Round 17 · 118.727 ms</title></circle>
+<circle cx="432.57" cy="422.8" r="3"><title>Round 18 · 160.321 ms</title></circle>
+<circle cx="413.77" cy="435.4" r="3"><title>Round 19 · 151.724 ms</title></circle>
+<circle cx="319.42" cy="424.6" r="3"><title>Round 20 · 108.575 ms</title></circle>
+<circle cx="353.0" cy="437.2" r="3"><title>Round 21 · 123.931 ms</title></circle>
+<circle cx="327.49" cy="426.4" r="3"><title>Round 22 · 112.269 ms</title></circle>
+<circle cx="328.21" cy="439.0" r="3"><title>Round 23 · 112.595 ms</title></circle>
+<circle cx="352.63" cy="428.2" r="3"><title>Round 24 · 123.762 ms</title></circle>
+<circle cx="339.56" cy="440.8" r="3"><title>Round 25 · 117.786 ms</title></circle>
+<circle cx="328.42" cy="430.0" r="3"><title>Round 26 · 112.691 ms</title></circle>
+<circle cx="320.7" cy="419.2" r="3"><title>Round 27 · 109.163 ms</title></circle>
+<circle cx="318.91" cy="431.8" r="3"><title>Round 28 · 108.343 ms</title></circle>
+<circle cx="354.5" cy="421.0" r="3"><title>Round 29 · 124.617 ms</title></circle>
+<circle cx="366.95" cy="433.6" r="3"><title>Round 30 · 130.313 ms</title></circle>
+<circle cx="327.52" cy="422.8" r="3"><title>Round 31 · 112.281 ms</title></circle>
+<circle cx="348.19" cy="435.4" r="3"><title>Round 32 · 121.734 ms</title></circle>
+<circle cx="373.46" cy="424.6" r="3"><title>Round 33 · 133.292 ms</title></circle>
+<circle cx="324.05" cy="437.2" r="3"><title>Round 34 · 110.695 ms</title></circle>
+<circle cx="343.19" cy="426.4" r="3"><title>Round 35 · 119.445 ms</title></circle>
+<circle cx="346.39" cy="439.0" r="3"><title>Round 36 · 120.909 ms</title></circle>
+<circle cx="332.35" cy="428.2" r="3"><title>Round 37 · 114.489 ms</title></circle>
+<circle cx="379.35" cy="440.8" r="3"><title>Round 38 · 135.983 ms</title></circle>
+<circle cx="319.94" cy="430.0" r="3"><title>Round 39 · 108.813 ms</title></circle>
+<circle cx="333.4" cy="419.2" r="3"><title>Round 40 · 114.971 ms</title></circle>
+<circle cx="406.85" cy="431.8" r="3"><title>Round 41 · 148.560 ms</title></circle>
+<circle cx="345.15" cy="421.0" r="3"><title>Round 42 · 120.343 ms</title></circle>
+<circle cx="373.87" cy="433.6" r="3"><title>Round 43 · 133.477 ms</title></circle>
+<circle cx="404.04" cy="422.8" r="3"><title>Round 44 · 147.273 ms</title></circle>
+<circle cx="397.08" cy="435.4" r="3"><title>Round 45 · 144.092 ms</title></circle>
+<circle cx="369.15" cy="424.6" r="3"><title>Round 46 · 131.317 ms</title></circle>
+<circle cx="332.42" cy="437.2" r="3"><title>Round 47 · 114.523 ms</title></circle>
+<circle cx="422.3" cy="426.4" r="3"><title>Round 48 · 155.626 ms</title></circle>
+<circle cx="359.13" cy="439.0" r="3"><title>Round 49 · 126.735 ms</title></circle>
+<circle cx="378.0" cy="428.2" r="3"><title>Round 50 · 135.365 ms</title></circle>
+<circle cx="319.59" cy="440.8" r="3"><title>Round 51 · 108.652 ms</title></circle>
+<circle cx="327.82" cy="430.0" r="3"><title>Round 52 · 112.418 ms</title></circle>
+<circle cx="313.45" cy="419.2" r="3"><title>Round 53 · 105.844 ms</title></circle>
+<circle cx="355.93" cy="431.8" r="3"><title>Round 54 · 125.271 ms</title></circle>
+<circle cx="321.28" cy="421.0" r="3"><title>Round 55 · 109.427 ms</title></circle>
+<circle cx="317.1" cy="433.6" r="3"><title>Round 56 · 107.515 ms</title></circle>
+<circle cx="360.03" cy="422.8" r="3"><title>Round 57 · 127.148 ms</title></circle>
+<circle cx="371.41" cy="435.4" r="3"><title>Round 58 · 132.351 ms</title></circle>
+<circle cx="356.81" cy="424.6" r="3"><title>Round 59 · 125.675 ms</title></circle>
+<circle cx="374.87" cy="437.2" r="3"><title>Round 60 · 133.933 ms</title></circle>
+<path d="M346.39 416v28" stroke="#315bd4" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="435" class="label" text-anchor="end">120.9</text>
+<text x="1017" y="435" class="label" text-anchor="end">148.6</text>
+</g>
+<text x="22" y="485" class="label" text-anchor="start">huge.rs</text>
+<text x="218" y="485" class="muted" text-anchor="end">131.8 MiB</text>
+<g fill="#536682"><rect x="22" y="508" width="5" height="15" rx="2.5"/>
+<text x="36" y="520" class="" text-anchor="start">Native MSVC</text>
+<text x="218" y="520" class="muted" text-anchor="end">23.44</text>
+<circle cx="329.57" cy="504.2" r="3"><title>Round 1 · 113.220 ms</title></circle>
+<circle cx="325.16" cy="516.8" r="3"><title>Round 2 · 111.201 ms</title></circle>
+<circle cx="333.02" cy="506.0" r="3"><title>Round 3 · 114.796 ms</title></circle>
+<circle cx="311.81" cy="518.6" r="3"><title>Round 4 · 105.098 ms</title></circle>
+<circle cx="426.73" cy="507.8" r="3"><title>Round 5 · 157.650 ms</title></circle>
+<circle cx="368.84" cy="520.4" r="3"><title>Round 6 · 131.178 ms</title></circle>
+<circle cx="338.86" cy="509.6" r="3"><title>Round 7 · 117.465 ms</title></circle>
+<circle cx="301.74" cy="522.2" r="3"><title>Round 8 · 100.489 ms</title></circle>
+<circle cx="358.81" cy="511.4" r="3"><title>Round 9 · 126.590 ms</title></circle>
+<circle cx="328.37" cy="524.0" r="3"><title>Round 10 · 112.669 ms</title></circle>
+<circle cx="310.52" cy="513.2" r="3"><title>Round 11 · 104.508 ms</title></circle>
+<circle cx="320.61" cy="525.8" r="3"><title>Round 12 · 109.123 ms</title></circle>
+<circle cx="306.51" cy="515.0" r="3"><title>Round 13 · 102.671 ms</title></circle>
+<circle cx="329.36" cy="504.2" r="3"><title>Round 14 · 113.123 ms</title></circle>
+<circle cx="350.41" cy="516.8" r="3"><title>Round 15 · 122.749 ms</title></circle>
+<circle cx="328.87" cy="506.0" r="3"><title>Round 16 · 112.899 ms</title></circle>
+<circle cx="396.46" cy="518.6" r="3"><title>Round 17 · 143.808 ms</title></circle>
+<circle cx="391.18" cy="507.8" r="3"><title>Round 18 · 141.395 ms</title></circle>
+<circle cx="371.82" cy="520.4" r="3"><title>Round 19 · 132.539 ms</title></circle>
+<circle cx="496.86" cy="509.6" r="3"><title>Round 20 · 189.724 ms</title></circle>
+<circle cx="380.45" cy="522.2" r="3"><title>Round 21 · 136.488 ms</title></circle>
+<circle cx="330.07" cy="511.4" r="3"><title>Round 22 · 113.446 ms</title></circle>
+<circle cx="369.2" cy="524.0" r="3"><title>Round 23 · 131.342 ms</title></circle>
+<circle cx="353.46" cy="513.2" r="3"><title>Round 24 · 124.145 ms</title></circle>
+<circle cx="329.85" cy="525.8" r="3"><title>Round 25 · 113.347 ms</title></circle>
+<circle cx="316.15" cy="515.0" r="3"><title>Round 26 · 107.081 ms</title></circle>
+<circle cx="348.24" cy="504.2" r="3"><title>Round 27 · 121.758 ms</title></circle>
+<circle cx="334.53" cy="516.8" r="3"><title>Round 28 · 115.486 ms</title></circle>
+<circle cx="314.19" cy="506.0" r="3"><title>Round 29 · 106.185 ms</title></circle>
+<circle cx="309.11" cy="518.6" r="3"><title>Round 30 · 103.860 ms</title></circle>
+<circle cx="343.44" cy="507.8" r="3"><title>Round 31 · 119.562 ms</title></circle>
+<circle cx="334.3" cy="520.4" r="3"><title>Round 32 · 115.380 ms</title></circle>
+<circle cx="373.17" cy="509.6" r="3"><title>Round 33 · 133.157 ms</title></circle>
+<circle cx="336.75" cy="522.2" r="3"><title>Round 34 · 116.503 ms</title></circle>
+<circle cx="340.14" cy="511.4" r="3"><title>Round 35 · 118.052 ms</title></circle>
+<circle cx="353.88" cy="524.0" r="3"><title>Round 36 · 124.336 ms</title></circle>
+<circle cx="412.69" cy="513.2" r="3"><title>Round 37 · 151.232 ms</title></circle>
+<circle cx="327.38" cy="525.8" r="3"><title>Round 38 · 112.216 ms</title></circle>
+<circle cx="314.47" cy="515.0" r="3"><title>Round 39 · 106.312 ms</title></circle>
+<circle cx="411.85" cy="504.2" r="3"><title>Round 40 · 150.844 ms</title></circle>
+<circle cx="342.71" cy="516.8" r="3"><title>Round 41 · 119.225 ms</title></circle>
+<circle cx="359.9" cy="506.0" r="3"><title>Round 42 · 127.087 ms</title></circle>
+<circle cx="350.07" cy="518.6" r="3"><title>Round 43 · 122.591 ms</title></circle>
+<circle cx="345.99" cy="507.8" r="3"><title>Round 44 · 120.726 ms</title></circle>
+<circle cx="343.81" cy="520.4" r="3"><title>Round 45 · 119.731 ms</title></circle>
+<circle cx="356.56" cy="509.6" r="3"><title>Round 46 · 125.559 ms</title></circle>
+<circle cx="323.66" cy="522.2" r="3"><title>Round 47 · 110.516 ms</title></circle>
+<circle cx="320.84" cy="511.4" r="3"><title>Round 48 · 109.225 ms</title></circle>
+<circle cx="359.08" cy="524.0" r="3"><title>Round 49 · 126.715 ms</title></circle>
+<circle cx="330.63" cy="513.2" r="3"><title>Round 50 · 113.704 ms</title></circle>
+<circle cx="335.4" cy="525.8" r="3"><title>Round 51 · 115.885 ms</title></circle>
+<circle cx="306.71" cy="515.0" r="3"><title>Round 52 · 102.766 ms</title></circle>
+<circle cx="383.64" cy="504.2" r="3"><title>Round 53 · 137.945 ms</title></circle>
+<circle cx="315.55" cy="516.8" r="3"><title>Round 54 · 106.804 ms</title></circle>
+<circle cx="342.5" cy="506.0" r="3"><title>Round 55 · 119.133 ms</title></circle>
+<circle cx="369.62" cy="518.6" r="3"><title>Round 56 · 131.533 ms</title></circle>
+<circle cx="339.95" cy="507.8" r="3"><title>Round 57 · 117.966 ms</title></circle>
+<circle cx="357.86" cy="520.4" r="3"><title>Round 58 · 126.156 ms</title></circle>
+<circle cx="330.24" cy="509.6" r="3"><title>Round 59 · 113.524 ms</title></circle>
+<circle cx="309.36" cy="522.2" r="3"><title>Round 60 · 103.977 ms</title></circle>
+<path d="M339.95 501v28" stroke="#536682" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="520" class="label" text-anchor="end">118.0</text>
+<text x="1017" y="520" class="label" text-anchor="end">150.8</text>
+</g>
+<g fill="#ac601d"><rect x="22" y="550" width="5" height="15" rx="2.5"/>
+<text x="36" y="562" class="" text-anchor="start">0.1.2 · Zstd 3</text>
+<text x="218" y="562" class="muted" text-anchor="end">14.17</text>
+<circle cx="376.93" cy="546.2" r="3"><title>Round 1 · 134.877 ms</title></circle>
+<circle cx="357.22" cy="558.8" r="3"><title>Round 2 · 125.865 ms</title></circle>
+<circle cx="388.13" cy="548.0" r="3"><title>Round 3 · 140.000 ms</title></circle>
+<circle cx="371.51" cy="560.6" r="3"><title>Round 4 · 132.397 ms</title></circle>
+<circle cx="459.63" cy="549.8" r="3"><title>Round 5 · 172.697 ms</title></circle>
+<circle cx="469.37" cy="562.4" r="3"><title>Round 6 · 177.153 ms</title></circle>
+<circle cx="402.15" cy="551.6" r="3"><title>Round 7 · 146.411 ms</title></circle>
+<circle cx="385.75" cy="564.2" r="3"><title>Round 8 · 138.910 ms</title></circle>
+<circle cx="378.89" cy="553.4" r="3"><title>Round 9 · 135.771 ms</title></circle>
+<circle cx="371.39" cy="566.0" r="3"><title>Round 10 · 132.344 ms</title></circle>
+<circle cx="388.78" cy="555.2" r="3"><title>Round 11 · 140.294 ms</title></circle>
+<circle cx="381.45" cy="567.8" r="3"><title>Round 12 · 136.943 ms</title></circle>
+<circle cx="382.58" cy="557.0" r="3"><title>Round 13 · 137.458 ms</title></circle>
+<circle cx="407.81" cy="546.2" r="3"><title>Round 14 · 148.999 ms</title></circle>
+<circle cx="389.41" cy="558.8" r="3"><title>Round 15 · 140.583 ms</title></circle>
+<circle cx="368.7" cy="548.0" r="3"><title>Round 16 · 131.112 ms</title></circle>
+<circle cx="433.11" cy="560.6" r="3"><title>Round 17 · 160.570 ms</title></circle>
+<circle cx="395.94" cy="549.8" r="3"><title>Round 18 · 143.571 ms</title></circle>
+<circle cx="392.26" cy="562.4" r="3"><title>Round 19 · 141.885 ms</title></circle>
+<circle cx="407.45" cy="551.6" r="3"><title>Round 20 · 148.835 ms</title></circle>
+<circle cx="402.06" cy="564.2" r="3"><title>Round 21 · 146.369 ms</title></circle>
+<circle cx="373.75" cy="553.4" r="3"><title>Round 22 · 133.424 ms</title></circle>
+<circle cx="380.73" cy="566.0" r="3"><title>Round 23 · 136.613 ms</title></circle>
+<circle cx="403.97" cy="555.2" r="3"><title>Round 24 · 147.243 ms</title></circle>
+<circle cx="395.28" cy="567.8" r="3"><title>Round 25 · 143.270 ms</title></circle>
+<circle cx="362.59" cy="557.0" r="3"><title>Round 26 · 128.316 ms</title></circle>
+<circle cx="433.89" cy="546.2" r="3"><title>Round 27 · 160.927 ms</title></circle>
+<circle cx="388.05" cy="558.8" r="3"><title>Round 28 · 139.963 ms</title></circle>
+<circle cx="362.27" cy="548.0" r="3"><title>Round 29 · 128.172 ms</title></circle>
+<circle cx="378.35" cy="560.6" r="3"><title>Round 30 · 135.525 ms</title></circle>
+<circle cx="410.65" cy="549.8" r="3"><title>Round 31 · 150.299 ms</title></circle>
+<circle cx="402.65" cy="562.4" r="3"><title>Round 32 · 146.638 ms</title></circle>
+<circle cx="400.35" cy="551.6" r="3"><title>Round 33 · 145.588 ms</title></circle>
+<circle cx="408.72" cy="564.2" r="3"><title>Round 34 · 149.416 ms</title></circle>
+<circle cx="500.38" cy="553.4" r="3"><title>Round 35 · 191.333 ms</title></circle>
+<circle cx="410.35" cy="566.0" r="3"><title>Round 36 · 150.160 ms</title></circle>
+<circle cx="474.09" cy="555.2" r="3"><title>Round 37 · 179.311 ms</title></circle>
+<circle cx="429.88" cy="567.8" r="3"><title>Round 38 · 159.092 ms</title></circle>
+<circle cx="357.09" cy="557.0" r="3"><title>Round 39 · 125.804 ms</title></circle>
+<circle cx="446.55" cy="546.2" r="3"><title>Round 40 · 166.717 ms</title></circle>
+<circle cx="383.95" cy="558.8" r="3"><title>Round 41 · 138.086 ms</title></circle>
+<circle cx="419.26" cy="548.0" r="3"><title>Round 42 · 154.237 ms</title></circle>
+<circle cx="382.97" cy="560.6" r="3"><title>Round 43 · 137.638 ms</title></circle>
+<circle cx="432.04" cy="549.8" r="3"><title>Round 44 · 160.078 ms</title></circle>
+<circle cx="403.84" cy="562.4" r="3"><title>Round 45 · 147.184 ms</title></circle>
+<circle cx="455.55" cy="551.6" r="3"><title>Round 46 · 170.829 ms</title></circle>
+<circle cx="422.94" cy="564.2" r="3"><title>Round 47 · 155.918 ms</title></circle>
+<circle cx="387.61" cy="553.4" r="3"><title>Round 48 · 139.761 ms</title></circle>
+<circle cx="498.38" cy="566.0" r="3"><title>Round 49 · 190.420 ms</title></circle>
+<circle cx="422.87" cy="555.2" r="3"><title>Round 50 · 155.885 ms</title></circle>
+<circle cx="388.49" cy="567.8" r="3"><title>Round 51 · 140.162 ms</title></circle>
+<circle cx="362.3" cy="557.0" r="3"><title>Round 52 · 128.186 ms</title></circle>
+<circle cx="392.49" cy="546.2" r="3"><title>Round 53 · 141.994 ms</title></circle>
+<circle cx="404.75" cy="558.8" r="3"><title>Round 54 · 147.597 ms</title></circle>
+<circle cx="417.42" cy="548.0" r="3"><title>Round 55 · 153.391 ms</title></circle>
+<circle cx="379.73" cy="560.6" r="3"><title>Round 56 · 136.156 ms</title></circle>
+<circle cx="370.69" cy="549.8" r="3"><title>Round 57 · 132.024 ms</title></circle>
+<circle cx="404.63" cy="562.4" r="3"><title>Round 58 · 147.545 ms</title></circle>
+<circle cx="434.4" cy="551.6" r="3"><title>Round 59 · 161.157 ms</title></circle>
+<circle cx="385.17" cy="564.2" r="3"><title>Round 60 · 138.645 ms</title></circle>
+<path d="M395.94 543v28" stroke="#ac601d" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="562" class="label" text-anchor="end">143.6</text>
+<text x="1017" y="562" class="label" text-anchor="end">177.2</text>
+</g>
+<g fill="#315bd4"><rect x="22" y="592" width="5" height="15" rx="2.5"/>
+<text x="36" y="604" class="" text-anchor="start">0.1.3 · Zstd 9</text>
+<text x="218" y="604" class="muted" text-anchor="end">12.27</text>
+<circle cx="331.72" cy="588.2" r="3"><title>Round 1 · 114.200 ms</title></circle>
+<circle cx="324.61" cy="600.8" r="3"><title>Round 2 · 110.949 ms</title></circle>
+<circle cx="319.95" cy="590.0" r="3"><title>Round 3 · 108.820 ms</title></circle>
+<circle cx="333.09" cy="602.6" r="3"><title>Round 4 · 114.829 ms</title></circle>
+<circle cx="323.07" cy="591.8" r="3"><title>Round 5 · 110.244 ms</title></circle>
+<circle cx="385.91" cy="604.4" r="3"><title>Round 6 · 138.982 ms</title></circle>
+<circle cx="364.43" cy="593.6" r="3"><title>Round 7 · 129.158 ms</title></circle>
+<circle cx="384.34" cy="606.2" r="3"><title>Round 8 · 138.264 ms</title></circle>
+<circle cx="370.22" cy="595.4" r="3"><title>Round 9 · 131.808 ms</title></circle>
+<circle cx="332.64" cy="608.0" r="3"><title>Round 10 · 114.622 ms</title></circle>
+<circle cx="343.35" cy="597.2" r="3"><title>Round 11 · 119.520 ms</title></circle>
+<circle cx="311.2" cy="609.8" r="3"><title>Round 12 · 104.816 ms</title></circle>
+<circle cx="361.76" cy="599.0" r="3"><title>Round 13 · 127.938 ms</title></circle>
+<circle cx="352.4" cy="588.2" r="3"><title>Round 14 · 123.660 ms</title></circle>
+<circle cx="327.08" cy="600.8" r="3"><title>Round 15 · 112.078 ms</title></circle>
+<circle cx="338.33" cy="590.0" r="3"><title>Round 16 · 117.223 ms</title></circle>
+<circle cx="688.81" cy="602.6" r="3"><title>Round 17 · 277.506 ms</title></circle>
+<circle cx="396.53" cy="591.8" r="3"><title>Round 18 · 143.840 ms</title></circle>
+<circle cx="379.82" cy="604.4" r="3"><title>Round 19 · 136.197 ms</title></circle>
+<circle cx="352.81" cy="593.6" r="3"><title>Round 20 · 123.845 ms</title></circle>
+<circle cx="324.31" cy="606.2" r="3"><title>Round 21 · 110.813 ms</title></circle>
+<circle cx="332.89" cy="595.4" r="3"><title>Round 22 · 114.735 ms</title></circle>
+<circle cx="564.65" cy="608.0" r="3"><title>Round 23 · 220.725 ms</title></circle>
+<circle cx="353.96" cy="597.2" r="3"><title>Round 24 · 124.370 ms</title></circle>
+<circle cx="331.79" cy="609.8" r="3"><title>Round 25 · 114.233 ms</title></circle>
+<circle cx="354.51" cy="599.0" r="3"><title>Round 26 · 124.625 ms</title></circle>
+<circle cx="353.74" cy="588.2" r="3"><title>Round 27 · 124.272 ms</title></circle>
+<circle cx="372.14" cy="600.8" r="3"><title>Round 28 · 132.687 ms</title></circle>
+<circle cx="337.81" cy="590.0" r="3"><title>Round 29 · 116.987 ms</title></circle>
+<circle cx="343.8" cy="602.6" r="3"><title>Round 30 · 119.725 ms</title></circle>
+<circle cx="353.93" cy="591.8" r="3"><title>Round 31 · 124.357 ms</title></circle>
+<circle cx="348.1" cy="604.4" r="3"><title>Round 32 · 121.692 ms</title></circle>
+<circle cx="338.81" cy="593.6" r="3"><title>Round 33 · 117.444 ms</title></circle>
+<circle cx="373.68" cy="606.2" r="3"><title>Round 34 · 133.392 ms</title></circle>
+<circle cx="325.84" cy="595.4" r="3"><title>Round 35 · 111.514 ms</title></circle>
+<circle cx="357.17" cy="608.0" r="3"><title>Round 36 · 125.838 ms</title></circle>
+<circle cx="419.44" cy="597.2" r="3"><title>Round 37 · 154.316 ms</title></circle>
+<circle cx="354.91" cy="609.8" r="3"><title>Round 38 · 124.808 ms</title></circle>
+<circle cx="414.24" cy="599.0" r="3"><title>Round 39 · 151.941 ms</title></circle>
+<circle cx="514.52" cy="588.2" r="3"><title>Round 40 · 197.799 ms</title></circle>
+<circle cx="356.27" cy="600.8" r="3"><title>Round 41 · 125.428 ms</title></circle>
+<circle cx="362.81" cy="590.0" r="3"><title>Round 42 · 128.420 ms</title></circle>
+<circle cx="378.32" cy="602.6" r="3"><title>Round 43 · 135.513 ms</title></circle>
+<circle cx="355.21" cy="591.8" r="3"><title>Round 44 · 124.944 ms</title></circle>
+<circle cx="345.54" cy="604.4" r="3"><title>Round 45 · 120.519 ms</title></circle>
+<circle cx="352.91" cy="593.6" r="3"><title>Round 46 · 123.891 ms</title></circle>
+<circle cx="354.51" cy="606.2" r="3"><title>Round 47 · 124.622 ms</title></circle>
+<circle cx="325.14" cy="595.4" r="3"><title>Round 48 · 111.192 ms</title></circle>
+<circle cx="341.78" cy="608.0" r="3"><title>Round 49 · 118.804 ms</title></circle>
+<circle cx="407.65" cy="597.2" r="3"><title>Round 50 · 148.925 ms</title></circle>
+<circle cx="337.64" cy="609.8" r="3"><title>Round 51 · 116.908 ms</title></circle>
+<circle cx="399.8" cy="599.0" r="3"><title>Round 52 · 145.338 ms</title></circle>
+<circle cx="330.67" cy="588.2" r="3"><title>Round 53 · 113.721 ms</title></circle>
+<circle cx="361.43" cy="600.8" r="3"><title>Round 54 · 127.788 ms</title></circle>
+<circle cx="346.57" cy="590.0" r="3"><title>Round 55 · 120.994 ms</title></circle>
+<circle cx="401.43" cy="602.6" r="3"><title>Round 56 · 146.079 ms</title></circle>
+<circle cx="345.84" cy="591.8" r="3"><title>Round 57 · 120.657 ms</title></circle>
+<circle cx="369.56" cy="604.4" r="3"><title>Round 58 · 131.508 ms</title></circle>
+<circle cx="444.84" cy="593.6" r="3"><title>Round 59 · 165.933 ms</title></circle>
+<circle cx="376.12" cy="606.2" r="3"><title>Round 60 · 134.505 ms</title></circle>
+<path d="M353.96 585v28" stroke="#315bd4" stroke-width="3.5" stroke-linecap="round"/>
+<text x="922" y="604" class="label" text-anchor="end">124.4</text>
+<text x="1017" y="604" class="label" text-anchor="end">165.9</text>
+</g>
+<text x="22" y="703" class="muted" text-anchor="start">Each dot is one process. Vertical marks show medians. The time axis is in milliseconds.</text>
+</svg>

@@ -1,5 +1,8 @@
+mod block;
+
 use crate::config::{Codec, DebugFormat};
 use anyhow::{Result, ensure};
+pub(crate) use block::Filter;
 use flate2::{Compression, write::ZlibEncoder};
 use misa77::CompressionMode;
 use rayon::prelude::*;
@@ -8,6 +11,9 @@ use std::{borrow::Cow, io::Write, ops::Range};
 const BLOCK: usize = 1 << 20;
 pub const HEADER: usize = 24;
 const HAS_FIXUPS: u64 = 1 << 62;
+// In this mode the lower 31 bits hold the unpadded byte count.
+// Otherwise the format word is the fixed stride (1, 2 or 4 bytes).
+const ULEB_GAPS: u32 = 1 << 31;
 // One native 8-byte slot and at least one tagged gap per field.
 pub const MIN_FIXUP_BYTES: usize = 9;
 
@@ -51,6 +57,7 @@ pub enum SlotStorage {
 /// record. Only complete pointer words in these ranges are linker-addressable.
 pub struct DataRecord {
     pub bytes: Vec<u8>,
+    pub shuffle_saved: usize,
     literals: Vec<(Range<usize>, usize)>,
 }
 
@@ -122,15 +129,15 @@ impl Codec {
         input: &[u8],
         readonly: bool,
         min_saving: usize,
-    ) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .record_with_literals(
-                input,
-                readonly,
-                std::slice::from_ref(&(0..input.len())),
-                min_saving,
-            )?
-            .map(|record| record.bytes))
+        shuffle: bool,
+    ) -> Result<Option<DataRecord>> {
+        self.record_with_literals(
+            input,
+            readonly,
+            std::slice::from_ref(&(0..input.len())),
+            min_saving,
+            shuffle,
+        )
     }
 
     /// Fields must be sorted in destination order, with their original
@@ -151,6 +158,7 @@ impl Codec {
         }
         let mut end = 0;
         let mut max_gap = 0;
+        let mut uleb_len = 0;
         let mut covered = input.len();
         for &(offset, field) in fields {
             let width = field.width();
@@ -162,20 +170,31 @@ impl Codec {
             {
                 return Ok(None);
             }
-            max_gap = max_gap.max(offset - end);
+            let gap = offset - end;
+            max_gap = max_gap.max(gap);
+            // Tags occupy the low two bits of an aligned gap and cannot
+            // change its ULEB128 length. Zero also occupies one byte.
+            uleb_len += 1 + (gap | 1).ilog2() as usize / 7;
             end = offset + width;
             covered -= width;
         }
-        // Use the smallest fixed width that fits every gap in this record.
-        // Aligned gaps leave the tag bits free even for adjacent fields.
+        // Keep direct indexing unless sparse outliers make a variable
+        // stream smaller after the native slot array's alignment.
         let stride = match max_gap {
             0..=0xff => 1,
             0x100..=0xffff => 2,
             _ => 4,
         };
-        let trailer = 8
-            + usize::from(storage == SlotStorage::ElfRelro) * 8
-            + (count * stride).next_multiple_of(8);
+        let fixed = (count * stride).next_multiple_of(8);
+        let padded = uleb_len.next_multiple_of(8);
+        let variable = padded < fixed;
+        let format = if variable {
+            // count <= u32::MAX / MIN_FIXUP_BYTES and uleb_len < count * 4.
+            ULEB_GAPS | uleb_len as u32
+        } else {
+            stride as u32
+        };
+        let trailer = 8 + usize::from(storage == SlotStorage::ElfRelro) * 8 + fixed.min(padded);
         let overhead = trailer + count * 8;
         if covered < minimum || input.len().saturating_sub(overhead) <= min_saving {
             return Ok(None);
@@ -196,26 +215,39 @@ impl Codec {
                 masked.to_mut()[range].fill(0);
             }
         }
-        let Some(mut bytes) =
-            self.record(&masked, readonly, min_saving.saturating_add(overhead))?
+        let Some(DataRecord { mut bytes, .. }) = self.record(
+            &masked,
+            readonly,
+            min_saving.saturating_add(overhead),
+            false,
+        )?
         else {
             return Ok(None);
         };
         let info = input.len() as u64 | ((readonly as u64) << 63) | HAS_FIXUPS;
         bytes[8..16].copy_from_slice(&info.to_le_bytes());
         bytes.extend_from_slice(&(count as u32).to_le_bytes());
-        bytes.extend_from_slice(&(stride as u32).to_le_bytes());
+        bytes.extend_from_slice(&format.to_le_bytes());
         let reference = bytes.len();
         if storage == SlotStorage::ElfRelro {
             bytes.extend_from_slice(&0u64.to_le_bytes());
         }
         let mut previous = 0;
         for &(offset, field) in fields {
-            let tagged = (offset - previous) as u32 | field as u32;
-            bytes.extend_from_slice(&tagged.to_le_bytes()[..stride]);
+            let mut tagged = (offset - previous) as u32 | field as u32;
+            if variable {
+                while tagged >= 0x80 {
+                    bytes.push(tagged as u8 | 0x80);
+                    tagged >>= 7;
+                }
+                bytes.push(tagged as u8);
+            } else {
+                bytes.extend_from_slice(&tagged.to_le_bytes()[..stride]);
+            }
             previous = offset + field.width();
         }
         bytes.resize(bytes.len().next_multiple_of(8), 0);
+        debug_assert_eq!(bytes.len() - reference + 8, trailer);
         let slot_position = if storage == SlotStorage::ElfRelro {
             reference
         } else {
@@ -236,6 +268,7 @@ impl Codec {
         readonly: bool,
         tables: &[Range<usize>],
         min_saving: usize,
+        shuffle: bool,
     ) -> Result<Option<DataRecord>> {
         let mut blocks = Vec::new();
         let mut cursor = 0;
@@ -252,18 +285,22 @@ impl Codec {
             cursor = table.end;
         }
         total += literal_size(&input[cursor..]);
+        let try_shuffle = shuffle && readonly && input.len().is_multiple_of(4);
         let parts = blocks
             .par_iter()
-            .map(|(_, block)| self.compress(block))
+            .map(|(_, data)| {
+                let filter =
+                    (try_shuffle && data.len() >= 4096).then_some(block::delta_shuffle as Filter);
+                self.encode_block(data, filter)
+            })
             .collect::<Result<Vec<_>>>()?;
-        for ((_, block), compressed) in blocks.iter().zip(&parts) {
-            total += 8 + block.len().min(compressed.len()).next_multiple_of(8);
-        }
+        total += parts.iter().map(|b| b.span()).sum::<usize>();
         if input.len().saturating_sub(total) <= min_saving {
             return Ok(None);
         }
         let mut record = DataRecord {
             bytes: Vec::with_capacity(total),
+            shuffle_saved: parts.iter().map(|b| b.saved).sum(),
             literals: Vec::new(),
         };
         record.bytes.extend_from_slice(&0u64.to_le_bytes());
@@ -276,49 +313,12 @@ impl Codec {
         cursor = 0;
         for ((position, block), compressed) in blocks.into_iter().zip(parts) {
             append_literal(&mut record, input, cursor..position)?;
-            let stored = if compressed.len() < block.len() {
-                &compressed[..]
-            } else {
-                block
-            };
-            let out = &mut record.bytes;
-            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(block.len() as u32).to_le_bytes());
-            out.extend_from_slice(stored);
-            out.resize(out.len().next_multiple_of(8), 0);
+            compressed.append_to(&mut record.bytes);
             cursor = position + block.len();
         }
         append_literal(&mut record, input, cursor..input.len())?;
         debug_assert_eq!(record.bytes.len(), total);
         Ok(Some(record))
-    }
-
-    /// Compress an image section in fixed-size blocks using the active Rayon pool.
-    /// Produces the 8-byte `(u32 stored, u32 raw)` + 8-byte-padded block stream
-    /// expected by `pk_unpack_blocks`.
-    pub fn compress_blocks(self, input: &[u8], block_size: usize) -> Result<Vec<u8>> {
-        let parts = input
-            .par_chunks(block_size)
-            .map(|block| self.compress(block))
-            .collect::<Result<Vec<_>>>()?;
-        let total: usize = input
-            .chunks(block_size)
-            .zip(&parts)
-            .map(|(block, compressed)| 8 + block.len().min(compressed.len()).next_multiple_of(8))
-            .sum();
-        let mut out = Vec::with_capacity(total);
-        for (block, compressed) in input.chunks(block_size).zip(parts) {
-            let stored = if compressed.len() < block.len() {
-                &compressed[..]
-            } else {
-                block
-            };
-            out.extend_from_slice(&u32::try_from(stored.len())?.to_le_bytes());
-            out.extend_from_slice(&u32::try_from(block.len())?.to_le_bytes());
-            out.extend_from_slice(stored);
-            out.resize(out.len().next_multiple_of(8), 0);
-        }
-        Ok(out)
     }
 }
 
@@ -333,7 +333,7 @@ pub fn dwarf(
         let level = if let Codec::Zstd(level) = codec {
             level
         } else {
-            3
+            crate::config::DEFAULT_ZSTD_LEVEL
         };
         (
             object::elf::ELFCOMPRESS_ZSTD,
@@ -395,9 +395,10 @@ mod tests {
                     .unwrap()
                     .install(|| {
                         codec
-                            .record(&input, true, codec.decoder_cost())
+                            .record(&input, true, codec.decoder_cost(), true)
                             .unwrap()
                             .unwrap()
+                            .bytes
                     })
             };
             let data = encode(1);
@@ -419,6 +420,7 @@ mod tests {
                     true,
                     &[16..BLOCK + 24, BLOCK + 40..n - 16],
                     codec.decoder_cost(),
+                    false,
                 )
                 .unwrap()
                 .unwrap();
@@ -462,6 +464,28 @@ mod tests {
                 &1u32.to_le_bytes()[..width]
             );
             assert!(trailer[8 + 2 * width..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn one_large_gap_does_not_widen_all_native_fields() {
+        let raw = vec![0; 128 * 1024];
+        let fields: Vec<_> = (0..1024)
+            .map(|i| (65536 + i * 8, Field::Relative32))
+            .collect();
+        for storage in [SlotStorage::Coff, SlotStorage::ElfRelro] {
+            let record = Codec::Zstd(3)
+                .relocated_record(&raw, true, &fields, 0, 0, storage)
+                .unwrap()
+                .unwrap();
+            let blocks = u64::from_le_bytes(record.bytes[16..24].try_into().unwrap());
+            let trailer = &record.bytes[HEADER + blocks as usize..];
+            assert_eq!(&trailer[4..8], &(ULEB_GAPS | 1026).to_le_bytes());
+            let gaps = &trailer[8 + usize::from(storage == SlotStorage::ElfRelro) * 8..];
+            assert_eq!(gaps.len(), 1032);
+            assert_eq!(&gaps[..3], &[0x82, 0x80, 0x04]);
+            assert!(gaps[3..1026].iter().all(|&b| b == 6));
+            assert_eq!(record.slots.len(), fields.len() * 8);
         }
     }
 

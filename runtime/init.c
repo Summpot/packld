@@ -1,12 +1,17 @@
 #include <stdint.h>
 #include "early.h"
+#include "shuffle.h"
 
 typedef unsigned char byte;
 int packld_decode_v1(byte *, size_t, const byte *, size_t);
 
 #ifdef _WIN32
 __declspec(dllimport) int __stdcall VirtualProtect(void *, size_t, unsigned long, unsigned long *);
-__attribute__((section(".pkld$a"), used, aligned(8))) static const uint64_t first = 0;
+// The PE image pass may hand the complete read-only stream to the entry
+// workers. The low bit is set only in the resulting image, never in an object.
+// Keep this marker in sync with src/image/pe/assets.rs.
+#define PK_DATA_V1 UINT64_C(0x315441444c4b5000)
+__attribute__((section(".pkld$a"), used, aligned(8))) static const volatile uint64_t first = PK_DATA_V1;
 __attribute__((section(".pkld$z"), used, aligned(8))) static const uint64_t last = 0;
 static int seal(byte *address, size_t n) {
     unsigned long old;
@@ -32,7 +37,7 @@ static uint64_t u64(const byte *p) {
 static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t end) {
     if (end - pos < 8) __builtin_trap();
     uint64_t header = u64((const byte *)pos);
-    size_t count = (uint32_t)header, stride = header >> 32;
+    size_t count = (uint32_t)header, format = header >> 32;
     pos += 8;
 #ifndef _WIN32
     // ELF's loader has already relocated the separate .data.rel.ro array.
@@ -40,12 +45,18 @@ static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t
     const byte *slots = (const byte *)(pos + u64((const byte *)pos));
     pos += 8;
 #endif
-    if (!count || count > size / 4 || (stride != 1 && stride != 2 && stride != 4))
+    // The high bit selects ULEB128, with the exact byte count in the
+    // remaining bits. COFF needs this length to locate the aligned slots.
+    unsigned variable = format >> 31;
+    if (!count || count > size / 4 ||
+        (!variable && format != 1 && format != 2 && format != 4))
         __builtin_trap();
+    size_t length = variable ? (format & 0x7fffffffu) : count * format;
+    size_t padded = (length + 7) & ~(size_t)7;
+    if (padded > end - pos || length < count) __builtin_trap();
     const byte *gaps = (const byte *)pos;
-    size_t length = (count * stride + 7) & ~(size_t)7;
-    if (length > end - pos) __builtin_trap();
-    pos += length;
+    const byte *limit = gaps + length;
+    pos += padded;
 #ifdef _WIN32
     if (count > (end - pos) / 8) __builtin_trap();
     const byte *slots = (const byte *)pos;
@@ -54,8 +65,16 @@ static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t
     size_t previous = 0;
     for (size_t i = 0; i < count; ++i) {
         uint32_t tagged = 0;
-        if (stride == 1) tagged = gaps[i];
-        else if (stride == 2) __builtin_memcpy(&tagged, gaps + 2 * i, 2);
+        if (variable) {
+            for (unsigned shift = 0;; shift += 7) {
+                if (gaps == limit) __builtin_trap();
+                unsigned b = *gaps++;
+                if (shift == 28 && b > 15) __builtin_trap();
+                tagged |= (b & 127u) << shift;
+                if (b < 128) break;
+            }
+        } else if (format == 1) tagged = gaps[i];
+        else if (format == 2) __builtin_memcpy(&tagged, gaps + 2 * i, 2);
         else __builtin_memcpy(&tagged, gaps + 4 * i, 4);
         size_t offset = previous + (tagged & ~3u);
         unsigned kind = tagged & 3u;
@@ -71,6 +90,7 @@ static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t
             __builtin_memcpy(out + offset, &value, 4);
         previous = offset + width;
     }
+    if (variable && gaps != limit) __builtin_trap();
     return pos;
 }
 
@@ -99,14 +119,18 @@ static void unpack(uintptr_t pos, uintptr_t end) {
         for (size_t left = length; left;) {
             if (left < 8) __builtin_trap();
             uint64_t header = u64(p);
-            size_t stored = (uint32_t)header, raw = header >> 32;
+            unsigned filtered = (uint32_t)header >> 31;
+            size_t stored = (uint32_t)header & 0x7fffffffu, raw = header >> 32;
             size_t padded = (stored + 7) & ~(size_t)7;
-            if (!stored || padded > left - 8 || stored > raw || raw > size - written)
+            if (!stored || padded > left - 8 || stored > raw || raw > size - written ||
+                (filtered && stored == raw))
                 __builtin_trap();
             if (stored == raw)
                 PACKLD_COPY(out + written, p + 8, raw);
             else if (!packld_decode_v1(out + written, raw, p + 8, stored))
                 __builtin_trap();
+            else if (filtered)
+                pk_unshuffle(out + written, raw);
             p += 8 + padded;
             left -= 8 + padded;
             written += raw;
@@ -121,7 +145,9 @@ static void unpack(uintptr_t pos, uintptr_t end) {
 
 #ifdef _WIN32
 static int initialize(void) {
-    unpack((uintptr_t)&first + 8, (uintptr_t)&last);
+    if (first != (PK_DATA_V1 | 1)) {
+        unpack((uintptr_t)&first + 8, (uintptr_t)&last);
+    }
     return 0;
 }
 __attribute__((section(".CRT$XIAA"), used)) static int (*const init_hook)(void) = initialize;

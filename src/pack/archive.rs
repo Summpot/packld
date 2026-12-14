@@ -16,7 +16,7 @@ use std::{
 };
 
 const HEADER: usize = 60;
-const PROBE: usize = HEADER + 20;
+const PROBE: usize = HEADER + super::PROBE_BYTES;
 
 struct Member<'a> {
     offset: usize,
@@ -182,7 +182,7 @@ pub fn transform<'a>(input: impl ReadRef<'a>, policy: &Policy) -> Result<Output>
     let mut read_ahead = PROBE;
     while at < length {
         // Dense runs of short import members share one read. Sparse members
-        // need only a header and the first 20 bytes of the object.
+        // need only the archive header and the object identification prefix.
         let needed = (length - at).min(PROBE);
         ensure!(needed >= HEADER, "incomplete archive header");
         if at + needed > base + window.len() {
@@ -203,7 +203,7 @@ pub fn transform<'a>(input: impl ReadRef<'a>, policy: &Policy) -> Result<Output>
         let begin = at + HEADER;
         ensure!(size <= length - begin, "truncated archive member");
         read_ahead = if size <= 512 { 8192 } else { PROBE };
-        let magic = &h[HEADER..HEADER + size.min(20)];
+        let magic = &h[HEADER..HEADER + size.min(super::PROBE_BYTES)];
         let candidate = if matches!(name, b"/" | b"//" | b"/SYM64/") {
             false
         } else {
@@ -333,6 +333,7 @@ mod tests {
         }
 
         let policy = Policy {
+            shuffle: true,
             codec: Codec::Zstd(3),
             min_bytes: 128 * 1024,
             group_readonly: true,

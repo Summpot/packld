@@ -10,6 +10,9 @@ const _: usize = BUNDLE_LEN;
 static TEMPLATES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.bin"));
 pub use archive::materialize as materialize_thin;
 
+/// Enough for ELF identification, regular COFF and the complete BigObj header.
+pub const PROBE_BYTES: usize = size_of::<::object::pe::AnonObjectHeaderBigobj>();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     LinuxX64,
@@ -27,11 +30,7 @@ impl Target {
                 _ => None,
             }
         } else {
-            match bytes.get(..2)? {
-                [0x64, 0x86] => Some(Self::WindowsX64),
-                [0x64, 0xaa] => Some(Self::WindowsArm64),
-                _ => None,
-            }
+            coff::target(bytes)
         }
     }
 
@@ -135,6 +134,7 @@ pub struct Stub {
 #[derive(Clone, Copy)]
 pub struct Policy {
     pub codec: Codec,
+    pub shuffle: bool,
     pub min_bytes: usize,
     pub group_readonly: bool,
     pub data: Data,
@@ -198,6 +198,7 @@ pub struct Stats {
     pub target: Option<Target>,
     pub assets: u64,
     pub fixups: u64,
+    pub shuffle_saved: u64,
     pub dwarf: u64,
     pub members: u64,
     pub raw: u64,
@@ -229,6 +230,7 @@ impl Stats {
         self.packed += other.packed;
         self.assets += other.assets;
         self.fixups += other.fixups;
+        self.shuffle_saved += other.shuffle_saved;
         self.dwarf += other.dwarf;
         self.members += other.members;
         self.keep.extend(other.keep);
@@ -292,10 +294,10 @@ pub fn possible<'a>(
 pub fn object(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     match Target::detect(bytes) {
         Some(Target::LinuxX64 | Target::LinuxArm64) => elf::transform(bytes, policy),
-        Some(Target::WindowsX64 | Target::WindowsArm64)
+        Some(target @ (Target::WindowsX64 | Target::WindowsArm64))
             if bytes.len() >= policy.min_bytes && policy.data != Data::Off =>
         {
-            coff::transform(bytes, policy)
+            coff::transform(bytes, target, policy)
         }
         _ => Ok(None),
     }

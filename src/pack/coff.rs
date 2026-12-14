@@ -7,10 +7,11 @@ use object::{
     LittleEndian as LE,
     pe::*,
     pod,
-    read::coff::{CoffFile, ImageSymbol as _},
+    read::coff::{CoffFile, CoffHeader, ImageSymbol as _},
 };
 use std::{collections::BTreeMap, ops::Range};
 
+const ANON_SIGNATURE: &[u8] = &[0, 0, 0xff, 0xff];
 const MAX_LITERAL_BYTES: usize = 64 * 1024;
 
 fn field(target: Target, kind: u16) -> Option<Field> {
@@ -69,6 +70,67 @@ fn candidate(sh: &ImageSectionHeader, target: Target, policy: &Policy) -> bool {
         && sh.pointer_to_raw_data.get(LE) != 0
 }
 
+// BigObj and short import-library members both start with 00 00 ff ff.
+// Check the version and class ID before reading a BigObj machine or count.
+pub(super) fn target(bytes: &[u8]) -> Option<Target> {
+    let machine = if bytes.starts_with(ANON_SIGNATURE) {
+        AnonObjectHeaderBigobj::parse(bytes, &mut 0).ok()?.machine()
+    } else {
+        u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?)
+    };
+    match machine {
+        IMAGE_FILE_MACHINE_AMD64 => Some(Target::WindowsX64),
+        IMAGE_FILE_MACHINE_ARM64 => Some(Target::WindowsArm64),
+        _ => None,
+    }
+}
+
+// Only the file header and symbol stride differ. Keep section selection,
+// COMDAT handling, and relocation rewriting identical for both formats.
+trait EditableHeader: CoffHeader {
+    fn can_append(&self) -> bool;
+    fn update(&mut self, symbols_at: u32, symbols: u32);
+}
+
+impl EditableHeader for ImageFileHeader {
+    fn can_append(&self) -> bool {
+        self.size_of_optional_header.get(LE) == 0
+            && self.number_of_sections.get(LE) < IMAGE_SYM_SECTION_MAX - 1
+    }
+
+    fn update(&mut self, symbols_at: u32, symbols: u32) {
+        self.pointer_to_symbol_table.set(LE, symbols_at);
+        self.number_of_symbols.set(LE, symbols);
+        self.number_of_sections
+            .set(LE, self.number_of_sections.get(LE) + 1);
+    }
+}
+
+impl EditableHeader for AnonObjectHeaderBigobj {
+    fn can_append(&self) -> bool {
+        // A metadata-bearing object has additional file offsets we cannot move.
+        self.flags.get(LE) == 0
+            && self.size_of_data.get(LE) == 0
+            && self.meta_data_size.get(LE) == 0
+            && self.meta_data_offset.get(LE) == 0
+            && self.number_of_sections() < i32::MAX as u32
+    }
+
+    fn update(&mut self, symbols_at: u32, symbols: u32) {
+        self.pointer_to_symbol_table.set(LE, symbols_at);
+        self.number_of_symbols.set(LE, symbols);
+        self.number_of_sections
+            .set(LE, self.number_of_sections() + 1);
+    }
+}
+
+fn table_layout<H: EditableHeader>(magic: &[u8]) -> Option<(usize, usize)> {
+    let (header, _) = pod::from_bytes::<H>(magic).ok()?;
+    header
+        .can_append()
+        .then_some((size_of::<H>(), header.number_of_sections() as usize))
+}
+
 /// A conservative upper bound from the COFF header table alone. Long names
 /// need the string table, so let the full parser decide those cases.
 pub(super) fn possible<'a>(
@@ -79,17 +141,18 @@ pub(super) fn possible<'a>(
     target: Target,
     policy: &Policy,
 ) -> bool {
-    let Ok((header, _)) = pod::from_bytes::<ImageFileHeader>(magic) else {
-        return true;
+    let layout = if magic.starts_with(ANON_SIGNATURE) {
+        table_layout::<AnonObjectHeaderBigobj>(magic)
+    } else {
+        table_layout::<ImageFileHeader>(magic)
     };
-    let count = usize::from(header.number_of_sections.get(LE));
-    if header.size_of_optional_header.get(LE) != 0
-        || IMAGE_SIZEOF_FILE_HEADER + count * IMAGE_SIZEOF_SECTION_HEADER > size
-    {
+    let Some((start, count)) = layout else {
+        return false;
+    };
+    if start + count * IMAGE_SIZEOF_SECTION_HEADER > size {
         return true;
     }
-    let Ok(sections) = input
-        .read_slice_at::<ImageSectionHeader>((offset + IMAGE_SIZEOF_FILE_HEADER) as u64, count)
+    let Ok(sections) = input.read_slice_at::<ImageSectionHeader>((offset + start) as u64, count)
     else {
         return true;
     };
@@ -109,22 +172,31 @@ pub(super) fn possible<'a>(
     false
 }
 
-pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
-    let file = CoffFile::<_, ImageFileHeader>::parse(bytes)?;
+pub fn transform(bytes: &[u8], target: Target, policy: &Policy) -> Result<Option<Changed>> {
+    if bytes.starts_with(ANON_SIGNATURE) {
+        rewrite::<AnonObjectHeaderBigobj>(bytes, target, policy)
+    } else {
+        rewrite::<ImageFileHeader>(bytes, target, policy)
+    }
+}
+
+fn rewrite<H: EditableHeader>(
+    bytes: &[u8],
+    target: Target,
+    policy: &Policy,
+) -> Result<Option<Changed>> {
+    // Skip optional headers and BigObj metadata before attempting to parse
+    // their offsets as a plain section table.
+    if table_layout::<H>(bytes).is_none() {
+        return Ok(None);
+    }
+    let file = CoffFile::<_, H>::parse(bytes)?;
     let mut header = *file.coff_header();
-    let target = match header.machine.get(LE) {
-        IMAGE_FILE_MACHINE_AMD64 => Target::WindowsX64,
-        IMAGE_FILE_MACHINE_ARM64 => Target::WindowsArm64,
-        _ => return Ok(None),
-    };
-    let count = header.number_of_sections.get(LE);
-    let symbol_offset = header.pointer_to_symbol_table.get(LE) as usize;
-    let header_size = IMAGE_SIZEOF_FILE_HEADER + usize::from(count) * IMAGE_SIZEOF_SECTION_HEADER;
-    if count >= IMAGE_SYM_SECTION_MAX - 1
-        || header.size_of_optional_header.get(LE) != 0
-        || symbol_offset < header_size
-        || symbol_offset > bytes.len()
-    {
+    let count = header.number_of_sections();
+    let symbol_size = size_of::<H::ImageSymbol>();
+    let symbol_offset = header.pointer_to_symbol_table() as usize;
+    let header_size = size_of::<H>() + count as usize * IMAGE_SIZEOF_SECTION_HEADER;
+    if symbol_offset < header_size || symbol_offset > bytes.len() {
         return Ok(None);
     }
     let symbols = file.coff_symbol_table();
@@ -154,16 +226,16 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         let Some(anchor) = selected.get_mut(&(symbol.section_number() as usize - 1)) else {
             continue;
         };
-        if symbol.storage_class == IMAGE_SYM_CLASS_STATIC
-            && symbol.number_of_aux_symbols == 1
+        if symbol.storage_class() == IMAGE_SYM_CLASS_STATIC
+            && symbol.number_of_aux_symbols() == 1
             && symbol.typ() == 0
         {
             anchor.selection = symbols.aux_section(idx)?.selection;
             anchor.symbol = Some(idx.0.try_into()?);
-            anchor.aux = Some((idx.0 + 1) * IMAGE_SIZEOF_SYMBOL);
+            anchor.aux = Some((idx.0 + 1) * symbol_size);
         } else if anchor.symbol.is_none()
             && matches!(
-                symbol.storage_class,
+                symbol.storage_class(),
                 IMAGE_SYM_CLASS_STATIC | IMAGE_SYM_CLASS_EXTERNAL
             )
         {
@@ -214,9 +286,9 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             let external = !policy.gnu
                 && field != Field::Relative32
                 && target_symbol.section_number() == 0
-                && target_symbol.storage_class == IMAGE_SYM_CLASS_EXTERNAL
+                && target_symbol.storage_class() == IMAGE_SYM_CLASS_EXTERNAL
                 && target_symbol.value() == 0
-                && target_symbol.number_of_aux_symbols == 0;
+                && target_symbol.number_of_aux_symbols() == 0;
             if target_symbol.section_number() <= 0 && !external {
                 break;
             }
@@ -238,15 +310,20 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         };
         let mut positions = Vec::with_capacity(sorted.len());
         let record = if let Some(tables) = tables {
-            let Some(record) = policy
-                .codec
-                .record_with_literals(raw, readonly, &tables, saving)?
+            let Some(record) = policy.codec.record_with_literals(
+                raw,
+                readonly,
+                &tables,
+                saving,
+                policy.shuffle && sorted.is_empty(),
+            )?
             else {
                 continue;
             };
             for &(offset, _, _) in &sorted {
                 positions.push(record.literal_offset(offset)?);
             }
+            stats.shuffle_saved += record.shuffle_saved as u64;
             record.bytes
         } else {
             let fields: Vec<_> = sorted.iter().map(|r| (r.0, r.1)).collect();
@@ -379,10 +456,12 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     out.extend_from_slice(&relocs);
     headers.push(storage);
     let symbols_start = out.len();
-    header
-        .pointer_to_symbol_table
-        .set(LE, symbols_start.try_into()?);
-    header.number_of_sections.set(LE, count + 1);
+    let n = header.number_of_symbols();
+    header.update(
+        symbols_start.try_into()?,
+        n.checked_add(u32::from(policy.gnu))
+            .context("COFF symbol overflow")?,
+    );
     if policy.gnu {
         // The GNU PE garbage collector needs a named root. Deliberately do
         // not advertise this private symbol in the archive's lazy index.
@@ -390,8 +469,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             "__packld_keep_{}_{}",
             policy.input_index, policy.member_offset
         );
-        let n = header.number_of_symbols.get(LE);
-        let strs = symbol_offset + n as usize * IMAGE_SIZEOF_SYMBOL;
+        let strs = symbol_offset + n as usize * symbol_size;
         let old = u32::from_le_bytes(
             bytes
                 .get(strs..strs + 4)
@@ -403,15 +481,17 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             "invalid COFF string table"
         );
         let new_len = u32::try_from(old as usize + key.len() + 1)?;
-        header
-            .number_of_symbols
-            .set(LE, n.checked_add(1).context("COFF symbol overflow")?);
         out.extend_from_slice(&bytes[symbol_offset..strs]);
-        let mut entry = [0u8; IMAGE_SIZEOF_SYMBOL];
-        entry[4..8].copy_from_slice(&old.to_le_bytes());
-        entry[12..14].copy_from_slice(&(count + 1).to_le_bytes());
-        entry[16] = IMAGE_SYM_CLASS_EXTERNAL;
-        out.extend_from_slice(&entry);
+        // External symbol with a long name, zero value and no auxiliaries.
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&old.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        if H::is_type_bigobj() {
+            out.extend_from_slice(&(count + 1).to_le_bytes());
+        } else {
+            out.extend_from_slice(&u16::try_from(count + 1)?.to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0, IMAGE_SYM_CLASS_EXTERNAL, 0]);
         out.extend_from_slice(&new_len.to_le_bytes());
         out.extend_from_slice(&bytes[strs + 4..strs + old as usize]);
         out.extend_from_slice(key.as_bytes());
@@ -423,14 +503,13 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     }
     for (offset, size) in aux_edits {
         let pos = symbols_start + offset;
-        out[pos - IMAGE_SIZEOF_SYMBOL..pos - IMAGE_SIZEOF_SYMBOL + 8]
-            .copy_from_slice(b".pkldb\0\0");
+        out[pos - symbol_size..pos - symbol_size + 8].copy_from_slice(b".pkldb\0\0");
         out[pos..pos + 4].copy_from_slice(&size.to_le_bytes());
         out[pos + 4..pos + 6].fill(0);
         out[pos + 8..pos + 12].fill(0);
     }
-    out[..IMAGE_SIZEOF_FILE_HEADER].copy_from_slice(pod::bytes_of(&header));
-    out[IMAGE_SIZEOF_FILE_HEADER..header_size + IMAGE_SIZEOF_SECTION_HEADER]
+    out[..size_of::<H>()].copy_from_slice(pod::bytes_of(&header));
+    out[size_of::<H>()..header_size + IMAGE_SIZEOF_SECTION_HEADER]
         .copy_from_slice(pod::bytes_of_slice(&headers));
     Ok(Some(Changed { bytes: out, stats }))
 }
@@ -438,6 +517,109 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bigobj_keeps_wide_sections_and_symbol_indexes_in_objects_and_archives() {
+        use crate::{
+            config::{Codec, Data, DebugFormat},
+            pack,
+        };
+        use std::io::Write;
+
+        // The section number and the GNU root must both exceed 16 bits.
+        const COUNT: usize = 65537;
+        const SIZE: usize = 256 * 1024 - 1;
+        let data_at = pack::PROBE_BYTES + COUNT * size_of::<ImageSectionHeader>();
+        let sym_at = data_at + SIZE + 1;
+        let mut bytes = vec![0; sym_at + 2 * size_of::<ImageSymbolEx>()];
+        let (header, _) = pod::from_bytes_mut::<AnonObjectHeaderBigobj>(&mut bytes).unwrap();
+        header.sig2.set(LE, u16::MAX);
+        header.machine.set(LE, IMAGE_FILE_MACHINE_AMD64);
+        header.number_of_sections.set(LE, COUNT as u32);
+        header.pointer_to_symbol_table.set(LE, sym_at as u32);
+        header.number_of_symbols.set(LE, 2);
+        // Short imports have the same signature, but not the version and CLSID.
+        assert_eq!(Target::detect(pod::bytes_of(header)), None);
+        header.version.set(LE, 2);
+        assert_eq!(Target::detect(pod::bytes_of(header)), None);
+        header.class_id = ANON_OBJECT_HEADER_BIGOBJ_CLASS_ID;
+        assert_eq!(
+            Target::detect(pod::bytes_of(header)),
+            Some(Target::WindowsX64)
+        );
+        header.machine.set(LE, IMAGE_FILE_MACHINE_ARM64);
+        assert_eq!(
+            Target::detect(pod::bytes_of(header)),
+            Some(Target::WindowsArm64)
+        );
+        header.machine.set(LE, IMAGE_FILE_MACHINE_AMD64);
+
+        let (section, _) = pod::from_bytes_mut::<ImageSectionHeader>(
+            &mut bytes[data_at - IMAGE_SIZEOF_SECTION_HEADER..],
+        )
+        .unwrap();
+        section.name = *b".rdata\0\0";
+        section.pointer_to_raw_data.set(LE, data_at as u32);
+        section.size_of_raw_data.set(LE, SIZE as u32);
+        section.characteristics.set(
+            LE,
+            IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_LNK_COMDAT,
+        );
+        let (sym, rest) = pod::from_bytes_mut::<ImageSymbolEx>(&mut bytes[sym_at..]).unwrap();
+        sym.name = *b".rdata\0\0";
+        sym.section_number.set(LE, COUNT as i32);
+        sym.storage_class = IMAGE_SYM_CLASS_STATIC;
+        sym.number_of_aux_symbols = 1;
+        let (aux, _) = pod::from_bytes_mut::<ImageAuxSymbolSection>(rest).unwrap();
+        aux.selection = IMAGE_COMDAT_SELECT_NODUPLICATES;
+        aux.length.set(LE, SIZE as u32);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+
+        let policy = Policy {
+            shuffle: true,
+            codec: Codec::Zstd(3),
+            min_bytes: 128 * 1024,
+            group_readonly: true,
+            data: Data::Auto,
+            debug: DebugFormat::Off,
+            shared: false,
+            gnu: true,
+            input_index: 3,
+            member_offset: 0,
+        };
+        let change = pack::object(&bytes, &policy).unwrap().unwrap();
+        assert_eq!(change.stats.assets, 1);
+        let file = CoffFile::<_, AnonObjectHeaderBigobj>::parse(&*change.bytes).unwrap();
+        assert_eq!(file.coff_header().number_of_sections(), COUNT as u32 + 1);
+        let symbols = file.coff_symbol_table();
+        let anchor = object::SymbolIndex(0);
+        assert_eq!(symbols.symbol(anchor).unwrap().name, *b".pkldb\0\0");
+        assert_eq!(
+            symbols.aux_section(anchor).unwrap().length.get(LE),
+            SIZE as u32 + 1
+        );
+        let root = symbols.symbol(object::SymbolIndex(2)).unwrap();
+        assert_eq!(root.section_number(), COUNT as i32 + 1);
+        assert_eq!(root.name(symbols.strings()).unwrap(), b"__packld_keep_3_0");
+
+        let mut archive = b"!<arch>\n".to_vec();
+        writeln!(archive, "{:<48}{:<10}\x60", "big.obj/", bytes.len()).unwrap();
+        archive.extend_from_slice(&bytes);
+        let result = pack::archive::transform(
+            &*archive,
+            &Policy {
+                gnu: false,
+                ..policy
+            },
+        )
+        .unwrap();
+        assert_eq!(result.stats.members, 1);
+        assert_eq!(result.stats.assets, 1);
+
+        let (header, _) = pod::from_bytes_mut::<AnonObjectHeaderBigobj>(&mut bytes).unwrap();
+        header.meta_data_size.set(LE, 4);
+        assert!(pack::object(&bytes, &policy).unwrap().is_none());
+    }
 
     #[test]
     fn data_tables_keep_pointer_words_between_and_around_tables() {

@@ -96,15 +96,21 @@ fn build_stub(
         "-fvisibility=hidden",
         "-fno-builtin",
         "-fno-jump-tables",
-        "-mgeneral-regs-only",
         "-fno-asynchronous-unwind-tables",
         "-fno-unwind-tables",
         "-ffunction-sections",
         "-fdata-sections",
         "-DPACKLD_STUB_BUILD",
     ];
+    // Both targets have baseline SIMD. The Windows entry helper and worker
+    // use the Microsoft ABI to preserve nonvolatile vector registers.
+    if codec == "zstd" {
+        cflags.push("-DPACKLD_STUB_ZSTD");
+    }
     if arch == "aarch64" {
         cflags.push("-ffixed-x18");
+    } else if os == "windows" {
+        cflags.push("-mno-red-zone");
     }
 
     let stub_src = if os == "windows" {
@@ -114,10 +120,13 @@ fn build_stub(
     };
     let stub_obj = out.join(format!("{arch}-{os}-{codec}-stub.o"));
     let dec_obj = out.join(format!("{arch}-{os}-{codec}-dec.o"));
+    let bcj_obj = out.join(format!("{arch}-{os}-{codec}-bcj.o"));
     let linked = out.join(format!("{arch}-{os}-{codec}-stub.elf"));
 
+    // Keep the entry and scheduling code small. Decoder loops have their
+    // own optimization levels and are linked into the same stub below.
     compile_unit(
-        tc, &triple, arch, "stub", stub_src, &stub_obj, &cflags, "-Os",
+        tc, &triple, arch, "stub", stub_src, &stub_obj, &cflags, "-Oz",
     );
     compile_unit(
         tc,
@@ -127,7 +136,18 @@ fn build_stub(
         &format!("runtime/{codec}.c"),
         &dec_obj,
         &cflags,
-        "-Os",
+        if codec == "misa77" { "-O2" } else { "-Os" },
+    );
+
+    compile_unit(
+        tc,
+        &triple,
+        arch,
+        "stub",
+        "runtime/bcj.c",
+        &bcj_obj,
+        &cflags,
+        "-O2",
     );
 
     let entry = if os == "windows" {
@@ -153,6 +173,7 @@ fn build_stub(
         .args(["-T", "runtime/stub.ld"])
         .arg(&stub_obj)
         .arg(&dec_obj)
+        .arg(&bcj_obj)
         .arg("-o")
         .arg(&linked)
         .status()

@@ -1,13 +1,16 @@
+mod blocks;
 mod elf;
 mod pe;
 
-use crate::{config::Codec, pack::Target};
+use crate::{
+    config::{Codec, Config, Flavor},
+    pack::{Stats, Target},
+};
 use anyhow::{Context, Result};
 use std::{fs, path::Path};
 use tempfile::NamedTempFile;
 
 pub const STUB_MAGIC: u64 = 0x504B_4C44_5354_5542;
-pub const FLAG_ZSTD: u64 = 1;
 pub const CODE_BLOCK_SIZE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Default)]
@@ -25,12 +28,17 @@ pub struct StubConfig {
     pub image_base_delta: i64,
     pub preferred_base: u64,
     pub page_size: u64,
-    pub flags: u64,
+    pub decode_jobs: u32,
+    pub native_prefix: u32,
+    pub assets_rva: u32,
+    pub assets_len: u32,
+    pub assets_output_rva: u32,
+    pub assets_output_len: u32,
 }
 
 impl StubConfig {
-    pub fn encode(self) -> [u8; 120] {
-        let fields: [u64; 15] = [
+    pub fn encode(self) -> [u8; 136] {
+        let fields: [u64; 17] = [
             STUB_MAGIC,
             self.stub_size,
             self.payload_delta as u64,
@@ -45,9 +53,11 @@ impl StubConfig {
             self.image_base_delta as u64,
             self.preferred_base,
             self.page_size,
-            self.flags,
+            u64::from(self.decode_jobs) | (u64::from(self.native_prefix) << 32),
+            u64::from(self.assets_rva) | (u64::from(self.assets_len) << 32),
+            u64::from(self.assets_output_rva) | (u64::from(self.assets_output_len) << 32),
         ];
-        let mut buf = [0u8; 120];
+        let mut buf = [0u8; 136];
         for (i, v) in fields.into_iter().enumerate() {
             buf[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
         }
@@ -61,24 +71,39 @@ pub struct CodeStats {
     pub packed: u64,
     pub saved: u64,
     pub target: Target,
+    pub decode_jobs: usize,
+    pub prefix: usize,
+    pub bcj_blocks: usize,
+    pub bcj_saved: usize,
+    pub parallel_assets: usize,
 }
 
 pub fn pack_image(
     path: &Path,
     codec: Codec,
-    jobs: usize,
-    has_runtime: bool,
+    config: &Config,
+    stats: &Stats,
+    flavor: Flavor,
 ) -> Result<Option<CodeStats>> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(_) => return Ok(None),
     };
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(config.jobs)
+        .build()?;
     let packed = pool.install(|| {
         if bytes.starts_with(b"MZ") {
-            pe::pack(&bytes, codec)
+            let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;
+            pe::pack(&bytes, codec, config, plain_assets)
         } else if bytes.starts_with(b"\x7fELF") {
-            elf::pack(&bytes, codec, has_runtime)
+            elf::pack(
+                &bytes,
+                codec,
+                stats.assets > 0,
+                config.code_prefix,
+                config.bcj,
+            )
         } else {
             Ok(None)
         }

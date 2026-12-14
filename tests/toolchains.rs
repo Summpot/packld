@@ -7,6 +7,9 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "support/misa77.rs"]
+mod misa77_cases;
+
 const PACKLD: &str = env!("CARGO_BIN_EXE_packld");
 const MSVC: bool = cfg!(target_env = "msvc");
 
@@ -39,7 +42,8 @@ fn run(cmd: &mut Command) -> Output {
     let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
     assert!(
         out.status.success(),
-        "{cmd:?}\n{}\n{}",
+        "{cmd:?} ({})\n{}\n{}",
+        out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -374,15 +378,21 @@ fn dense_fields_keep_native_absolute_and_site_relative_values() {
             .arg(source(file))
             .args(["-o", obj]));
     }
+    run(program("clang", root)
+        .args(["-c", "-DLARGE_FIRST_GAP"])
+        .arg(source("fields.S"))
+        .args(["-o", "mixed.o"]));
     let input = fs::read(root.join("fields.o")).unwrap();
     let output = exe(root, "rows");
     let mut baseline = 0;
-    for (mode, codec, minimum, count) in [
-        ("off", "zstd", None, 0),
-        ("marked", "zstd", None, 0),
-        ("auto", "zstd", Some("131072"), 1),
-        ("auto", "zstd", None, 2),
-        ("auto", "misa77", None, 2),
+    for (mode, codec, minimum, count, obj) in [
+        ("off", "zstd", None, 0, "fields.o"),
+        ("marked", "zstd", None, 0, "fields.o"),
+        ("auto", "zstd", Some("131072"), 1, "fields.o"),
+        ("auto", "zstd", None, 2, "fields.o"),
+        ("auto", "misa77", None, 2, "fields.o"),
+        ("auto", "zstd", None, 2, "mixed.o"),
+        ("auto", "misa77", None, 2, "mixed.o"),
     ] {
         let mut cmd = program(PACKLD, root);
         cmd.env("PACKLD_TRACE", "1")
@@ -408,7 +418,7 @@ fn dense_fields_keep_native_absolute_and_site_relative_values() {
                 "rows",
             ]);
         }
-        let link = run(cmd.args(["main.o", "fields.o"]));
+        let link = run(cmd.args(["main.o", obj]));
         let log = String::from_utf8_lossy(&link.stderr);
         let bytes = fs::read(&output).unwrap();
         assert!(log.contains(&format!("assets={count} ")), "{log}");
@@ -427,6 +437,183 @@ fn dense_fields_keep_native_absolute_and_site_relative_values() {
         run(&mut program(&output, root));
     }
     assert_eq!(input, fs::read(root.join("fields.o")).unwrap());
+}
+
+#[cfg(any(target_os = "linux", target_env = "msvc"))]
+#[test]
+fn block_local_filters_round_trip_calls_and_embedded_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Keep enough ordinary padding for both codecs to pack even with BCJ off.
+    let mut calls = vec![0x90; 1 << 20];
+    // At least four 256 KiB blocks per worker for the automatic PE path.
+    while calls.len() < 2 << 20 {
+        let pos = calls.len() as u32;
+        if cfg!(target_arch = "aarch64") {
+            let bl = 0x9400_0000 | ((pos / 4).wrapping_neg() & 0x03ff_ffff);
+            calls.extend_from_slice(&bl.to_le_bytes());
+        } else {
+            calls.push(0xe8);
+            calls.extend_from_slice(&(pos + 5).wrapping_neg().to_le_bytes());
+        }
+    }
+    // Straddle vector boundaries with nested E8 bytes, invalid high
+    // bytes and values that wrap at both ends of the signed 25-bit range.
+    for (i, page) in calls[1 << 20..]
+        .as_chunks_mut::<4096>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let offset = 60 + (i % 9);
+        page[offset..offset + 20].copy_from_slice(&[
+            0xe8, 0xe8, 0xe8, 0xe8, 0x7f, 0xe8, 0xff, 0xff, 0xff, 0, 0xe8, 0, 0, 0, 0xff, 0xe8,
+            0xe8, 0xe8, 0xe8, 0xff,
+        ]);
+    }
+    calls.extend_from_slice(&[0xe8; 4]);
+    let hash = calls
+        .iter()
+        .fold(0u32, |h, &b| h.wrapping_mul(31).wrapping_add(b.into()));
+    fs::write(root.join("branches.bin"), &calls).unwrap();
+    // Include wraparound, more than one data block and an incomplete tile.
+    let count = 262_144 + 4119;
+    let numbers = (0u32..count)
+        .flat_map(|i| i.wrapping_mul(0x9e37_79b9).to_le_bytes())
+        .collect::<Vec<_>>();
+    fs::write(root.join("numbers.bin"), numbers).unwrap();
+    run(program("clang", root)
+        .args(["-O2", "-c"])
+        .arg(format!("-DBRANCH_HASH={hash}u"))
+        .arg(format!("-DBRANCH_LEN={}", calls.len()))
+        .arg(format!("-DNUMBER_LEN={count}"))
+        .arg(source("branches.c"))
+        .args(["-o", "branches.o"]));
+    for codec in ["zstd", "misa77"] {
+        for (mode, jobs, filtered) in [
+            ("auto", "8", MSVC),
+            ("auto", "1", false),
+            ("on", "1", true),
+            ("off", "8", false),
+        ] {
+            let mut cmd = program(PACKLD, root);
+            cmd.env("PACKLD_TRACE", "1")
+                .env("PACKLD_ALGORITHM", codec)
+                .env("PACKLD_DECODE_JOBS", jobs)
+                .env("PACKLD_SHUFFLE", if mode == "off" { "0" } else { "1" })
+                .env("PACKLD_BCJ", mode);
+            if MSVC {
+                cmd.args([
+                    "/nologo",
+                    "/guard:no",
+                    "/defaultlib:libcmt",
+                    "/defaultlib:kernel32",
+                    "/out:branches.exe",
+                ]);
+            } else {
+                cmd.args(["-pie", "-Wl,-z,separate-code", "-o", "branches"]);
+            }
+            let log = run(cmd.arg("branches.o"));
+            let trace = String::from_utf8_lossy(&log.stderr);
+            assert!(trace.contains("bcj_blocks="), "{trace}");
+            assert!(trace.contains("shuffle_saved="), "{trace}");
+            assert_eq!(trace.contains("shuffle_saved=0 "), mode == "off", "{trace}");
+            if MSVC && jobs == "8" && mode == "auto" {
+                assert!(trace.contains("parallel_assets=2 "), "{trace}");
+            }
+            assert_eq!(
+                trace.contains("bcj_blocks=0 bcj_saved=0 "),
+                !filtered,
+                "{trace}"
+            );
+            run(&mut program(exe(root, "branches"), root));
+        }
+    }
+}
+
+#[cfg(target_env = "msvc")]
+#[test]
+fn pe_decode_jobs_respect_tls_and_native_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Include an incompressible full block between compressed ones. The
+    // decoder must copy stored bytes and claim the next output offset.
+    let mut state = 17u32;
+    let mut noise = vec![0u8; 2 * 262144 + 7];
+    for byte in &mut noise {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (state >> 24) as u8;
+    }
+    fs::write(root.join("noise.bin"), noise).unwrap();
+    for (obj, mode) in [("plain.obj", "-UWITH_TLS"), ("tls.obj", "-DWITH_TLS")] {
+        run(program("clang", root)
+            .args(["-O2", "-c", mode])
+            .arg(source("pe_code.c"))
+            .args(["-o", obj]));
+    }
+    for codec in ["zstd", "misa77"] {
+        for (obj, jobs, requested, prefix, cap) in [
+            ("plain.obj", "auto", "0", 0, 8),
+            ("plain.obj", "2", "1048575", 1048576, 2),
+            ("plain.obj", "1", "0", 0, 1),
+            ("tls.obj", "8", "1048576", 1048576, 1),
+        ] {
+            // Windows can still have the preceding executable mapped after it exits.
+            let exe = format!("rows-{codec}-{jobs}.exe");
+            let log = run(program(PACKLD, root)
+                .env("PACKLD_TRACE", "1")
+                .env("PACKLD_ALGORITHM", codec)
+                .env("PACKLD_DECODE_JOBS", jobs)
+                .env("PACKLD_CODE_PREFIX", requested)
+                .args([
+                    "/nologo",
+                    "/guard:no",
+                    "/defaultlib:libcmt",
+                    "/defaultlib:kernel32",
+                ])
+                .arg(format!("/out:{exe}"))
+                .arg(obj));
+            let trace = String::from_utf8_lossy(&log.stderr);
+            assert!(
+                trace.contains(&format!("code_prefix={prefix} decode_jobs={cap} ")),
+                "{trace}"
+            );
+            let batch = if cap > 1 { 2 } else { 0 };
+            assert!(trace.contains("assets=2 "), "{trace}");
+            assert!(
+                trace.contains(&format!("parallel_assets={batch} ")),
+                "{trace}"
+            );
+            let bytes = fs::read(root.join(&exe)).unwrap();
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            let text = file.section_by_name(".text").unwrap();
+            assert_eq!(text.data().unwrap().len(), prefix);
+            assert!(
+                matches!(text.flags(), object::SectionFlags::Coff { characteristics }
+                if characteristics & pe::IMAGE_SCN_MEM_EXECUTE == 0)
+            );
+            let payload = file.section_by_name(".pkdata").unwrap().data().unwrap();
+            let mut pos = 0;
+            let mut has_stored_block = false;
+            while pos + 8 <= payload.len() {
+                let word = |p| u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+                let (stored, raw) = (word(pos) & 0x7fff_ffff, word(pos + 4));
+                if stored == raw {
+                    assert_eq!(word(pos), raw, "raw block must not be filtered");
+                }
+                if raw != 262144 {
+                    break;
+                }
+                has_stored_block |= raw == stored;
+                pos += 8 + stored.next_multiple_of(8);
+            }
+            assert!(has_stored_block, "missing raw block in {codec} test");
+            // Only parallel images have thread imports in the added IAT.
+            let meta = file.section_by_name(".pkmeta").unwrap().data().unwrap();
+            assert_eq!(meta[40..48] != [0; 8], cap > 1);
+            run(&mut program(root.join(&exe), root));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

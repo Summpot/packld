@@ -83,6 +83,7 @@ fn pc64(out: &mut Vec<u8>, target: Target, offset: usize, symbol: u32, addend: u
 struct Asset {
     candidate: Candidate,
     record: RelocatedRecord,
+    shuffle_saved: usize,
     fixups: Vec<Rela>,
 }
 
@@ -99,14 +100,19 @@ fn encode(
     let raw = table.section(SectionIndex(c.index))?.data(LE, bytes)?;
     let saving = policy.min_saving(c.readonly);
     let mut fixups = Vec::new();
+    let mut shuffle_saved = 0;
     let record = match relocations {
         Relocations::Unsupported => return Ok(None),
         Relocations::None => {
-            let Some(bytes) = policy.codec.record(raw, c.readonly, saving)? else {
+            let Some(data) = policy
+                .codec
+                .record(raw, c.readonly, saving, policy.shuffle)?
+            else {
                 return Ok(None);
             };
+            shuffle_saved = data.shuffle_saved;
             RelocatedRecord {
-                bytes,
+                bytes: data.bytes,
                 slots: vec![],
                 slot_position: 0,
             }
@@ -169,6 +175,7 @@ fn encode(
     Ok(Some(Asset {
         candidate: c,
         record,
+        shuffle_saved,
         fixups,
     }))
 }
@@ -374,6 +381,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             let packed = asset.record.bytes.len() + asset.record.slots.len();
             budget.section(target, asset.candidate.size, packed, true);
             budget.fixups += asset.fixups.len() as u64;
+            budget.shuffle_saved += asset.shuffle_saved as u64;
             assets.push(asset);
         }
     }
@@ -392,6 +400,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         candidate: c,
         record,
         fixups,
+        ..
     } in assets
     {
         let sh = &mut headers[c.index];

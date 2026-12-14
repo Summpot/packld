@@ -24,6 +24,25 @@ fn image(machine: u16, page: usize) -> Vec<u8> {
 }
 
 #[test]
+fn requested_prefix_is_page_aligned_and_may_exclude_the_entire_segment() {
+    let mut bytes = image(EM_X86_64, 4096);
+    bytes[0x1fff] = 42;
+    let (out, stats) = pack(&bytes, Codec::Misa77(1), false, 0x2001, Bcj::Auto)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.prefix, 0x3000);
+    assert_eq!(stats.raw, (LEN - 0x3000) as u64);
+    assert_eq!(&out[0x1000..0x3000], &bytes[0x1000..0x3000]);
+    for requested in [LEN, usize::MAX] {
+        assert!(
+            pack(&bytes, Codec::Zstd(3), false, requested, Bcj::Auto)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn only_compress_pages_after_the_last_native_write() {
     for (machine, kind, page, boundary) in [
         (EM_X86_64, R_X86_64_RELATIVE, 4096, 0x7000),
@@ -46,14 +65,20 @@ fn only_compress_pages_after_the_last_native_write() {
         put_u64(&mut bytes, 0x400, 0x5ffc);
         put_u64(&mut bytes, 0x408, kind.into());
         put_u64(&mut bytes, 0x5ffc, 0x1234_5678_9abc_def0);
-        let (out, stats) = pack(&bytes, Codec::Zstd(3), false).unwrap().unwrap();
+        let (out, stats) = pack(&bytes, Codec::Zstd(3), false, 0, Bcj::Auto)
+            .unwrap()
+            .unwrap();
         assert_eq!(u64_le(&out, 24), boundary as u64);
         assert_eq!(&out[0x200..boundary], &bytes[0x200..boundary]);
         assert_eq!(stats.raw, (LEN - boundary) as u64);
         assert_eq!(u64_le(&out, LOAD + 40), LEN as u64);
         assert_eq!(out.len() % page, 0);
         put_u64(&mut bytes, 0x400, (LEN - 8) as u64);
-        assert!(pack(&bytes, Codec::Zstd(3), false).unwrap().is_none());
+        assert!(
+            pack(&bytes, Codec::Zstd(3), false, 0, Bcj::Auto)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -73,7 +98,11 @@ fn combined_load_keeps_the_entire_dynamic_string_table_and_section_indices() {
     put_u64(&mut bytes, 0x210, DT_STRSZ.into());
     put_u64(&mut bytes, 0x218, 0x4001);
     // Without section bounds, the end of the table cannot be established.
-    assert!(pack(&bytes, Codec::Zstd(3), false).unwrap().is_none());
+    assert!(
+        pack(&bytes, Codec::Zstd(3), false, 0, Bcj::Auto)
+            .unwrap()
+            .is_none()
+    );
 
     bytes.resize(LEN + 4 * 64 + 1, 0);
     put_u64(&mut bytes, 40, LEN as u64);
@@ -102,7 +131,9 @@ fn combined_load_keeps_the_entire_dynamic_string_table_and_section_indices() {
         put_u64(&mut bytes, sh + 24, start);
         put_u64(&mut bytes, sh + 32, size as u64);
     }
-    let (out, stats) = pack(&bytes, Codec::Zstd(3), false).unwrap().unwrap();
+    let (out, stats) = pack(&bytes, Codec::Zstd(3), false, 0, Bcj::Auto)
+        .unwrap()
+        .unwrap();
     assert_eq!(u64_le(&out, 24), 0x6000);
     let shift = stats.saved as usize;
     assert_eq!(u64_le(&out, 40) as usize, LEN - shift);
@@ -128,10 +159,16 @@ fn a_partial_first_page_is_preserved_and_a_shared_last_page_is_rejected() {
     put_u64(&mut bytes, EXTRA + 48, 4096);
     bytes[0x500..0x1000].fill(0x4b);
     bytes[LEN - 0x100..].fill(0x7a);
-    assert!(pack(&bytes, Codec::Misa77(1), false).unwrap().is_none());
+    assert!(
+        pack(&bytes, Codec::Misa77(1), false, 0, Bcj::Auto)
+            .unwrap()
+            .is_none()
+    );
 
     put_u64(&mut bytes, EXTRA + 16, (LEN + 0x1f00) as u64);
-    let (out, stats) = pack(&bytes, Codec::Misa77(1), false).unwrap().unwrap();
+    let (out, stats) = pack(&bytes, Codec::Misa77(1), false, 0, Bcj::Auto)
+        .unwrap()
+        .unwrap();
     assert_eq!(u64_le(&out, 24), 0x2000);
     assert_eq!(&out[0x500..0x1000], &bytes[0x500..0x1000]);
     assert_eq!((0x500 + u64_le(&out, LOAD + 32)) % 4096, 0);

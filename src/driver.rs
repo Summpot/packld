@@ -198,7 +198,7 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
         ..plan.policy
     };
     if (skip && !stable_path) || len >= 8 * 1024 * 1024 {
-        let mut magic = [0; 20];
+        let mut magic = [0; pack::PROBE_BYTES];
         let count = usize::try_from(len.min(magic.len() as u64))?;
         let bytes = &mut magic[..count];
         file.read_exact(bytes)?;
@@ -508,10 +508,14 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
         }
     } else {
         if config.disabled && !plan.query {
+            let mut magic = Vec::with_capacity(pack::PROBE_BYTES);
             for input in &plan.inputs {
-                let mut magic = [0; 20];
-                if let Ok(mut file) = fs::File::open(&input.path)
-                    && file.read_exact(&mut magic).is_ok()
+                magic.clear();
+                if let Ok(file) = fs::File::open(&input.path)
+                    && file
+                        .take(pack::PROBE_BYTES as u64)
+                        .read_to_end(&mut magic)
+                        .is_ok()
                 {
                     bitcode |= pack::is_bitcode(&magic);
                     if let Some(target) = pack::Target::detect(&magic) {
@@ -558,7 +562,7 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
     }
     if config.trace {
         eprintln!(
-            "packld: backend={:?} flavor={:?} codec={:?} jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} bitcode={} prelink_ms={:.3}",
+            "packld: backend={:?} flavor={:?} codec={:?} jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} shuffle_saved={} bitcode={} prelink_ms={:.3}",
             cmd.get_program(),
             plan.flavor,
             plan.policy.codec,
@@ -570,6 +574,7 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
             stats.raw,
             stats.packed,
             stats.fixups,
+            stats.shuffle_saved,
             bitcode || plan.plugin,
             start.elapsed().as_secs_f64() * 1000.0
         );
@@ -590,19 +595,21 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
         }
         if !config.disabled && !plan.query && !plan.policy.shared && config.code != Code::Off {
             let img_start = Instant::now();
-            if let Some(code_stats) = image::pack_image(
-                &plan.output,
-                plan.policy.codec,
-                config.jobs,
-                stats.assets > 0,
-            )? && config.trace
+            if let Some(code_stats) =
+                image::pack_image(&plan.output, plan.policy.codec, &config, &stats, flavor)?
+                && config.trace
             {
                 eprintln!(
-                    "packld: code_raw={} code_packed={} code_saved={} target={:?} image_ms={:.3}",
+                    "packld: code_raw={} code_packed={} code_saved={} target={:?} code_prefix={} decode_jobs={} bcj_blocks={} bcj_saved={} parallel_assets={} image_ms={:.3}",
                     code_stats.raw,
                     code_stats.packed,
                     code_stats.saved,
                     code_stats.target,
+                    code_stats.prefix,
+                    code_stats.decode_jobs,
+                    code_stats.bcj_blocks,
+                    code_stats.bcj_saved,
+                    code_stats.parallel_assets,
                     img_start.elapsed().as_secs_f64() * 1000.0
                 );
             }

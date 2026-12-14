@@ -54,9 +54,13 @@ On Windows, packld filters the routine `link.exe` message about creating a match
 
 ## Static data and archives
 
+packld accepts both ordinary COFF objects and COFF BigObj, including members of static libraries. BigObj keeps its 32-bit section numbers and 20-byte symbols. Short import-library members and BigObj inputs with additional metadata pass through unchanged.
+
 With `PACKLD_DATA=auto`, ordinary read-only sections in one ELF or COFF object can share the 128 KiB minimum. Each section must be at least 16 KiB, or 64 KiB on AArch64 ELF to match the page alignment. A section must save more than 4 KiB and the accepted records together must cover the estimated decoder cost. Each archive member has its own budget. Writable sections and explicitly marked `.packld` sections retain the per-section minimum.
 
 Set `PACKLD_MIN_BYTES` to enforce a per-section threshold, including when setting it to `131072`. Use `PACKLD_DATA=marked` to select only `.packld` and `.packld.*` sections.
+
+By default, packld tries a second encoding for read-only data without relocations when the section length is a multiple of four. In each complete 1 KiB tile it takes consecutive little-endian 32-bit differences and groups their bytes into four columns. The predictor resets at each tile and any partial tile stays in its original order. Only blocks of at least 4 KiB are tested. The transformed block must beat both the ordinary encoding and the raw bytes after alignment. Set `PACKLD_SHUFFLE=0` to skip these trials.
 
 ### Tables containing relocations
 
@@ -71,34 +75,56 @@ packld keeps the original section and symbol indices and reserves zero-filled sp
 
 ELF `.rodata` and `.data.rel.ro` tables, including their subsections, can use this layout. The native slots go in `.data.rel.ro.packld`, covered by the linker's normal RELRO mapping when enabled. The restored table lives on separate non-executable pages which the initializer protects with `mprotect(PROT_READ)`. COFF keeps the slots in the data record. For sparse COFF `ADDR64` tables, packld can instead leave pointer words and short gaps in literal blocks of up to 64 KiB total and compress the spans of at least 4 KiB between them.
 
-Each record stores gaps between consecutive fields in one, two or four bytes according to its largest gap. The savings check includes these offsets, the slots and padding. Only non-relocated bytes count toward the section threshold. Overlapping, misaligned or unsupported fields leave that section unchanged. Site-relative fields require a target defined in the same object. Writable tables with relocations, unresolved MinGW imports, ELF weak or TLS targets and externally visible tables in ELF shared objects stay native.
+Each record stores the distance from the end of the previous field to the start of the next, with two low bits for the relocation kind. The default width is one, two or four bytes according to the largest gap. If ULEB128 makes the aligned array smaller, packld uses it for that record. The native slots keep their original width and alignment. The savings check includes these offsets, the slots and padding. Only non-relocated bytes count toward the section threshold. Overlapping, misaligned or unsupported fields leave that section unchanged. Site-relative fields require a target defined in the same object. Writable tables with relocations, unresolved MinGW imports, ELF weak or TLS targets and externally visible tables in ELF shared objects stay native.
 
 Rust GUI executables using `/SUBSYSTEM:WINDOWS` with `/ENTRY:mainCRTStartup` run the normal C runtime initializer. Custom entry points disable automatic data compression.
 
 For ordinary archives of 8 MiB or more, packld checks member and section headers before reading candidate bodies. When a member changes, packld updates the archive indexes and streams unchanged ranges into a private staging file. The original archive and its symbol order stay intact.
 
-Set `PACKLD_TRACE=1` to see selected data sections (`assets`), their original relocation count (`fixups`), changed members (`members`), the combined data and DWARF byte counts (`raw` and `packed`), and time spent before the native link (`prelink_ms`). These counts include prepared archive members even if the native linker never extracts them. Cached builds may skip linking. Set `PACKLD_CODE=off` to [measure pre-link data compression](benchmarks/README.md#pre-link-data-and-archive-costs) in isolation.
+Set `PACKLD_TRACE=1` to see selected data sections (`assets`), their original relocation count (`fixups`), changed members (`members`), the combined data and DWARF byte counts (`raw` and `packed`), bytes saved by the data transform inside accepted blocks (`shuffle_saved`), and time spent before the native link (`prelink_ms`). These counts include prepared archive members even if the native linker never extracts them. Cached builds may skip linking. Set `PACKLD_CODE=off` to [measure pre-link data compression](benchmarks/README.md#pre-link-data-and-archive-costs) in isolation.
 
 ## How code compression works
 
 With the default `PACKLD_CODE=auto`, the driver waits for a successful native link and then processes the output executable in the same invocation. This requires no linker plugin. It compresses eligible machine code in parallel 256 KiB blocks and attaches a freestanding, zero-relocation PIC unpacker stub.
 
-- On **Windows x86-64 and ARM64** (MSVC and GNU), packld reserves zero-filled space for `.text`, moves its base relocations into a compact RVA list, and adds `.pkstub` (`RX`), `.pkdata` (`R`) and `.pkmeta` (`RW`). It preserves imports, the IAT, resources, unwind tables and TLS callbacks. The stub restores the code and replays the relocations before the first user TLS callback runs.
+When `PACKLD_BCJ=auto`, packld also tries a block-local branch filter on images eligible for parallel startup. It adjusts x86-64 `E8` call operands or AArch64 `BL` displacements relative to the start of the block. Workers can undo the transform independently before code relocations are applied. The driver compares aligned sizes per block and keeps the original encoding on a tie. `PACKLD_BCJ=on` extends the trial to single-threaded images, including ELF. `PACKLD_BCJ=off` skips it. The trace reports the selected block count in `bcj_blocks` and the difference in padded payload bytes in `bcj_saved`. Only `code_saved` includes the final image layout and stub costs.
+
+Identical code folding follows the native linker's settings. packld does not change `/OPT:ICF` or `--icf` options.
+
+- On **Windows x86-64 and ARM64** (MSVC and GNU), packld reserves zero-filled space for the compressed part of `.text`, moves its base relocations into a compact RVA list, and adds `.pkstub` (`RX`), `.pkdata` (`R`) and `.pkmeta` (`RW`). It preserves imports, the IAT, resources, unwind tables and TLS callbacks. The stub restores the code and replays the relocations before the first user TLS callback runs.
 - On **Linux x86-64 and AArch64** (glibc and musl, PIE and non-PIE), packld inspects dynamic REL, RELA, RELR and PLT relocations. It keeps a native prefix through the last page needed for loader metadata or relocation writes, including writes that cross a page boundary. Only the remaining contiguous suffix of the executable `PT_LOAD` is compressed. Virtual addresses and `p_memsz` stay unchanged. On startup the stub restores the suffix on `RW` pages, flushes the instruction cache on AArch64, seals the pages `RX` and transfers control to the original `e_entry`. The trace reports the suffix size as `code_raw` and net file savings as `code_saved`.
 
 The ELF loader can run preinitializers before reaching the entry point. Data and code compression can run together when the sole dynamic preinitializer is packld's own. The driver uses the two link-time address differences in `.packld.early` to locate the initializer and decoder even in stripped executables, and keeps both input code sections native. Additional callbacks, unresolved code boundaries, defined dynamic IFUNCs, `IRELATIVE` relocations or unrecognized dynamic relocation formats disable image compression. Pre-link data and DWARF compression remain available.
 
 packld keeps the native image if it cannot save at least 4 KiB after stub and alignment costs. PE images with Control Flow Guard (`GUARD_CF`), Authenticode signatures, CLR/.NET headers or overlays also keep their native code.
 
+### Startup cost
+
+The executable restores **all compressed code** before it runs the application. A smaller file can still start more slowly from a warm file cache because the native loader only needs to bring in pages the application touches. Both codecs use independent blocks. The misa77 Light decoder uses fixed-size copies within the bounds of each block, including its final literal run.
+
+On Windows the entry thread shares the blocks with up to seven helper threads. The link step allows one job per full MiB of compressed-region **input** (before compression), with a minimum of one. The startup code also respects the process affinity mask. Each Zstd job has a private workspace. If a thread cannot start, the other threads finish the queue. All helpers exit before relocation and the transition to executable pages.
+
+On the MSVC path, a parallel executable can also restore read-only data on the same workers. The driver checks that at least two records with no data fixups cover the entire output section in disjoint page-aligned ranges. After all workers finish, the entry thread seals the section read-only in one call. The trace reports the record count as `parallel_assets`. In all other cases the usual data initializer handles the entire stream.
+
+Images with TLS callbacks or exports use a single job. This keeps thread creation and waits out of loader callbacks. ELF startup remains single-threaded. Set `PACKLD_DECODE_JOBS=1` **when linking** to disable startup parallelism. The trace shows the image's job limit as `decode_jobs`. Changing `PACKLD_JOBS` only affects the build.
+
+If a linker order file or profile places frequently used functions first, set `PACKLD_CODE_PREFIX` to keep those bytes file-backed. For example, `PACKLD_CODE_PREFIX=8388608` keeps the first 8 MiB of PE `.text` or the executable ELF load segment native. The boundary rounds up to page alignment and respects any larger prefix required by the loader. The trace reports the actual `code_prefix` and the remaining `code_raw` bytes to restore. Larger prefixes generally trade file size for fewer private pages. Measure startup and working set on your application before selecting a prefix.
+
 ## Configuration
+
+Zstd now defaults to level 9. For faster links at the previous level, set `PACKLD_LEVEL=3`. Both the compression level and the filter settings apply at link time. Re-link the executable after changing them.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PACKLD_REAL_LINKER` | Automatic | Native linker or compiler driver executable |
 | `PACKLD_FLAVOR` | `auto` | `auto`, `cc`, `ld`, or `msvc` |
 | `PACKLD_ALGORITHM` | `zstd` | `zstd` or `misa77` |
-| `PACKLD_LEVEL` | `3` (Zstd), `1` (misa77) | Zstd `-7..=22`; misa77 Light `1..=5` |
-| `PACKLD_JOBS` | CPUs (capped at 8) | Worker threads (`1..=256`) |
+| `PACKLD_LEVEL` | `9` (Zstd), `1` (misa77) | Zstd `-7..=22` or misa77 Light `1..=5` |
+| `PACKLD_JOBS` | CPUs (capped at 8) | Link-time worker threads (`1..=256`) |
+| `PACKLD_DECODE_JOBS` | `auto` | Windows code restoration limit including the entry thread (`auto` or `1..=8`) |
+| `PACKLD_BCJ` | `auto` | Try a branch filter for parallel startup (`auto`), all eligible code (`on`), or none (`off`) |
+| `PACKLD_SHUFFLE` | `1` | Try 32-bit delta encoding and byte shuffle on eligible read-only data |
+| `PACKLD_CODE_PREFIX` | `0` | Minimum native prefix in bytes for executable code |
 | `PACKLD_CODE` | `auto` | `auto` or `off` for executable code compression |
 | `PACKLD_DATA` | `auto` | `auto`, `marked`, or `off` for pre-link data compression |
 | `PACKLD_MIN_BYTES` | Unset | Use the automatic 128 KiB budget, or set a per-section minimum of at least 4096 bytes |
@@ -119,11 +145,11 @@ python tools/bootstrap.py --offline --static-crt
 
 `tools/bootstrap.py` builds Stage 0 natively, links Stage 1 with Stage 0 using one worker, then links Stage 2 with Stage 1 using eight workers. Only the final binary's linker changes between stages, so Cargo can reuse the same compiled dependencies. The script checks for writable executable sections or segments, compares the full SHA-256 digests and uses Stage 2 to link and run both a pure-code and an embedded-data program.
 
-Example self-hosting results with Zstd level 3 are shown in bytes. Stage 1 and Stage 2 had identical hashes on each platform.
+Example self-hosting results with Zstd level 9 are shown in bytes. Stage 1 and Stage 2 had identical hashes on each platform.
 
 | Target and toolchain | Native | Stage 1 and Stage 2 | Share of native size |
 | --- | ---: | ---: | ---: |
-| Windows x86-64, Rust 1.100.1, MSVC static CRT | 2,332,672 | 1,249,792 | 53.58% |
-| Linux x86-64, Rust 1.99.1, glibc | 2,752,880 | 1,712,472 | 62.21% |
+| Windows x86-64, Rust 1.100.1, MSVC static CRT | 2,369,536 | 1,217,024 | 51.36% |
+| Linux x86-64, Rust 1.99.1, glibc | 2,800,984 | 1,690,936 | 60.37% |
 
-See [benchmarks/README.md](benchmarks/README.md) for measured build times, sizes, and startup latencies compared against native builds and UPX.
+On Windows x86-64, the default settings reduced the Winc executable from 23.44 MiB with native MSVC to 12.27 MiB, down from 14.17 MiB with packld 0.1.2. Across three sample files, the median of the within-round differences put the first frame 20.2–23.7 ms earlier than 0.1.2 and 3.9–4.8 ms later than native. See the [startup distributions and measurement conditions](benchmarks/README.md#winc-startup-on-windows-x86-64) and the [native and UPX comparisons](benchmarks/README.md#workloads).

@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, ffi::OsString, str::FromStr};
 
+pub const DEFAULT_ZSTD_LEVEL: i32 = 9;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flavor {
     Cc,
@@ -28,6 +30,13 @@ pub enum Code {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bcj {
+    Auto,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DebugFormat {
     Auto,
     Zlib,
@@ -41,10 +50,14 @@ pub struct Config {
     pub flavor: Option<Flavor>,
     pub codec: Codec,
     pub code: Code,
+    pub bcj: Bcj,
+    pub shuffle: bool,
     pub data: Data,
     pub debug: DebugFormat,
     pub min_bytes: Option<usize>,
     pub jobs: usize,
+    pub decode_jobs: usize,
+    pub code_prefix: usize,
     pub deterministic: bool,
     pub trace: bool,
     pub disabled: bool,
@@ -120,24 +133,36 @@ impl Config {
                 flavor,
                 disabled,
                 trace,
-                codec: Codec::Zstd(3),
+                codec: Codec::Zstd(DEFAULT_ZSTD_LEVEL),
                 code: Code::Off,
+                bcj: Bcj::Off,
+                shuffle: false,
                 data: Data::Off,
                 debug: DebugFormat::Off,
                 min_bytes: None,
                 jobs: 1,
+                decode_jobs: 1,
+                code_prefix: 0,
                 deterministic: false,
             });
         }
         let algorithm = value("PACKLD_ALGORITHM", "zstd")?;
-        let codec = Codec::new(
-            &algorithm,
-            number("PACKLD_LEVEL", if algorithm == "zstd" { 3 } else { 1 })?,
-        )?;
+        let level = if algorithm == "zstd" {
+            DEFAULT_ZSTD_LEVEL
+        } else {
+            1
+        };
+        let codec = Codec::new(&algorithm, number("PACKLD_LEVEL", level)?)?;
         let code = match value("PACKLD_CODE", "auto")?.as_str() {
             "auto" => Code::Auto,
             "off" => Code::Off,
             _ => bail!("PACKLD_CODE expects auto or off"),
+        };
+        let bcj = match value("PACKLD_BCJ", "auto")?.as_str() {
+            "auto" => Bcj::Auto,
+            "on" => Bcj::On,
+            "off" => Bcj::Off,
+            _ => bail!("PACKLD_BCJ expects auto, on or off"),
         };
         let data = match value("PACKLD_DATA", "auto")?.as_str() {
             "auto" => Data::Auto,
@@ -159,6 +184,16 @@ impl Config {
                 .min(8),
         )?;
         ensure!((1..=256).contains(&jobs), "PACKLD_JOBS must be 1..=256");
+        // This cap is baked into the executable. Never derive it from the build host.
+        let decode_jobs = match value("PACKLD_DECODE_JOBS", "auto")?.as_str() {
+            "auto" => 8,
+            s => s
+                .parse::<usize>()
+                .ok()
+                .filter(|v| (1..=8).contains(v))
+                .context("PACKLD_DECODE_JOBS expects auto or 1..=8")?,
+        };
+        let code_prefix = number("PACKLD_CODE_PREFIX", 0)?;
         let min_bytes = optional_number("PACKLD_MIN_BYTES")?;
         ensure!(
             min_bytes.is_none_or(|n| n >= 4096),
@@ -170,10 +205,14 @@ impl Config {
             flavor,
             codec,
             code,
+            bcj,
+            shuffle: flag("PACKLD_SHUFFLE", true)?,
             data,
             debug,
             min_bytes,
             jobs,
+            decode_jobs,
+            code_prefix,
             deterministic,
             trace,
             disabled,

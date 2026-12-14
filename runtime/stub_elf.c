@@ -122,9 +122,8 @@ void packld_elf_stage2(
     }
 
     void *ws = NULL;
-    size_t ws_len = 0;
-    if (cfg->flags & PACKLD_FLAG_ZSTD) {
-        ws_len = 256u * 1024u;
+    size_t ws_len = pk_workspace_size();
+    if (ws_len) {
         ws = pk_mmap(NULL, ws_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
     }
 
@@ -134,7 +133,8 @@ void packld_elf_stage2(
         tmp + stub_pages,
         (size_t)cfg->payload_size,
         ws,
-        ws_len);
+        ws_len,
+        pk_unbcj);
 
     if (ws) {
         pk_munmap(ws, ws_len);

@@ -18,11 +18,17 @@ fn main() {
             "packld {}\nUsage: packld [native linker arguments]\n\
             PACKLD_REAL_LINKER=program   PACKLD_FLAVOR=auto|cc|ld|msvc\n\
             PACKLD_ALGORITHM=zstd|misa77 PACKLD_LEVEL=number PACKLD_JOBS=number\n\
+            Default levels are {} for Zstd and 1 for misa77 Light.\n\
+            PACKLD_DECODE_JOBS=auto|1..8 (PE startup, including the entry thread)\n\
+            PACKLD_BCJ=auto|on|off       Try block-local branch compression\n\
+            PACKLD_SHUFFLE=1|0           Try delta and byte shuffle for read-only tables\n\
+            PACKLD_CODE_PREFIX=bytes     Keep a native prefix of the code section\n\
             PACKLD_CODE=auto|off         PACKLD_DATA=auto|marked|off\n\
             PACKLD_MIN_BYTES=number      PACKLD_DEBUG=auto|zlib|zstd|off\n\
             PACKLD_DETERMINISTIC=1       PACKLD_TRACE=1 PACKLD_DISABLE=1\n\
             Unset PACKLD_MIN_BYTES to group read-only tables by object (128 KiB).",
-            env!("CARGO_PKG_VERSION")
+            env!("CARGO_PKG_VERSION"),
+            config::DEFAULT_ZSTD_LEVEL
         );
         return;
     }

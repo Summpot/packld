@@ -504,6 +504,7 @@ impl Plan {
         }
         let policy = Policy {
             codec: config.codec,
+            shuffle: config.shuffle,
             data,
             debug,
             shared,
@@ -538,10 +539,14 @@ mod tests {
             real: None,
             flavor: None,
             codec: Codec::Zstd(3),
+            bcj: crate::config::Bcj::Auto,
+            shuffle: true,
             code: Code::Auto,
             data: Data::Auto,
             debug: DebugFormat::Auto,
             jobs: 1,
+            decode_jobs: 1,
+            code_prefix: 0,
             min_bytes: Some(4096),
             trace: false,
             deterministic: true,
