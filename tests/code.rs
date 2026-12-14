@@ -158,7 +158,12 @@ fn threaded_program() {
             cmd.arg("-Clto=thin");
         }
         if harness {
-            cmd.arg("--test");
+            // LLD gives the harness a separate executable segment even on
+            // hosts where the default linker puts unwind metadata after code
+            // in the same load segment.
+            cmd.arg("--test")
+                .arg("-Clink-arg=-fuse-ld=lld")
+                .env("PACKLD_REAL_LINKER", "clang");
         }
         let status = cmd.status().unwrap();
         assert!(status.success(), "rustc failed for {}", out.display());
@@ -181,9 +186,9 @@ fn threaded_program() {
     };
 
     for (algo, lto, minimum) in [("zstd", true, 8192), ("misa77", false, 16384)] {
-        // Compare like-for-like compiler settings. On a 64 KiB-aligned ELF a
-        // small program may lack a whole page of net savings. Require an exact
-        // fallback there and test the same code with the larger libtest driver.
+        // A 64 KiB-aligned ELF may lack a full page of savings or share the
+        // code segment with loader metadata. Check the default link first,
+        // then require savings on a larger, separately mapped libtest build.
         for harness in [false, true] {
             build(&native, "off", algo, "1", lto, harness);
             build(&packed, "auto", algo, "1", lto, harness);
