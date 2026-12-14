@@ -1,5 +1,5 @@
 #include <stdint.h>
-#include <string.h>
+#include "early.h"
 
 // misa77 Light stores tokens forward, literal runs backward and the suffix verbatim.
 int packld_decode_v1(unsigned char *out, size_t size, const unsigned char *src, size_t len) {
@@ -25,14 +25,14 @@ int packld_decode_v1(unsigned char *out, size_t size, const unsigned char *src, 
         }
         if (count > lit - token || count > end - off || match < 4 || match > 32) return 0;
         lit -= count;
-        __builtin_memcpy(out + off, src + lit, count);
+        PACKLD_COPY(out + off, src + lit, count);
         off += count;
         if (distance > off || match > end - off) return 0;
-        __builtin_memcpy(out + off, out + off - distance, match);
+        PACKLD_COPY(out + off, out + off - distance, match);
         off += match;
     }
     if (off != end) return 0;
-    __builtin_memcpy(out + off, src + len - suffix, suffix);
+    PACKLD_COPY(out + off, src + len - suffix, suffix);
     return 1;
 }
 

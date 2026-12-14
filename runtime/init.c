@@ -1,5 +1,5 @@
 #include <stdint.h>
-#include <string.h>
+#include "early.h"
 
 typedef unsigned char byte;
 int packld_decode_v1(byte *, size_t, const byte *, size_t);
@@ -17,7 +17,7 @@ extern int mprotect(void *, size_t, int);
 extern const byte __start_packld_assets[] __attribute__((weak, visibility("hidden")));
 extern const byte __stop_packld_assets[] __attribute__((weak, visibility("hidden")));
 static int seal(byte *address, size_t n) {
-    return mprotect(address, n, 1 /* PROT_READ */) == 0;
+    return PACKLD_IMPORT(mprotect)(address, n, 1 /* PROT_READ */) == 0;
 }
 #endif
 
@@ -104,7 +104,7 @@ static void unpack(uintptr_t pos, uintptr_t end) {
             if (!stored || padded > left - 8 || stored > raw || raw > size - written)
                 __builtin_trap();
             if (stored == raw)
-                __builtin_memcpy(out + written, p + 8, raw);
+                PACKLD_COPY(out + written, p + 8, raw);
             else if (!packld_decode_v1(out + written, raw, p + 8, stored))
                 __builtin_trap();
             p += 8 + padded;
