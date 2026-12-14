@@ -43,7 +43,7 @@ pub struct Config {
     pub code: Code,
     pub data: Data,
     pub debug: DebugFormat,
-    pub min_bytes: usize,
+    pub min_bytes: Option<usize>,
     pub jobs: usize,
     pub deterministic: bool,
     pub trace: bool,
@@ -58,13 +58,18 @@ fn value(key: &str, default: &str) -> Result<String> {
     }
 }
 
-fn number<T: FromStr>(key: &str, default: T) -> Result<T> {
+fn optional_number<T: FromStr>(key: &str) -> Result<Option<T>> {
     let s = value(key, "")?;
     if s.is_empty() {
-        return Ok(default);
+        return Ok(None);
     }
     s.parse()
+        .map(Some)
         .map_err(|_| anyhow::anyhow!("{key} must be an integer, got {s:?}"))
+}
+
+fn number<T: FromStr>(key: &str, default: T) -> Result<T> {
+    Ok(optional_number(key)?.unwrap_or(default))
 }
 
 fn flag(key: &str, default: bool) -> Result<bool> {
@@ -119,7 +124,7 @@ impl Config {
                 code: Code::Off,
                 data: Data::Off,
                 debug: DebugFormat::Off,
-                min_bytes: 131072,
+                min_bytes: None,
                 jobs: 1,
                 deterministic: false,
             });
@@ -154,8 +159,11 @@ impl Config {
                 .min(8),
         )?;
         ensure!((1..=256).contains(&jobs), "PACKLD_JOBS must be 1..=256");
-        let min_bytes = number("PACKLD_MIN_BYTES", 128 * 1024usize)?;
-        ensure!(min_bytes >= 4096, "PACKLD_MIN_BYTES must be at least 4096");
+        let min_bytes = optional_number("PACKLD_MIN_BYTES")?;
+        ensure!(
+            min_bytes.is_none_or(|n| n >= 4096),
+            "PACKLD_MIN_BYTES must be at least 4096"
+        );
         let deterministic = flag("PACKLD_DETERMINISTIC", true)?;
         Ok(Self {
             real,

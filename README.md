@@ -11,7 +11,9 @@ No `RWX` section or segment is ever created on disk or in memory.
 
 ## Install
 
-Place the `packld` binary for your host on `PATH`, or build from source. A source build requires Rust 1.89 or newer, Cargo, a host C compiler, Clang with x86-64 and AArch64 support for both ELF and COFF, and `rust-lld` (or `ld.lld` on `PATH`). Leave `ZSTD_SYS_USE_PKG_CONFIG` unset so the build uses the vendored Zstandard sources.
+Download the archive for the machine that runs your builds from [GitHub Releases](https://github.com/Summpot/packld/releases/latest). Choose a Windows ZIP or a Linux tarball for x86-64 or ARM64. Check its SHA-256 digest against `SHA256SUMS`, extract the archive and put `packld` or `packld.exe` on `PATH`. Keep your native linker and target toolchain installed.
+
+A source build requires Rust 1.89 or newer, Cargo, a host C compiler, Clang with x86-64 and AArch64 support for both ELF and COFF, and `rust-lld` (or `ld.lld` on `PATH`). Leave `ZSTD_SYS_USE_PKG_CONFIG` unset so the build uses the vendored Zstandard sources. Run these commands from the repository or the extracted release directory.
 
 ```sh
 cargo install --path . --locked
@@ -48,6 +50,20 @@ linker = "packld"
 
 Run `cargo build --release`, `cargo run`, and `cargo test --workspace` as normal. For C/C++, pass `-fuse-ld=packld` (or `PACKLD_FLAVOR=ld PACKLD_REAL_LINKER=ld.lld clang++ -fuse-ld="$(command -v packld)" ...` on Linux).
 
+## Static data and archives
+
+With `PACKLD_DATA=auto`, ordinary read-only sections in one ELF or COFF object can share the 128 KiB minimum. Each section must be at least 16 KiB, or 64 KiB on AArch64 ELF to match the page alignment. A section must save more than 4 KiB and the accepted records together must cover the estimated decoder cost. Each archive member has its own budget. Writable sections and explicitly marked `.packld` sections retain the per-section minimum.
+
+Set `PACKLD_MIN_BYTES` to enforce a per-section threshold, including when setting it to `131072`. Use `PACKLD_DATA=marked` to select only `.packld` and `.packld.*` sections.
+
+On Windows, a COFF `.rdata` section can contain several tables interleaved with pointers. packld compresses spans of at least 4 KiB between aligned, non-overlapping absolute 64-bit relocations. The spans must meet the section threshold in total. Pointer words and shorter gaps stay uncompressed, with a combined limit of 64 KiB. The native linker resolves the pointers. Unsupported relocations and unresolved MinGW imports leave the section unchanged.
+
+Rust GUI executables using `/SUBSYSTEM:WINDOWS` with `/ENTRY:mainCRTStartup` run the normal C runtime initializer. Custom entry points disable automatic data compression.
+
+For ordinary archives of 8 MiB or more, packld checks member and section headers before reading candidate bodies. When a member changes, packld updates the archive indexes and streams unchanged ranges into a private staging file. The original archive and its symbol order stay intact.
+
+Set `PACKLD_TRACE=1` to see selected data sections (`assets`), changed members (`members`), the combined data and DWARF byte counts (`raw` and `packed`), and time spent before the native link (`prelink_ms`). Cached builds may skip linking. Set `PACKLD_CODE=off` to [measure pre-link data compression](benchmarks/README.md#pre-link-data-and-archive-costs) in isolation.
+
 ## How code compression works
 
 When `PACKLD_CODE=auto` (default), after the native linker produces an executable, packld compresses the executable code section in parallel 256 KiB blocks and attaches a freestanding, zero-relocation PIC unpacker stub:
@@ -68,7 +84,7 @@ If the compressed image does not achieve at least 4 KiB net file savings (includ
 | `PACKLD_JOBS` | CPUs (capped at 8) | Worker threads (`1..=256`) |
 | `PACKLD_CODE` | `auto` | `auto` or `off` for executable code compression |
 | `PACKLD_DATA` | `auto` | `auto`, `marked`, or `off` for pre-link data compression |
-| `PACKLD_MIN_BYTES` | `131072` | Minimum candidate data section size in bytes (`>= 4096`) |
+| `PACKLD_MIN_BYTES` | Unset | Use the automatic 128 KiB budget, or set a per-section minimum of at least 4096 bytes |
 | `PACKLD_DEBUG` | `auto` | `auto`, `zlib`, `zstd`, or `off` for ELF DWARF compression |
 | `PACKLD_DETERMINISTIC` | `1` | Reproducible PE timestamps, non-incremental linking, and stable PDB staging |
 | `PACKLD_TRACE` | `0` | Print pre-link and image compression diagnostics to stderr |
@@ -80,7 +96,7 @@ If the compressed image does not achieve at least 4 KiB net file savings (includ
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --offline -- -D warnings
-cargo test --locked --offline --test code
+cargo test --locked --offline --all-targets
 python tools/bootstrap.py --offline --static-crt
 ```
 

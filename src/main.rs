@@ -19,8 +19,9 @@ fn main() {
             PACKLD_REAL_LINKER=program   PACKLD_FLAVOR=auto|cc|ld|msvc\n\
             PACKLD_ALGORITHM=zstd|misa77 PACKLD_LEVEL=number PACKLD_JOBS=number\n\
             PACKLD_CODE=auto|off         PACKLD_DATA=auto|marked|off\n\
-            PACKLD_MIN_BYTES=131072      PACKLD_DEBUG=auto|zlib|zstd|off\n\
-            PACKLD_DETERMINISTIC=1       PACKLD_TRACE=1 PACKLD_DISABLE=1",
+            PACKLD_MIN_BYTES=number      PACKLD_DEBUG=auto|zlib|zstd|off\n\
+            PACKLD_DETERMINISTIC=1       PACKLD_TRACE=1 PACKLD_DISABLE=1\n\
+            Unset PACKLD_MIN_BYTES to group read-only tables by object (128 KiB).",
             env!("CARGO_PKG_VERSION")
         );
         return;

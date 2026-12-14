@@ -1,4 +1,4 @@
-mod archive;
+pub mod archive;
 mod coff;
 mod elf;
 
@@ -136,6 +136,7 @@ pub struct Stub {
 pub struct Policy {
     pub codec: Codec,
     pub min_bytes: usize,
+    pub group_readonly: bool,
     pub data: Data,
     pub debug: DebugFormat,
     pub shared: bool,
@@ -145,12 +146,40 @@ pub struct Policy {
 }
 
 impl Policy {
+    fn section_min(&self, target: Target, readonly: bool) -> usize {
+        if self.group_readonly && readonly {
+            // AArch64 ELF read-only assets need their own 64 KiB page.
+            if target == Target::LinuxArm64 {
+                64 * 1024
+            } else {
+                16 * 1024
+            }
+        } else {
+            self.min_bytes
+        }
+    }
+
+    fn min_saving(&self, readonly: bool) -> usize {
+        if self.group_readonly && readonly {
+            4096
+        } else {
+            self.codec.decoder_cost()
+        }
+    }
+
+    /// The decoder is shared by every record. Preserve lazy archive extraction
+    /// by testing the budget independently for each object, including members.
+    fn worthwhile(&self, raw: u64, packed: u64) -> bool {
+        raw >= self.min_bytes as u64
+            && raw.saturating_sub(packed) > self.codec.decoder_cost() as u64
+    }
+
     fn eligible(&self, name: &[u8], size: usize) -> bool {
-        if size < self.min_bytes || self.data == Data::Off {
+        if self.data == Data::Off {
             return false;
         }
         if name == b".packld" || name.starts_with(b".packld.") {
-            return true;
+            return size >= self.min_bytes;
         }
         self.data == Data::Auto
             && [b".rodata".as_slice(), b".rdata", b".data"]
@@ -233,7 +262,32 @@ pub fn contains_bitcode<'a, R: ::object::read::ReadRef<'a>>(bytes: R) -> bool {
     })
 }
 
-fn object(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
+/// Reject inputs using section headers only when even the upper bound on
+/// eligible data is too small. Full object validation precedes every edit.
+pub fn possible<'a>(
+    input: impl ::object::read::ReadRef<'a>,
+    offset: usize,
+    size: usize,
+    magic: &[u8],
+    policy: &Policy,
+) -> bool {
+    match Target::detect(magic) {
+        Some(target) if target.windows() => {
+            policy.data != Data::Off
+                && size >= policy.min_bytes
+                && coff::possible(input, offset, size, magic, target, policy)
+        }
+        Some(target) => {
+            size >= 4096
+                && (policy.debug != DebugFormat::Off
+                    || (policy.data != Data::Off && size >= policy.min_bytes))
+                && elf::possible(input, offset, size, target, policy)
+        }
+        None => false,
+    }
+}
+
+pub fn object(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     match Target::detect(bytes) {
         Some(Target::LinuxX64 | Target::LinuxArm64) => elf::transform(bytes, policy),
         Some(Target::WindowsX64 | Target::WindowsArm64)
@@ -242,13 +296,5 @@ fn object(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             coff::transform(bytes, policy)
         }
         _ => Ok(None),
-    }
-}
-
-pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
-    if bytes.starts_with(b"!<arch>\n") {
-        archive::transform(bytes, policy)
-    } else {
-        object(bytes, policy)
     }
 }

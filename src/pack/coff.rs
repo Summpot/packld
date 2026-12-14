@@ -8,13 +8,92 @@ use object::{
     pod,
     read::coff::{CoffFile, ImageSymbol as _},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
+
+const MAX_LITERAL_BYTES: usize = 64 * 1024;
+
+/// Keep pointer words and small gaps in literal blocks. Reject the whole
+/// contribution if any pointer is misaligned, overlaps, or lies out of bounds.
+fn table_ranges(size: usize, offsets: &mut [usize], minimum: usize) -> Option<Vec<Range<usize>>> {
+    offsets.sort_unstable();
+    let mut tables = Vec::new();
+    let mut start = 0;
+    let mut covered = 0;
+    for &offset in offsets.iter() {
+        if !offset.is_multiple_of(8) || offset < start || offset.checked_add(8)? > size {
+            return None;
+        }
+        if offset - start >= 4096 {
+            tables.push(start..offset);
+            covered += offset - start;
+        }
+        start = offset + 8;
+    }
+    if size - start >= 4096 {
+        tables.push(start..size);
+        covered += size - start;
+    }
+    (covered >= minimum && size - covered <= MAX_LITERAL_BYTES).then_some(tables)
+}
 
 #[derive(Default)]
 struct Anchor {
     symbol: Option<u32>,
     aux: Option<usize>,
     selection: u8,
+}
+
+fn candidate(sh: &ImageSectionHeader, target: Target, policy: &Policy) -> bool {
+    let flags = sh.characteristics.get(LE);
+    let required = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    let allowed = required | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_ALIGN_MASK | IMAGE_SCN_LNK_COMDAT;
+    let plain = sh.number_of_relocations.get(LE) == 0;
+    let readonly = flags & IMAGE_SCN_MEM_WRITE == 0;
+    sh.size_of_raw_data.get(LE) as usize >= policy.section_min(target, plain && readonly)
+        && flags & !allowed == 0
+        && flags & required == required
+        && (plain || (readonly && (policy.gnu || flags & IMAGE_SCN_LNK_COMDAT == 0)))
+        && sh.pointer_to_raw_data.get(LE) != 0
+}
+
+/// A conservative upper bound from the COFF header table alone. Long names
+/// need the string table, so let the full parser decide those cases.
+pub(super) fn possible<'a>(
+    input: impl object::read::ReadRef<'a>,
+    offset: usize,
+    size: usize,
+    magic: &[u8],
+    target: Target,
+    policy: &Policy,
+) -> bool {
+    let Ok((header, _)) = pod::from_bytes::<ImageFileHeader>(magic) else {
+        return true;
+    };
+    let count = usize::from(header.number_of_sections.get(LE));
+    if header.size_of_optional_header.get(LE) != 0
+        || IMAGE_SIZEOF_FILE_HEADER + count * IMAGE_SIZEOF_SECTION_HEADER > size
+    {
+        return true;
+    }
+    let Ok(sections) = input
+        .read_slice_at::<ImageSectionHeader>((offset + IMAGE_SIZEOF_FILE_HEADER) as u64, count)
+    else {
+        return true;
+    };
+    let mut possible = 0;
+    for sh in sections {
+        if candidate(sh, target, policy) {
+            let n = sh.size_of_raw_data.get(LE) as usize;
+            let name = sh.name.split(|b| *b == 0).next().unwrap_or_default();
+            if name.starts_with(b"/") || policy.eligible(name, n) {
+                possible += n;
+                if possible >= policy.min_bytes {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
@@ -38,34 +117,23 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     let symbols = file.coff_symbol_table();
     let table = file.coff_section_table();
     let mut selected = BTreeMap::<usize, Anchor>::new();
+    let mut possible = 0usize;
     for (index, sh) in table.enumerate() {
         if sh.number_of_linenumbers.get(LE) != 0 || sh.pointer_to_linenumbers.get(LE) != 0 {
             return Ok(None);
         }
         let size = sh.size_of_raw_data.get(LE) as usize;
-        let flags = sh.characteristics.get(LE);
-        let allowed = IMAGE_SCN_CNT_INITIALIZED_DATA
-            | IMAGE_SCN_MEM_READ
-            | IMAGE_SCN_MEM_WRITE
-            | IMAGE_SCN_ALIGN_MASK
-            | IMAGE_SCN_LNK_COMDAT;
-        let required = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
-        if size < policy.min_bytes
-            || flags & !allowed != 0
-            || flags & required != required
-            || (sh.number_of_relocations.get(LE) != 0
-                && !(policy.gnu
-                    && sh.name(symbols.strings())? == b".rdata"
-                    && flags & IMAGE_SCN_MEM_WRITE == 0))
-            || sh.pointer_to_raw_data.get(LE) == 0
+        if !candidate(sh, target, policy)
+            || (sh.number_of_relocations.get(LE) != 0 && sh.name(symbols.strings())? != b".rdata")
         {
             continue;
         }
         if policy.eligible(sh.name(symbols.strings())?, size) {
+            possible += size;
             selected.insert(index.0 - 1, Anchor::default());
         }
     }
-    if selected.is_empty() {
+    if possible < policy.min_bytes {
         return Ok(None);
     }
     for (idx, symbol) in symbols.iter() {
@@ -118,35 +186,45 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         } else {
             IMAGE_REL_AMD64_ADDR64
         };
-        // MinGW can put a large constant and a small vtable in one .rdata.
-        // Only absolute addresses of symbols defined in this object can be
-        // moved to the literal tail without changing the relocation value.
+        // Only absolute addresses are independent of the relocation site.
+        // Keep unresolved MinGW imports with their original data because
+        // the toolchain may apply pseudo-relocations during initialization.
         let fixups = sh.coff_relocations(bytes)?;
-        let mut split = raw.len();
-        for fixup in fixups {
-            let pos = fixup.virtual_address.get(LE) as usize;
-            if fixup.typ.get(LE) != kind
-                || !pos.is_multiple_of(8)
-                || pos + 8 > raw.len()
-                || symbols
-                    .symbol(object::SymbolIndex(
-                        fixup.symbol_table_index.get(LE) as usize
-                    ))?
-                    .section_number()
-                    <= 0
-            {
-                split = 0;
-                break;
-            }
-            split = split.min(pos);
-        }
-        if split < policy.min_bytes
-            || raw.len() - split > 65536
-            || relocs.len() / 10 + fixups.len() + 1 >= 65535
-        {
+        if relocs.len() / 10 + fixups.len() + 1 >= 65535 {
             continue;
         }
-        let Some((record, tail)) = policy.codec.record_with_tail(raw, readonly, split)? else {
+        let mut offsets = Vec::with_capacity(fixups.len());
+        for fixup in fixups {
+            if fixup.typ.get(LE) != kind {
+                break;
+            }
+            let target_symbol = symbols.symbol(object::SymbolIndex(
+                fixup.symbol_table_index.get(LE) as usize,
+            ))?;
+            let external = !policy.gnu
+                && target_symbol.section_number() == 0
+                && target_symbol.storage_class == IMAGE_SYM_CLASS_EXTERNAL
+                && target_symbol.value() == 0
+                && target_symbol.number_of_aux_symbols == 0;
+            if target_symbol.section_number() <= 0 && !external {
+                break;
+            }
+            offsets.push(fixup.virtual_address.get(LE) as usize);
+        }
+        if offsets.len() != fixups.len() {
+            continue;
+        }
+        let minimum = policy.section_min(target, readonly && fixups.is_empty());
+        let Some(tables) = table_ranges(raw.len(), &mut offsets, minimum) else {
+            continue;
+        };
+        let Some(record) = policy.codec.record_with_literals(
+            raw,
+            readonly,
+            &tables,
+            policy.min_saving(readonly),
+        )?
+        else {
             continue;
         };
         let pos = sh.pointer_to_raw_data.get(LE) as usize;
@@ -159,13 +237,14 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         relocs.extend_from_slice(&symbol.to_le_bytes());
         relocs.extend_from_slice(&kind.to_le_bytes());
         for fixup in fixups {
-            let pos = records.len() + tail + (fixup.virtual_address.get(LE) as usize - split);
+            let pos =
+                records.len() + record.literal_offset(fixup.virtual_address.get(LE) as usize)?;
             relocs.extend_from_slice(&u32::try_from(pos)?.to_le_bytes());
             relocs.extend_from_slice(&fixup.symbol_table_index.get(LE).to_le_bytes());
             relocs.extend_from_slice(&kind.to_le_bytes());
         }
-        stats.section(target, raw.len(), record.len(), true);
-        records.extend_from_slice(&record);
+        stats.section(target, raw.len(), record.bytes.len(), true);
+        records.extend_from_slice(&record.bytes);
 
         let mut alignment = flags & IMAGE_SCN_ALIGN_MASK;
         let mut size = raw.len();
@@ -191,7 +270,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             aux_edits.push((offset, size));
         }
     }
-    if changes.is_empty() {
+    if !policy.worthwhile(stats.raw, stats.packed) {
         return Ok(None);
     }
 
@@ -316,4 +395,38 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     out[IMAGE_SIZEOF_FILE_HEADER..header_size + IMAGE_SIZEOF_SECTION_HEADER]
         .copy_from_slice(pod::bytes_of_slice(&headers));
     Ok(Some(Changed { bytes: out, stats }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_tables_keep_pointer_words_between_and_around_tables() {
+        let n = 512 * 1024;
+        let range = |words: &mut [usize]| table_ranges(n, words, 128 * 1024).unwrap();
+        assert_eq!(range(&mut []), std::slice::from_ref(&(0..n)));
+        assert_eq!(
+            range(&mut [n - 8, 8, 0, n - 16]),
+            std::slice::from_ref(&(16..n - 16))
+        );
+        assert_eq!(range(&mut [n - 16]), std::slice::from_ref(&(0..n - 16)));
+        assert_eq!(range(&mut [0]), std::slice::from_ref(&(8..n)));
+        assert_eq!(range(&mut [n / 2]), [0..n / 2, n / 2 + 8..n]);
+        assert_eq!(
+            range(&mut [n / 2 + 16, n / 2, 8]),
+            [16..n / 2, n / 2 + 24..n]
+        );
+        assert_eq!(
+            table_ranges(131080, &mut [65536], 131072).unwrap(),
+            [0..65536, 65544..131080]
+        );
+        assert!(table_ranges(131080, &mut [65536], 131073).is_none());
+        let mut dense = (0..=MAX_LITERAL_BYTES).step_by(8).collect::<Vec<_>>();
+        assert!(table_ranges(n, &mut dense, 4096).is_none());
+        for mut words in [vec![0, 0], vec![1], vec![n], vec![usize::MAX - 7]] {
+            assert!(table_ranges(n, &mut words, 4096).is_none());
+        }
+        assert!(table_ranges(4104, &mut [0, 4096], 4096).is_none());
+    }
 }

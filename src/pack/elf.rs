@@ -37,6 +37,71 @@ struct Candidate {
     symbol: Option<u32>,
     exposed: bool,
     readonly: bool,
+    size: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Payload {
+    Debug,
+    Data { readonly: bool },
+}
+
+fn payload(sh: &Sh, target: Target, policy: &Policy) -> Option<Payload> {
+    let size = sh.sh_size.get(LE) as usize;
+    if sh.sh_type.get(LE) != SHT_PROGBITS || size < 4096 {
+        return None;
+    }
+    let flags = sh.sh_flags.get(LE);
+    let readonly = flags & u64::from(SHF_WRITE) == 0;
+    if policy.debug != DebugFormat::Off
+        && flags & u64::from(SHF_ALLOC | SHF_COMPRESSED | SHF_EXCLUDE) == 0
+    {
+        Some(Payload::Debug)
+    } else if policy.data != Data::Off
+        && flags & u64::from(SHF_ALLOC) != 0
+        && flags & !u64::from(SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN) == 0
+        && size >= policy.section_min(target, readonly)
+    {
+        Some(Payload::Data { readonly })
+    } else {
+        None
+    }
+}
+
+/// Check only fixed-size headers. A possible debug section always needs a
+/// complete inspection, even if the data candidates miss the object budget.
+pub(super) fn possible<'a>(
+    input: impl object::read::ReadRef<'a>,
+    offset: usize,
+    size: usize,
+    target: Target,
+    policy: &Policy,
+) -> bool {
+    let Ok(header) = input.read_at::<FileHeader64<LE>>(offset as u64) else {
+        return true;
+    };
+    let count = header.e_shnum.get(LE) as usize;
+    let start = header.e_shoff.get(LE) as usize;
+    if count == 0 || header.e_shentsize.get(LE) != 64 || count * 64 > size.saturating_sub(start) {
+        return true;
+    }
+    let Ok(sections) = input.read_slice_at::<Sh>((offset + start) as u64, count) else {
+        return true;
+    };
+    let mut remaining = policy.min_bytes;
+    for sh in sections {
+        match payload(sh, target, policy) {
+            Some(Payload::Debug) => return true,
+            Some(Payload::Data { .. }) => {
+                remaining = remaining.saturating_sub(sh.sh_size.get(LE) as usize);
+                if remaining == 0 {
+                    return true;
+                }
+            }
+            None => {}
+        }
+    }
+    false
 }
 
 pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
@@ -67,7 +132,6 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     let mut relocated = vec![false; table.len()];
     let mut early = false;
     for (idx, sh) in table.enumerate() {
-        let flags = sh.sh_flags.get(LE);
         match sh.sh_type.get(LE) {
             SHT_REL | SHT_RELA => {
                 if let Some(used) = relocated.get_mut(sh.sh_info.get(LE) as usize) {
@@ -75,35 +139,37 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
                 }
             }
             SHT_PREINIT_ARRAY => early = true,
-            SHT_PROGBITS => {
-                let size = sh.sh_size.get(LE) as usize;
-                if size < 4096 {
-                    continue;
-                }
-                let name = table.section_name(LE, sh)?;
-                if policy.debug != DebugFormat::Off
-                    && flags & u64::from(SHF_ALLOC | SHF_COMPRESSED | SHF_EXCLUDE) == 0
-                    && name.starts_with(b".debug_")
-                    && !name.ends_with(b".dwo")
-                {
-                    debug.push(idx.0);
-                } else if policy.data != Data::Off
-                    && flags & u64::from(SHF_ALLOC) != 0
-                    && flags & !u64::from(SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN) == 0
-                    && policy.eligible(name, size)
-                {
-                    candidates.push(Candidate {
-                        index: idx.0,
-                        symbol: None,
-                        exposed: false,
-                        readonly: flags & u64::from(SHF_WRITE) == 0,
-                    });
-                }
+            _ => {}
+        }
+        let Some(kind) = payload(sh, target, policy) else {
+            continue;
+        };
+        let name = table.section_name(LE, sh)?;
+        let size = sh.sh_size.get(LE) as usize;
+        match kind {
+            Payload::Debug if name.starts_with(b".debug_") && !name.ends_with(b".dwo") => {
+                debug.push(idx.0);
+            }
+            Payload::Data { readonly } if policy.eligible(name, size) => {
+                candidates.push(Candidate {
+                    index: idx.0,
+                    size,
+                    symbol: None,
+                    exposed: false,
+                    readonly,
+                });
             }
             _ => {}
         }
     }
     candidates.retain(|c| !relocated[c.index]);
+    if candidates
+        .iter()
+        .fold(0usize, |total, c| total.saturating_add(c.size))
+        < policy.min_bytes
+    {
+        candidates.clear();
+    }
     let syms = file.elf_symbol_table();
     if !candidates.is_empty() && !early {
         let lookup: HashMap<_, _> = candidates
@@ -155,16 +221,29 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         }
     }
 
+    let mut assets = Vec::new();
+    let mut budget = Stats::default();
+    for c in candidates {
+        let raw = headers[c.index].data(LE, bytes)?;
+        if let Some(record) = policy
+            .codec
+            .record(raw, c.readonly, policy.min_saving(c.readonly))?
+        {
+            budget.section(target, raw.len(), record.len(), true);
+            assets.push((c, record));
+        }
+    }
+    if policy.worthwhile(budget.raw, budget.packed) {
+        stats.merge(budget)?;
+    } else {
+        assets.clear();
+    }
     let mut records = Vec::new();
     let mut relas = Vec::new();
     let mut names = Cow::Borrowed(table.section(SectionIndex(shstr))?.data(LE, bytes)?);
     let mut bss = None;
-    for c in candidates {
+    for (c, record) in assets {
         let sh = &mut headers[c.index];
-        let raw = sh.data(LE, bytes)?;
-        let Some(record) = policy.codec.record(raw, c.readonly)? else {
-            continue;
-        };
         let offset = records.len() as u64;
         let kind = if target.arm() {
             R_AARCH64_PREL64
@@ -175,7 +254,6 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         relas.extend_from_slice(&offset.to_le_bytes());
         relas.extend_from_slice(&info.to_le_bytes());
         relas.extend_from_slice(&0i64.to_le_bytes());
-        stats.section(target, raw.len(), record.len(), true);
         records.extend_from_slice(&record);
 
         let align = if !c.readonly {
@@ -194,8 +272,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         sh.sh_flags
             .set(LE, sh.sh_flags.get(LE) | u64::from(SHF_WRITE));
         sh.sh_addralign.set(LE, sh.sh_addralign.get(LE).max(align));
-        sh.sh_size
-            .set(LE, (raw.len() as u64).next_multiple_of(align));
+        sh.sh_size.set(LE, (c.size as u64).next_multiple_of(align));
     }
     if stats.target.is_none() {
         return Ok(None);

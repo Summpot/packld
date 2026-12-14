@@ -11,7 +11,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::Read,
+    io::{self, BufWriter, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
     sync::OnceLock,
@@ -190,28 +190,55 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
     let mut skip = plan.policy.debug == DebugFormat::Off
         && (plan.policy.data == Data::Off || len < plan.policy.min_bytes as u64)
         || len < 4096;
-    let mut buf = Vec::new();
-    if skip && !stable_path {
+    let policy = pack::Policy {
+        input_index: input.index,
+        ..plan.policy
+    };
+    if (skip && !stable_path) || len >= 8 * 1024 * 1024 {
         let mut magic = [0; 20];
-        let count = file.read(&mut magic)?;
-        let bytes = &magic[..count];
-        if bytes.starts_with(b"!<thin>\n") {
-            buf.extend_from_slice(bytes);
-        } else {
-            let bitcode = if bytes.starts_with(b"!<arch>\n") {
-                pack::contains_bitcode(&object::read::ReadCache::new(file))
+        let count = usize::try_from(len.min(magic.len() as u64))?;
+        let bytes = &mut magic[..count];
+        file.read_exact(bytes)?;
+        let archive = bytes.starts_with(b"!<arch>\n");
+        if archive && !skip {
+            let result =
+                pack::archive::transform(&object::read::ReadCache::new(&mut file), &policy)?;
+            return stage_archive(staging, input, file, result, stable_path);
+        }
+        if !bytes.starts_with(b"!<thin>\n")
+            && (skip
+                || !pack::possible(
+                    &object::read::ReadCache::new(&mut file),
+                    0,
+                    usize::try_from(len)?,
+                    bytes,
+                    &policy,
+                ))
+        {
+            let bitcode = if archive {
+                pack::contains_bitcode(&object::read::ReadCache::new(&mut file))
             } else {
                 pack::is_bitcode(bytes)
             };
+            let replacement = if stable_path {
+                file.rewind()?;
+                Some(stage_input(staging.path()?, input, |out| {
+                    io::copy(&mut file, out).map(|_| ())
+                })?)
+            } else {
+                None
+            };
             return Ok(Prepared {
-                replacement: None,
+                replacement,
                 stats: Stats::default(),
                 bitcode,
                 target: pack::Target::detect(bytes),
             });
         }
+        file.rewind()?;
     }
-    buf.try_reserve_exact(usize::try_from(len)?.saturating_sub(buf.len()))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(usize::try_from(len)?)?;
     file.read_to_end(&mut buf)?;
     let thin = buf.starts_with(b"!<thin>\n");
     if thin
@@ -221,10 +248,16 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
         buf = archive;
         skip = false;
     }
-    let policy = pack::Policy {
-        input_index: input.index,
-        ..plan.policy
-    };
+    if !skip && buf.starts_with(b"!<arch>\n") {
+        let archive = pack::archive::transform(buf.as_slice(), &policy)?;
+        return stage_archive(
+            staging,
+            input,
+            Cursor::new(&buf),
+            archive,
+            stable_path && !thin,
+        );
+    }
     let mut result = Prepared {
         bitcode: pack::contains_bitcode(buf.as_slice()),
         target: pack::Target::detect(&buf),
@@ -233,11 +266,15 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
     };
     // Flush each transformed input on its own worker. A large link should not
     // have to retain every rewritten archive in memory until the last finishes.
-    if !skip && let Some(change) = pack::transform(&buf, &policy)? {
+    if !skip && let Some(change) = pack::object(&buf, &policy)? {
         result.stats = change.stats;
-        result.replacement = Some(stage_input(staging.path()?, input, &change.bytes)?);
+        result.replacement = Some(stage_input(staging.path()?, input, |out| {
+            out.write_all(&change.bytes)
+        })?);
     } else if stable_path && !thin {
-        result.replacement = Some(stage_input(staging.path()?, input, &buf)?);
+        result.replacement = Some(stage_input(staging.path()?, input, |out| {
+            out.write_all(&buf)
+        })?);
     }
     Ok(result)
 }
@@ -265,11 +302,39 @@ fn workspace(output: &Path) -> Result<TempDir> {
     }
 }
 
-fn stage_input(dir: &Path, input: &Input, bytes: &[u8]) -> Result<OsString> {
+fn stage_archive(
+    staging: &Staging<'_>,
+    input: &Input,
+    source: impl Read + Seek,
+    archive: pack::archive::Output,
+    stable_path: bool,
+) -> Result<Prepared> {
+    let replacement = if archive.stats.members > 0 || stable_path {
+        Some(stage_input(staging.path()?, input, |file| {
+            let mut out = BufWriter::with_capacity(256 * 1024, file);
+            archive.write_to(source, &mut out)?;
+            out.flush()
+        })?)
+    } else {
+        None
+    };
+    Ok(Prepared {
+        replacement,
+        stats: archive.stats,
+        bitcode: archive.bitcode,
+        target: None,
+    })
+}
+
+fn stage_input(
+    dir: &Path,
+    input: &Input,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<OsString> {
     let folder = dir.join(input.index.to_string());
     fs::create_dir(&folder)?;
     let path = folder.join(input.path.file_name().context("input has no filename")?);
-    fs::write(&path, bytes)?;
+    write(&mut fs::File::create(&path)?)?;
     let mut value = OsString::from(&input.prefix);
     value.push(path);
     Ok(value)

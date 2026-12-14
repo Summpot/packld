@@ -3,10 +3,55 @@ use anyhow::{Result, ensure};
 use flate2::{Compression, write::ZlibEncoder};
 use misa77::CompressionMode;
 use rayon::prelude::*;
-use std::io::Write;
+use std::{io::Write, ops::Range};
 
 const BLOCK: usize = 1 << 20;
 pub const HEADER: usize = 24;
+
+/// Each literal stores its source range and the start of its bytes in the
+/// record. Only complete pointer words in these ranges are linker-addressable.
+pub struct DataRecord {
+    pub bytes: Vec<u8>,
+    literals: Vec<(Range<usize>, usize)>,
+}
+
+impl DataRecord {
+    pub fn literal_offset(&self, position: usize) -> Result<usize> {
+        let i = self
+            .literals
+            .partition_point(|(range, _)| range.end <= position);
+        let Some((range, encoded)) = self.literals.get(i) else {
+            anyhow::bail!("relocation outside literal data");
+        };
+        ensure!(
+            position.is_multiple_of(8) && position >= range.start && range.end - position >= 8,
+            "invalid data relocation offset"
+        );
+        Ok(encoded + (position - range.start))
+    }
+}
+
+fn literal_size(data: &[u8]) -> usize {
+    if data.is_empty() {
+        0
+    } else {
+        8 + data.len().next_multiple_of(8)
+    }
+}
+
+fn append_literal(record: &mut DataRecord, input: &[u8], range: Range<usize>) -> Result<()> {
+    if !range.is_empty() {
+        let data = &input[range.clone()];
+        record.literals.push((range, record.bytes.len() + 8));
+        let record = &mut record.bytes;
+        let size = u32::try_from(data.len())?.to_le_bytes();
+        record.extend_from_slice(&size);
+        record.extend_from_slice(&size);
+        record.extend_from_slice(data);
+        record.resize(record.len().next_multiple_of(8), 0);
+    }
+    Ok(())
+}
 
 impl Codec {
     fn compress(self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -26,71 +71,92 @@ impl Codec {
         }
     }
 
-    /// A fixed block partition keeps the byte stream independent of worker count.
-    /// The linker fills in the first eight bytes using a native data relocation.
-    pub fn record(self, input: &[u8], readonly: bool) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .record_with_tail(input, readonly, input.len())?
-            .map(|(record, _)| record))
+    pub fn decoder_cost(self) -> usize {
+        match self {
+            Self::Zstd(_) => 48 * 1024,
+            Self::Misa77(_) => 4096,
+        }
     }
 
-    /// Keep a literal suffix addressable by the native COFF linker.
-    pub fn record_with_tail(
+    pub fn record(
         self,
         input: &[u8],
         readonly: bool,
-        split: usize,
-    ) -> Result<Option<(Vec<u8>, usize)>> {
-        let (prefix, tail) = input.split_at(split);
-        let parts = prefix
-            .par_chunks(BLOCK)
-            .map(|block| self.compress(block))
+        min_saving: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .record_with_literals(
+                input,
+                readonly,
+                std::slice::from_ref(&(0..input.len())),
+                min_saving,
+            )?
+            .map(|record| record.bytes))
+    }
+
+    /// Partition each table into fixed blocks. Bytes between the tables stay
+    /// literal so the native linker can resolve their data relocations.
+    pub fn record_with_literals(
+        self,
+        input: &[u8],
+        readonly: bool,
+        tables: &[Range<usize>],
+        min_saving: usize,
+    ) -> Result<Option<DataRecord>> {
+        let mut blocks = Vec::new();
+        let mut cursor = 0;
+        let mut total = HEADER;
+        for table in tables {
+            ensure!(
+                cursor <= table.start && table.start < table.end && table.end <= input.len(),
+                "invalid data range"
+            );
+            total += literal_size(&input[cursor..table.start]);
+            for (i, block) in input[table.clone()].chunks(BLOCK).enumerate() {
+                blocks.push((table.start + i * BLOCK, block));
+            }
+            cursor = table.end;
+        }
+        total += literal_size(&input[cursor..]);
+        let parts = blocks
+            .par_iter()
+            .map(|(_, block)| self.compress(block))
             .collect::<Result<Vec<_>>>()?;
-        let encoded: usize = prefix
-            .chunks(BLOCK)
-            .zip(&parts)
-            .map(|(block, compressed)| 8 + block.len().min(compressed.len()).next_multiple_of(8))
-            .sum();
-        let len = encoded
-            + if tail.is_empty() {
-                0
-            } else {
-                8 + tail.len().next_multiple_of(8)
-            };
-        let total = HEADER + len;
-        // Avoid growing small binaries with a decoder larger than the saving.
-        let overhead = if matches!(self, Self::Zstd(_)) {
-            48 * 1024
-        } else {
-            4096
-        };
-        if total + overhead >= input.len() {
+        for ((_, block), compressed) in blocks.iter().zip(&parts) {
+            total += 8 + block.len().min(compressed.len()).next_multiple_of(8);
+        }
+        if input.len().saturating_sub(total) <= min_saving {
             return Ok(None);
         }
-        let mut record = Vec::with_capacity(total);
-        record.extend_from_slice(&0u64.to_le_bytes());
-        record.extend_from_slice(&(input.len() as u64 | ((readonly as u64) << 63)).to_le_bytes());
-        record.extend_from_slice(&(len as u64).to_le_bytes());
-        for (block, compressed) in prefix.chunks(BLOCK).zip(parts) {
+        let mut record = DataRecord {
+            bytes: Vec::with_capacity(total),
+            literals: Vec::new(),
+        };
+        record.bytes.extend_from_slice(&0u64.to_le_bytes());
+        record
+            .bytes
+            .extend_from_slice(&(input.len() as u64 | ((readonly as u64) << 63)).to_le_bytes());
+        record
+            .bytes
+            .extend_from_slice(&((total - HEADER) as u64).to_le_bytes());
+        cursor = 0;
+        for ((position, block), compressed) in blocks.into_iter().zip(parts) {
+            append_literal(&mut record, input, cursor..position)?;
             let stored = if compressed.len() < block.len() {
                 &compressed[..]
             } else {
                 block
             };
-            record.extend_from_slice(&(stored.len() as u32).to_le_bytes());
-            record.extend_from_slice(&(block.len() as u32).to_le_bytes());
-            record.extend_from_slice(stored);
-            record.resize(record.len().next_multiple_of(8), 0);
+            let out = &mut record.bytes;
+            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+            out.extend_from_slice(stored);
+            out.resize(out.len().next_multiple_of(8), 0);
+            cursor = position + block.len();
         }
-        let tail_offset = record.len() + 8;
-        if !tail.is_empty() {
-            let size = u32::try_from(tail.len())?.to_le_bytes();
-            record.extend_from_slice(&size);
-            record.extend_from_slice(&size);
-            record.extend_from_slice(tail);
-        }
-        record.resize(total, 0);
-        Ok(Some((record, tail_offset)))
+        append_literal(&mut record, input, cursor..input.len())?;
+        debug_assert_eq!(record.bytes.len(), total);
+        Ok(Some(record))
     }
 
     /// Compress an image section in fixed-size blocks using the active Rayon pool.
@@ -193,13 +259,50 @@ mod tests {
                     .num_threads(n)
                     .build()
                     .unwrap()
-                    .install(|| codec.record(&input, true).unwrap().unwrap())
+                    .install(|| {
+                        codec
+                            .record(&input, true, codec.decoder_cost())
+                            .unwrap()
+                            .unwrap()
+                    })
             };
             let data = encode(1);
             assert_eq!(data, encode(4));
             assert_eq!(unpack(&data, codec), input);
             assert_eq!(data.len() % 8, 0);
             assert_eq!(data[15], 128);
+        }
+    }
+
+    #[test]
+    fn literal_words_survive_native_linking_and_data_decompression() {
+        let n = 2 * BLOCK + 64;
+        let input = vec![0x29; n + 3];
+        for codec in [Codec::Zstd(3), Codec::Misa77(1)] {
+            let mut record = codec
+                .record_with_literals(
+                    &input,
+                    true,
+                    &[16..BLOCK + 24, BLOCK + 40..n - 16],
+                    codec.decoder_cost(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut expected = input.clone();
+            for (i, pos) in [0, 8, BLOCK + 24, BLOCK + 32, n - 16, n - 8]
+                .into_iter()
+                .enumerate()
+            {
+                let word = (0x1122_3344_5566_7788_u64 + i as u64).to_le_bytes();
+                let offset = record.literal_offset(pos).unwrap();
+                assert_eq!(offset % 8, 0);
+                record.bytes[offset..offset + 8].copy_from_slice(&word);
+                expected[pos..pos + 8].copy_from_slice(&word);
+            }
+            for invalid in [1, 16, BLOCK + 16, BLOCK + 40, n - 24, n, usize::MAX] {
+                assert!(record.literal_offset(invalid).is_err());
+            }
+            assert_eq!(unpack(&record.bytes, codec), expected);
         }
     }
 

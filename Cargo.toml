@@ -3,10 +3,11 @@ name = "packld"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Pre-link data and debug section compression for ELF and COFF toolchains"
+description = "A Rust linker driver for static data, DWARF and executable code compression on Linux and Windows"
+repository = "https://github.com/Summpot/packld"
 include = [
     "/src/**", "/runtime/**", "/tests/**", "/benchmarks/**",
-    "/Cargo.toml", "/Cargo.lock", "/build.rs", "/tools/package.py",
+    "/Cargo.toml", "/Cargo.lock", "/build.rs", "/tools/package.py", "/tools/bootstrap.py",
     "/README.md", "/THIRD_PARTY_NOTICES.txt", "/.github/workflows/test.yml",
 ]
 

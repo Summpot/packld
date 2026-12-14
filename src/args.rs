@@ -283,6 +283,8 @@ impl Plan {
         let (arm, mingw) = target_hints(args, msvc);
         let mut output = PathBuf::from(if msvc { "" } else { "a.out" });
         let mut custom = false;
+        let mut windows_gui = false;
+        let mut main_crt = false;
         let mut inputs = Vec::new();
         let dirs = library_dirs(args, msvc);
         let mut only_static = false;
@@ -321,8 +323,21 @@ impl Plan {
                     if opt == "dll" {
                         shared = true;
                     }
-                    if opt.starts_with("entry:")
-                        || opt == "nodefaultlib"
+                    if let Some(subsystem) = opt.strip_prefix("subsystem:") {
+                        windows_gui = subsystem.split(',').next() == Some("windows");
+                    }
+                    if opt.starts_with("entry:") {
+                        // rustc selects the ordinary CRT initializer explicitly for
+                        // Windows GUI executables. The symbol itself is case sensitive.
+                        if s.split_once(':')
+                            .is_some_and(|(_, name)| name == "mainCRTStartup")
+                        {
+                            main_crt = true;
+                        } else {
+                            custom = true;
+                        }
+                    }
+                    if opt == "nodefaultlib"
                         || opt.starts_with("merge:")
                         || opt.starts_with("align:")
                         || opt.starts_with("order:")
@@ -471,7 +486,7 @@ impl Plan {
             }
             i += 1 + usize::from(separate_name);
         }
-        if custom {
+        if custom || (main_crt && (!windows_gui || shared)) {
             data = Data::Off;
         }
         let implicit_output = msvc && output.as_os_str().is_empty();
@@ -492,7 +507,8 @@ impl Plan {
             data,
             debug,
             shared,
-            min_bytes: config.min_bytes,
+            min_bytes: config.min_bytes.unwrap_or(128 * 1024),
+            group_readonly: config.min_bytes.is_none() && data == Data::Auto,
             gnu: !msvc,
             input_index: 0,
             member_offset: 0,
@@ -526,7 +542,7 @@ mod tests {
             data: Data::Auto,
             debug: DebugFormat::Auto,
             jobs: 1,
-            min_bytes: 4096,
+            min_bytes: Some(4096),
             trace: false,
             deterministic: true,
             disabled: false,
@@ -630,6 +646,34 @@ mod tests {
         assert_eq!(plan.inputs[1].path, archive);
         assert_eq!(plan.inputs[1].index, 6);
         assert_eq!(argv[7], "-Wl,--end-group");
+    }
+
+    #[test]
+    fn windows_gui_crt_startup_runs_data_initializers() {
+        let gui = "/SUBSYSTEM:windows";
+        let crt = "/ENTRY:mainCRTStartup";
+        let policy = |argv: &[&str]| {
+            Plan::parse(&args(argv), Flavor::Msvc, &config())
+                .policy
+                .data
+        };
+        assert_eq!(policy(&[gui, crt]), Data::Auto);
+        assert_eq!(
+            policy(&["-entry:mainCRTStartup", "-subsystem:WINDOWS,6.02"]),
+            Data::Auto
+        );
+        assert_eq!(policy(&[crt]), Data::Off);
+        assert_eq!(policy(&[gui, "/ENTRY:MainCRTStartup"]), Data::Off);
+        for arg in [
+            "/ENTRY:custom",
+            "/NOENTRY",
+            "/NODEFAULTLIB",
+            "/DLL",
+            "/MERGE:.x=.rdata",
+        ] {
+            assert_eq!(policy(&[gui, crt, arg]), Data::Off, "{arg}");
+            assert_eq!(policy(&[arg, crt, gui]), Data::Off, "{arg}");
+        }
     }
 
     #[test]

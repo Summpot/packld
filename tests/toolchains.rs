@@ -230,6 +230,133 @@ fn fuse_ld_static_archive_cpp_and_reproducibility() {
     }));
 }
 
+#[test]
+fn readonly_sections_share_an_object_budget_only_in_auto_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (obj, caller) in [("group.o", false), ("main.o", true)] {
+        let mut cmd = program("clang", root);
+        cmd.args(["-std=c11", "-O2", "-c"]);
+        if caller {
+            cmd.arg("-DGROUP_MAIN");
+        }
+        run(cmd.arg(source("group.c")).args(["-o", obj]));
+    }
+    run(program("clang", root)
+        .args(["-O2", "-DUNUSED_MIB=9", "-c"])
+        .arg(source("unused.c"))
+        .args(["-o", "unused.o"]));
+    let lib = if MSVC {
+        run(program("llvm-lib", root).args(["/out:group.lib", "unused.o", "group.o"]));
+        "group.lib"
+    } else {
+        run(program("ar", root).args(["rcs", "libgroup.a", "unused.o", "group.o"]));
+        "libgroup.a"
+    };
+    let hash = || blake3::hash(&fs::read(root.join(lib)).unwrap());
+    let original = hash();
+    let output = exe(root, "tables");
+    let build = |mode: &str, min: Option<&str>, codec: &str, jobs: &str, count: usize| {
+        let mut cmd = program("clang", root);
+        cmd.args(["main.o", lib, "-o"])
+            .arg(&output)
+            .env("PACKLD_CODE", "off")
+            .env("PACKLD_DATA", mode)
+            .env("PACKLD_ALGORITHM", codec)
+            .env("PACKLD_JOBS", jobs)
+            .env("PACKLD_TRACE", "1");
+        if let Some(min) = min {
+            cmd.env("PACKLD_MIN_BYTES", min);
+        }
+        if MSVC {
+            cmd.arg("-fuse-ld=packld");
+        } else {
+            cmd.arg(format!("-fuse-ld={PACKLD}"))
+                .env("PACKLD_FLAVOR", "ld");
+        }
+        let link = run(&mut cmd);
+        let trace = String::from_utf8_lossy(&link.stderr);
+        let members = usize::from(count != 0);
+        assert!(
+            trace.contains(&format!("members={members} assets={count} ")),
+            "{trace}"
+        );
+        run(&mut program(&output, root));
+        fs::read(&output).unwrap()
+    };
+    let baseline = build("off", None, "zstd", "1", 0);
+    assert_eq!(build("marked", None, "zstd", "1", 0), baseline);
+    assert_eq!(build("auto", Some("131072"), "zstd", "1", 0), baseline);
+    for codec in ["zstd", "misa77"] {
+        let single = build("auto", None, codec, "1", 8);
+        assert_native_format(&single);
+        assert!(single.len() + 128 * 1024 < baseline.len());
+        assert_eq!(
+            blake3::hash(&single),
+            blake3::hash(&build("auto", None, codec, "4", 8))
+        );
+    }
+    assert_eq!(hash(), original);
+}
+
+#[cfg(target_env = "msvc")]
+#[test]
+fn gui_crt_restores_readonly_tables_with_internal_and_external_pointers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = source("table.c");
+    for (obj, caller) in [("table.obj", false), ("consumer.obj", true)] {
+        let mut cc = program("clang", root);
+        cc.args(["-std=c11", "-O2", "-fno-data-sections", "-c"]);
+        if caller {
+            cc.arg("-DTABLE_MAIN");
+        }
+        run(cc.arg(&src).args(["-o", obj]));
+    }
+    run(program("llvm-lib", root).args(["/out:tables.lib", "table.obj"]));
+    let lib = root.join("tables.lib");
+    let original = fs::read(&lib).unwrap();
+    let out = exe(root, "gui");
+    let build = |data: &str, codec: &str, jobs: &str| {
+        let log = run(program(PACKLD, root)
+            .env("PACKLD_CODE", "off")
+            .env("PACKLD_DATA", data)
+            .env("PACKLD_ALGORITHM", codec)
+            .env("PACKLD_TRACE", "1")
+            .env("PACKLD_JOBS", jobs)
+            .args([
+                "/nologo",
+                "/subsystem:windows",
+                "/entry:mainCRTStartup",
+                "/defaultlib:libcmt",
+                "/defaultlib:kernel32",
+                "/out:gui.exe",
+                "consumer.obj",
+                "tables.lib",
+            ]));
+        let trace = String::from_utf8_lossy(&log.stderr);
+        let count = usize::from(data == "auto");
+        assert!(
+            trace.contains(&format!("members={count} assets={count} ")),
+            "{trace}"
+        );
+        run(&mut program(&out, root));
+        fs::read(&out).unwrap()
+    };
+    let native_size = build("off", "zstd", "1").len();
+    assert_eq!(build("marked", "zstd", "1").len(), native_size);
+    for codec in ["zstd", "misa77"] {
+        let bytes = build("auto", codec, "1");
+        assert_native_format(&bytes);
+        assert!(bytes.len() + 1_000_000 < native_size);
+        assert_eq!(
+            blake3::hash(&bytes),
+            blake3::hash(&build("auto", codec, "4"))
+        );
+    }
+    assert_eq!(fs::read(lib).unwrap(), original);
+}
+
 #[cfg(target_env = "msvc")]
 #[test]
 fn repeated_debug_links_and_large_utf16_response() {
@@ -327,6 +454,70 @@ fn thin_archive_keeps_relative_members_and_lazy_extraction() {
     );
     assert_eq!(fs::read(lib).unwrap(), original);
     assert_eq!(fs::read(root.join("asset.o")).unwrap(), asset);
+}
+
+#[test]
+fn elf_debug_sections_are_independent_of_the_decoder_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Two 64 KiB tables save about 32 KiB together. Only the smaller
+    // decoder fits this budget, regardless of the savings from DWARF.
+    let mut noise = vec![0u8; 48 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    let init = format!("{noise:?}");
+    let init = &init[1..init.len() - 1];
+    let fields = (0..1800)
+        .map(|i| format!("int f{i};\n"))
+        .collect::<String>();
+    let tables = ["a", "b"].map(|name| format!(
+        "__attribute__((section(\".rodata.{name}\"))) const unsigned char {name}[65536] = {{ {init} }};\n"
+    )).concat();
+    fs::write(
+        root.join("budget.c"),
+        format!("struct Record {{ {fields} }} value;\n{tables}"),
+    )
+    .unwrap();
+    for (target, emulation) in [
+        ("x86_64-unknown-linux-gnu", "elf_x86_64"),
+        ("aarch64-unknown-linux-gnu", "aarch64linux"),
+    ] {
+        run(program("clang", root)
+            .arg(format!("--target={target}"))
+            .args([
+                "-g",
+                "-fPIC",
+                "-fvisibility=hidden",
+                "-c",
+                "budget.c",
+                "-o",
+                "budget.o",
+            ]));
+        for (codec, count) in [("zstd", 0), ("misa77", 2)] {
+            let link = run(program(PACKLD, root)
+                .env("PACKLD_CODE", "off")
+                .env("PACKLD_ALGORITHM", codec)
+                .env("PACKLD_FLAVOR", "ld")
+                .env("PACKLD_REAL_LINKER", "ld.lld")
+                .env("PACKLD_TRACE", "1")
+                .env("PACKLD_DEBUG", "zlib")
+                .args(["-m", emulation, "-shared", "budget.o", "-o", "budget.so"]));
+            let trace = String::from_utf8_lossy(&link.stderr);
+            assert!(
+                trace.contains(&format!("assets={count} ")) && !trace.contains("dwarf=0 "),
+                "{trace}"
+            );
+            let bytes = fs::read(root.join("budget.so")).unwrap();
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            let debug = file.section_by_name(".debug_info").unwrap();
+            assert!(debug.compressed_file_range().unwrap().uncompressed_size > debug.size());
+            assert_eq!(file.section_by_name("packld_assets").is_some(), count != 0);
+            if count == 0 {
+                let data = file.section_by_name(".rodata").unwrap().data().unwrap();
+                assert_eq!(&data[..noise.len()], noise);
+                assert_eq!(&data[65536..65536 + noise.len()], noise);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
