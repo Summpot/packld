@@ -4,21 +4,24 @@
 
 ![Distribution of Winc launch times to the first frame for native MSVC, packld 0.1.2 and packld 0.1.3](results/winc-0.1.3.svg)
 
-With default settings, Winc shrank from 14,853,120 bytes with 0.1.2 to 12,870,144 bytes with 0.1.3. The native executable was 24,582,656 bytes. The table shows the median of the per-round differences in time to the first frame. Negative values mean 0.1.3 was faster.
+With default settings, Winc shrank from 14,853,120 bytes with 0.1.2 to 12,870,656 bytes with 0.1.3. The native executable was 24,582,656 bytes. The table shows the median of the per-round differences in time to the first frame. Negative values mean 0.1.3 was faster.
 
 | File | 0.1.3 vs 0.1.2 | 0.1.3 vs native |
 | --- | ---: | ---: |
-| `large.rs` | −23.10 ms | +4.78 ms |
-| `huge.txt` | −23.66 ms | +3.87 ms |
-| `huge.rs` | −20.24 ms | +4.56 ms |
+| `large.rs` | −24.24 ms | +4.09 ms |
+| `huge.txt` | −22.17 ms | +4.43 ms |
+| `huge.rs` | −17.62 ms | +7.04 ms |
 
 We linked [Winc 0.3.539](https://github.com/DEEIX-AI/Winc/tree/8cfebe143582751df39967cfc8b7a9c9e2653ba9) from identical inputs with MSVC 14.52, static CRT, fat LTO and one codegen unit. Disabling both data and code compression produced byte-identical executables with both drivers. The default Zstd level changed from 3 to 9. The measurements also include 0.1.3 at level 3 and both versions using misa77 at level 1.
 
 The release comparison used Winc's `WINC_BENCH=startup` mode on an AMD Ryzen 7 9700X with a separate Windows desktop and an isolated profile. We kept the file cache warm, waited 200 ms between processes and discarded two warmups per build and file. Each of the six builds ran 60 times per file, ten times in each launch position. All 1,080 timed launches are included. The entry marker follows command-line parsing. The first frame is the first presentation with file content. Winc's 200 ms budget applies to the median time to that frame.
 
-The [measurements](results/winc-0.1.3.json) include executable sizes, SHA-256 hashes and one array per build and sample in round order. The `columns` field defines each row. The `release` and `parallel` experiments were run separately. The latter covers 576 launches of `large.rs` with a development baseline that already used parallel decoding. Compare builds within a single experiment and file.
+The [measurements](results/winc-0.1.3.json) include executable sizes, SHA-256 hashes and one array per build and sample in round order. The `columns` field defines each row. Compare builds within a single experiment and file.
 
-To regenerate the figure or explore all combinations offline, run the following commands with Python 3.10 or later. The SVG command also prints the median of the per-round differences from native. The figure uses Winc's upper middle observation for the median and the nearest rank for P95.
+- `release` uses the Windows x86-64 drivers from the 0.1.2 release and the 0.1.3 CI build. The `release_drivers` field records the exact commits and driver hashes. The Clang version used to build packld's runtime can affect the linked application's bytes.
+- `parallel` covers 576 separate launches of `large.rs`. It compares a development build that already used parallel decoding with local builds of the new code. The prototype is distinct from 0.1.2.
+
+To regenerate the figure or explore all combinations offline, run the following commands with Python 3.10 or later. The SVG command also prints the median of the per-round differences from native. The figure uses Winc's upper middle observation for the median and the nearest rank for P95. The interactive view reports the ordinary median of the paired differences, with conservative 95% intervals from a two-sided sign test. The intervals assume independent rounds and describe this machine with a warm file cache.
 
 ```sh
 python benchmarks/winc.py --output winc.html
