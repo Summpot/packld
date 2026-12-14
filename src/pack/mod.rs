@@ -197,6 +197,7 @@ impl Policy {
 pub struct Stats {
     pub target: Option<Target>,
     pub assets: u64,
+    pub fixups: u64,
     pub dwarf: u64,
     pub members: u64,
     pub raw: u64,
@@ -227,6 +228,7 @@ impl Stats {
         self.raw += other.raw;
         self.packed += other.packed;
         self.assets += other.assets;
+        self.fixups += other.fixups;
         self.dwarf += other.dwarf;
         self.members += other.members;
         self.keep.extend(other.keep);

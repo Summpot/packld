@@ -27,6 +27,53 @@ static uint64_t u64(const byte *p) {
     return v;
 }
 
+// Each gap is measured from the end of the previous field. Its low two
+// bits encode the field width and whether the relocation uses its site.
+static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t end) {
+    if (end - pos < 8) __builtin_trap();
+    uint64_t header = u64((const byte *)pos);
+    size_t count = (uint32_t)header, stride = header >> 32;
+    pos += 8;
+#ifndef _WIN32
+    // ELF's loader has already relocated the separate .data.rel.ro array.
+    if (end - pos < 8) __builtin_trap();
+    const byte *slots = (const byte *)(pos + u64((const byte *)pos));
+    pos += 8;
+#endif
+    if (!count || count > size / 4 || (stride != 1 && stride != 2 && stride != 4))
+        __builtin_trap();
+    const byte *gaps = (const byte *)pos;
+    size_t length = (count * stride + 7) & ~(size_t)7;
+    if (length > end - pos) __builtin_trap();
+    pos += length;
+#ifdef _WIN32
+    if (count > (end - pos) / 8) __builtin_trap();
+    const byte *slots = (const byte *)pos;
+    pos += count * 8;
+#endif
+    size_t previous = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t tagged = 0;
+        if (stride == 1) tagged = gaps[i];
+        else if (stride == 2) __builtin_memcpy(&tagged, gaps + 2 * i, 2);
+        else __builtin_memcpy(&tagged, gaps + 4 * i, 4);
+        size_t offset = previous + (tagged & ~3u);
+        unsigned kind = tagged & 3u;
+        size_t width = kind == 0 || kind == 3 ? 8 : 4;
+        if (offset % width || offset > size || width > size - offset) __builtin_trap();
+        const byte *slot = slots + i * 8;
+        uint64_t value = u64(slot);
+        // For S + A - P, compensate for the linker using the slot as P.
+        if (kind >= 2) value += (uintptr_t)slot - (uintptr_t)(out + offset);
+        if (width == 8)
+            __builtin_memcpy(out + offset, &value, 8);
+        else
+            __builtin_memcpy(out + offset, &value, 4);
+        previous = offset + width;
+    }
+    return pos;
+}
+
 // Each record is 8-byte aligned. The target is an isolated non-executable
 // zero-fill section. Neither code nor loader-owned metadata is modified.
 static void unpack(uintptr_t pos, uintptr_t end) {
@@ -44,7 +91,7 @@ static void unpack(uintptr_t pos, uintptr_t end) {
         byte *out = (byte *)(pos + u64(record));
 #endif
         uint64_t info = u64(record + 8);
-        size_t size = info & ~(UINT64_C(1) << 63);
+        size_t size = info & ((UINT64_C(1) << 62) - 1);
         size_t length = u64(record + 16);
         if (length > end - pos - 24) __builtin_trap();
         const byte *p = record + 24;
@@ -64,8 +111,10 @@ static void unpack(uintptr_t pos, uintptr_t end) {
             left -= 8 + padded;
             written += raw;
         }
-        if (written != size || ((info >> 63) && !seal(out, size))) __builtin_trap();
+        if (written != size) __builtin_trap();
         pos += 24 + ((length + 7) & ~(size_t)7);
+        if (info & (UINT64_C(1) << 62)) pos = restore_fields(out, size, pos, end);
+        if ((info >> 63) && !seal(out, size)) __builtin_trap();
     }
     if (pos != end) __builtin_trap();
 }
@@ -88,6 +137,13 @@ static void initialize(void) {
 #ifndef PACKLD_SHARED
 __attribute__((section(".preinit_array"), used))
 static void (*const preinit_hook)(void) = initialize;
+// A pair of link-time differences identifies our two native input sections
+// even after stripping. Neither word needs a dynamic relocation.
+__asm__(".pushsection .packld.early,\"aR\",%progbits\n"
+        ".balign 8\n"
+        ".quad initialize - .\n"
+        ".quad packld_decode_v1 - .\n"
+        ".popsection\n");
 #endif
 __attribute__((section(".init_array.00000"), used))
 static void (*const init_hook)(void) = initialize;

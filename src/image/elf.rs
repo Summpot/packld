@@ -1,3 +1,8 @@
+mod dynamic;
+mod early;
+#[cfg(test)]
+mod tests;
+
 use super::{CODE_BLOCK_SIZE, CodeStats, FLAG_ZSTD, StubConfig};
 use crate::{config::Codec, pack::Target};
 use anyhow::Result;
@@ -37,28 +42,7 @@ fn put_u64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn align_up(v: usize, align: usize) -> usize {
-    if align <= 1 {
-        v
-    } else {
-        v.next_multiple_of(align)
-    }
-}
-
-fn vaddr_to_off(loads: &[Phdr], vaddr: usize) -> Option<usize> {
-    for p in loads {
-        if vaddr >= p.vaddr && vaddr < p.vaddr + p.filesz {
-            return Some(p.offset + (vaddr - p.vaddr));
-        }
-    }
-    None
-}
-
-fn overlaps(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
-    a_len != 0 && b_len != 0 && a_start < b_start + b_len && b_start < a_start + a_len
-}
-
-pub fn pack(bytes: &[u8], codec: Codec) -> Result<Option<(Vec<u8>, CodeStats)>> {
+pub fn pack(bytes: &[u8], codec: Codec, has_runtime: bool) -> Result<Option<(Vec<u8>, CodeStats)>> {
     if bytes.len() < 64 || !bytes.starts_with(b"\x7fELF") || bytes[4] != 2 || bytes[5] != 1 {
         return Ok(None);
     }
@@ -78,10 +62,20 @@ pub fn pack(bytes: &[u8], codec: Codec) -> Result<Option<(Vec<u8>, CodeStats)>> 
     let e_phnum = u16_le(bytes, 56) as usize;
     let e_shentsize = u16_le(bytes, 58) as usize;
     let e_shnum = u16_le(bytes, 60) as usize;
+    let Some(ph_end) = e_phoff.checked_add(e_phnum * e_phentsize) else {
+        return Ok(None);
+    };
+    let Some(sh_end) = e_shoff.checked_add(e_shnum * e_shentsize) else {
+        return Ok(None);
+    };
     if e_entry == 0
         || e_phnum == 0
+        || e_phoff < 64
         || e_phentsize < 56
-        || e_phoff + e_phnum * e_phentsize > bytes.len()
+        || ph_end > bytes.len()
+        || (e_shoff == 0) != (e_shnum == 0)
+        || (e_shnum != 0 && e_shentsize < 64)
+        || sh_end > bytes.len()
     {
         return Ok(None);
     }
@@ -102,156 +96,120 @@ pub fn pack(bytes: &[u8], codec: Codec) -> Result<Option<(Vec<u8>, CodeStats)>> 
             align: u64_le(bytes, off + 48) as usize,
         };
         if p.typ == PT_LOAD {
-            if p.offset + p.filesz > bytes.len() {
+            if p.filesz > p.memsz
+                || (p.align > 1 && !p.align.is_power_of_two())
+                || p.offset
+                    .checked_add(p.filesz)
+                    .is_none_or(|end| end > bytes.len())
+                || p.vaddr.checked_add(p.memsz).is_none()
+            {
                 return Ok(None);
             }
             loads.push(p);
-        } else if p.typ == PT_DYNAMIC {
-            dynamic_ph = Some(p);
+        } else if p.typ == PT_DYNAMIC && dynamic_ph.replace(p).is_some() {
+            return Ok(None);
         }
         phdrs.push(p);
     }
 
     let Some(exec_idx) = phdrs.iter().position(|p| {
         p.typ == PT_LOAD
-            && (p.flags & PF_X) != 0
-            && (p.flags & PF_W) == 0
+            && p.flags & (PF_R | PF_W | PF_X) == (PF_R | PF_X)
             && p.filesz >= 16384
             && e_entry >= p.vaddr
-            && e_entry < p.vaddr + p.memsz
+            && e_entry < p.vaddr + p.filesz
     }) else {
         return Ok(None);
     };
     let seg = phdrs[exec_idx];
-    let page_align = 4096usize;
-
-    // Parse PT_DYNAMIC for relocation tables & metadata regions.
-    let mut rela_vaddr = 0usize;
-    let mut rela_sz = 0usize;
-    let mut jmprel_vaddr = 0usize;
-    let mut pltrel_sz = 0usize;
-    let mut dyn_meta_end = 0usize;
-    if let Some(dynp) = dynamic_ph
-        && dynp.offset + dynp.filesz <= bytes.len()
-    {
-        let mut off = dynp.offset;
-        while off + 16 <= dynp.offset + dynp.filesz {
-            let tag = u64_le(bytes, off) as i64;
-            let val = u64_le(bytes, off + 8) as usize;
-            if tag == 0 {
-                break;
-            }
-            match tag as u32 {
-                // The dynamic loader can call these functions before e_entry.
-                // Keep their native code available, including data initializers.
-                DT_PREINIT_ARRAY | DT_PREINIT_ARRAYSZ if val != 0 => return Ok(None),
-                DT_RELA => rela_vaddr = val,
-                DT_RELASZ => rela_sz = val,
-                DT_JMPREL => jmprel_vaddr = val,
-                DT_PLTRELSZ => pltrel_sz = val,
-                DT_HASH | DT_STRTAB | DT_SYMTAB | DT_GNU_HASH | DT_VERSYM | DT_VERNEED
-                    if val >= seg.vaddr && val < seg.vaddr + seg.filesz =>
-                {
-                    dyn_meta_end = dyn_meta_end.max(val + 4096);
-                }
-                _ => {}
-            }
-            off += 16;
+    // Leave a contiguous native prefix for everything the loader must
+    // access before e_entry. No additional PT_LOAD or new runtime mapping
+    // format is needed for a partially compressed segment.
+    let page_align = if target.arm() {
+        seg.align.clamp(4096, 65536)
+    } else {
+        4096
+    };
+    let mut keep_until = seg.vaddr;
+    if seg.offset == 0 {
+        keep_until = seg.vaddr.saturating_add(ph_end);
+    }
+    for p in &phdrs {
+        if matches!(
+            p.typ,
+            PT_PHDR | PT_INTERP | PT_NOTE | PT_GNU_EH_FRAME | PT_DYNAMIC | PT_TLS | PT_GNU_RELRO
+        ) && p.vaddr < seg.vaddr + seg.memsz
+        {
+            keep_until = keep_until.max(p.vaddr.saturating_add(p.memsz));
         }
     }
-
-    let keep_len = if seg.offset == 0 {
-        let mut meta_end = seg.vaddr + e_phoff + e_phnum * e_phentsize;
-        for p in &phdrs {
-            if matches!(
-                p.typ,
-                PT_PHDR | PT_INTERP | PT_NOTE | PT_GNU_EH_FRAME | PT_DYNAMIC | PT_TLS
-            ) && overlaps(seg.vaddr, seg.memsz, p.vaddr, p.memsz)
-            {
-                meta_end = meta_end.max(p.vaddr + p.memsz);
-            }
-        }
-        meta_end = meta_end.max(dyn_meta_end);
-        let k = align_up(meta_end.saturating_sub(seg.vaddr), page_align);
-        if k >= seg.filesz || seg.filesz - k < 16384 {
-            return Ok(None);
-        }
-        k
-    } else {
-        for p in &phdrs {
-            if matches!(
-                p.typ,
-                PT_PHDR | PT_INTERP | PT_NOTE | PT_GNU_EH_FRAME | PT_DYNAMIC | PT_TLS
-            ) && overlaps(seg.vaddr, seg.memsz, p.vaddr, p.memsz)
-            {
-                return Ok(None);
-            }
-        }
-        let aligned_start = align_up(seg.vaddr, page_align);
-        let k = aligned_start - seg.vaddr;
-        if k >= seg.filesz || seg.filesz - k < 16384 {
-            return Ok(None);
-        }
-        k
-    };
-
-    let target_vaddr = seg.vaddr + keep_len;
-    let target_off = seg.offset + keep_len;
-    let target_filesz = seg.filesz - keep_len;
-    let target_memsz = seg.memsz - keep_len;
-    if target_vaddr % page_align != 0 || target_off % page_align != 0 || target_filesz < 16384 {
-        return Ok(None);
-    }
-
-    // Ensure no dynamic relocation or IFUNC targets the compressed range.
-    let irelative = if target.arm() {
-        R_AARCH64_IRELATIVE
-    } else {
-        R_X86_64_IRELATIVE
-    };
-    for (tab_vaddr, tab_sz) in [(rela_vaddr, rela_sz), (jmprel_vaddr, pltrel_sz)] {
-        if tab_vaddr == 0 || tab_sz == 0 {
-            continue;
-        }
-        let Some(mut off) = vaddr_to_off(&loads, tab_vaddr) else {
+    if let Some(dynamic) = dynamic_ph {
+        let Some(required) = dynamic::scan(bytes, &loads, seg, dynamic, target) else {
             return Ok(None);
         };
-        if off + tab_sz > bytes.len() {
-            return Ok(None);
-        }
-        let end = off + tab_sz;
-        while off + 24 <= end {
-            let r_offset = u64_le(bytes, off) as usize;
-            let r_info = u64_le(bytes, off + 8);
-            let r_addend = u64_le(bytes, off + 16) as usize;
-            let r_type = (r_info & 0xffff_ffff) as u32;
-            if r_offset >= target_vaddr && r_offset < target_vaddr + target_memsz {
+        if let Some(preinit) = required.preinit {
+            if !has_runtime || !phdrs.iter().any(|p| p.typ == PT_INTERP) {
                 return Ok(None);
             }
-            if r_type == irelative
-                && r_addend >= target_vaddr
-                && r_addend < target_vaddr + target_memsz
-            {
+            let Some(end) = early::native_end(bytes, seg, target, codec, preinit) else {
                 return Ok(None);
-            }
-            off += 24;
+            };
+            keep_until = keep_until.max(end);
         }
+        keep_until = keep_until.max(required.end);
+    }
+    let Some(target_vaddr) = keep_until.checked_next_multiple_of(page_align) else {
+        return Ok(None);
+    };
+    let keep_len = target_vaddr - seg.vaddr;
+    if seg.filesz.saturating_sub(keep_len) < 16384 {
+        return Ok(None);
+    }
+    let target_off = seg.offset + keep_len;
+    let target_filesz = seg.filesz - keep_len;
+    let seg_end = seg.offset + seg.filesz;
+    let Some(map_end) = (seg.vaddr + seg.memsz).checked_next_multiple_of(page_align) else {
+        return Ok(None);
+    };
+    // Both the removed file range and the whole last mapped page must be
+    // private to this load. A neighboring segment may share a boundary page.
+    if !target_off.is_multiple_of(page_align)
+        || ph_end > target_off
+        || (e_shoff < seg_end && sh_end > target_off)
+        || loads.iter().any(|p| {
+            p.off != seg.off
+                && ((p.filesz != 0 && p.offset < seg_end && p.offset + p.filesz > target_off)
+                    || (p.memsz != 0 && p.vaddr < map_end && p.vaddr + p.memsz > target_vaddr))
+        })
+    {
+        return Ok(None);
     }
 
     let raw_slice = &bytes[target_off..target_off + target_filesz];
     let payload = codec.compress_blocks(raw_slice, CODE_BLOCK_SIZE)?;
     let stub = target.stub(codec);
+    let c_len = stub.bytes.len() + payload.len();
+    // The compressed suffix starts on a page boundary. The load's initial
+    // offset itself need not be aligned, notably in LLD output.
+    let new_seg_filesz = keep_len + c_len.next_multiple_of(page_align);
+    let shift_align = loads
+        .iter()
+        .filter(|p| p.offset >= seg_end)
+        .fold(page_align, |align, p| align.max(p.align));
+    let avail = seg.filesz.saturating_sub(new_seg_filesz);
+    let delta = (avail / shift_align) * shift_align;
+    if delta < MIN_SAVING.max(page_align) {
+        return Ok(None);
+    }
     let mut stub_bytes = stub.bytes.to_vec();
-    let cfg_va = target_vaddr + stub.cfg_offset;
-    let target_map_size = align_up(target_memsz, page_align);
     let cfg = StubConfig {
         stub_size: stub_bytes.len() as u64,
-        payload_delta: (target_vaddr + stub_bytes.len()) as i64 - cfg_va as i64,
+        payload_delta: (stub_bytes.len() - stub.cfg_offset) as i64,
         payload_size: payload.len() as u64,
         target_delta: -(stub.cfg_offset as i64),
         target_raw_size: target_filesz as u64,
-        target_map_size: target_map_size as u64,
-        entry_delta: e_entry as i64 - cfg_va as i64,
+        target_map_size: (map_end - target_vaddr) as u64,
+        entry_delta: e_entry.wrapping_sub(target_vaddr + stub.cfg_offset) as i64,
         page_size: page_align as u64,
         flags: if matches!(codec, Codec::Zstd(_)) {
             FLAG_ZSTD
@@ -261,29 +219,6 @@ pub fn pack(bytes: &[u8], codec: Codec) -> Result<Option<(Vec<u8>, CodeStats)>> 
         ..StubConfig::default()
     };
     stub_bytes[stub.cfg_offset..stub.cfg_offset + 120].copy_from_slice(&cfg.encode());
-
-    let seg_end = seg.offset + seg.filesz;
-    let mut shift_align = page_align;
-    for p in &loads {
-        if p.offset >= seg_end && p.align.is_power_of_two() && p.align <= 65536 {
-            shift_align = shift_align.max(p.align);
-        }
-    }
-
-    let c_len = stub_bytes.len() + payload.len();
-    let new_seg_filesz = align_up(keep_len + c_len, page_align);
-    let avail = seg.filesz.saturating_sub(new_seg_filesz);
-    let delta = (avail / shift_align) * shift_align;
-    if delta < MIN_SAVING.max(page_align) {
-        return Ok(None);
-    }
-
-    // Verify subsequent PT_LOAD alignment invariant is preserved.
-    for p in &loads {
-        if p.offset >= seg_end && p.align > 1 && !delta.is_multiple_of(p.align) {
-            return Ok(None);
-        }
-    }
 
     let mut out = Vec::with_capacity(bytes.len() - delta);
     out.extend_from_slice(&bytes[..target_off]);
@@ -299,7 +234,6 @@ pub fn pack(bytes: &[u8], codec: Codec) -> Result<Option<(Vec<u8>, CodeStats)>> 
     }
 
     // Update program headers.
-    put_u32(&mut out, seg.off + 4, PF_R | PF_X);
     put_u64(&mut out, seg.off + 32, new_seg_filesz as u64);
     for p in &phdrs {
         if p.offset >= seg_end {
@@ -307,24 +241,22 @@ pub fn pack(bytes: &[u8], codec: Codec) -> Result<Option<(Vec<u8>, CodeStats)>> 
         }
     }
 
-    // Update section headers.
-    if e_shoff != 0 && e_shentsize >= 64 && e_shnum > 0 {
-        let new_shoff = if e_shoff >= seg_end {
-            e_shoff - delta
-        } else {
-            e_shoff
-        };
-        if new_shoff + e_shnum * e_shentsize <= out.len() {
-            for i in 0..e_shnum {
-                let sh_off = new_shoff + i * e_shentsize;
-                let sh_type = u32_le(&out, sh_off + 4);
-                let sh_offset = u64_le(&out, sh_off + 24) as usize;
-                if sh_offset >= seg_end {
-                    put_u64(&mut out, sh_off + 24, (sh_offset - delta) as u64);
-                } else if sh_offset >= target_off && sh_type != SHT_NOBITS {
-                    put_u32(&mut out, sh_off + 4, SHT_NOBITS);
-                    put_u64(&mut out, sh_off + 24, target_off as u64);
-                }
+    // An affected section no longer has a complete on-disk representation.
+    // Preserve its address, extent and index, including a native prefix
+    // that may share the same .text section with the compressed suffix.
+    let new_shoff = u64_le(&out, 40) as usize;
+    for i in 0..e_shnum {
+        let sh_off = new_shoff + i * e_shentsize;
+        let sh_type = u32_le(&out, sh_off + 4);
+        let sh_offset = u64_le(&out, sh_off + 24) as usize;
+        if sh_offset >= seg_end {
+            put_u64(&mut out, sh_off + 24, (sh_offset - delta) as u64);
+        } else if sh_type != SHT_NOBITS
+            && sh_offset.saturating_add(u64_le(&out, sh_off + 32) as usize) > target_off
+        {
+            put_u32(&mut out, sh_off + 4, SHT_NOBITS);
+            if sh_offset > target_off {
+                put_u64(&mut out, sh_off + 24, target_off as u64);
             }
         }
     }

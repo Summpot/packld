@@ -49,7 +49,7 @@ def distribution_files():
         for path in sorted((ROOT / directory).rglob("*")):
             relative = path.relative_to(ROOT)
             if (path.is_file() and not path.is_symlink() and "target" not in relative.parts
-                    and path.suffix in {".rs", ".c", ".cpp", ".h", ".ld", ".in", ".json"}):
+                    and path.suffix in {".rs", ".c", ".cpp", ".h", ".S", ".ld", ".in", ".json"}):
                 yield relative.as_posix(), path.read_bytes()
 
 

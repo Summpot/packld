@@ -2,7 +2,7 @@
 //! indices, including SHT_GROUP, link-order and relocation references, are stable.
 use super::{Changed, Policy, Stats, Target};
 use crate::{
-    codec,
+    codec::{self, Field, RelocatedRecord, SlotStorage},
     config::{Data, DebugFormat},
 };
 use anyhow::{Context, Result, ensure};
@@ -15,6 +15,7 @@ use object::{
 use std::{borrow::Cow, collections::HashMap};
 
 type Sh = SectionHeader64<LE>;
+type Rela = Rela64<LE>;
 
 fn name_offset(names: &mut Vec<u8>, name: &[u8]) -> Result<u32> {
     let offset = u32::try_from(names.len())?;
@@ -40,6 +41,138 @@ struct Candidate {
     size: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Relocations {
+    #[default]
+    None,
+    Rela(usize),
+    Unsupported,
+}
+
+fn relro(name: &[u8]) -> bool {
+    name == b".data.rel.ro" || name.starts_with(b".data.rel.ro.")
+}
+
+fn field(target: Target, kind: u32) -> Option<Field> {
+    match (target, kind) {
+        (Target::LinuxX64, R_X86_64_64) | (Target::LinuxArm64, R_AARCH64_ABS64) => {
+            Some(Field::Address)
+        }
+        (Target::LinuxX64, R_X86_64_PC32) | (Target::LinuxArm64, R_AARCH64_PREL32) => {
+            Some(Field::Relative32)
+        }
+        (Target::LinuxX64, R_X86_64_PC64) | (Target::LinuxArm64, R_AARCH64_PREL64) => {
+            Some(Field::Relative64)
+        }
+        _ => None,
+    }
+}
+
+fn pc64(out: &mut Vec<u8>, target: Target, offset: usize, symbol: u32, addend: usize) {
+    let kind = if target.arm() {
+        R_AARCH64_PREL64
+    } else {
+        R_X86_64_PC64
+    };
+    let info = (u64::from(symbol) << 32) | u64::from(kind);
+    out.extend_from_slice(&(offset as u64).to_le_bytes());
+    out.extend_from_slice(&info.to_le_bytes());
+    out.extend_from_slice(&(addend as u64).to_le_bytes());
+}
+
+struct Asset {
+    candidate: Candidate,
+    record: RelocatedRecord,
+    fixups: Vec<Rela>,
+}
+
+fn encode(
+    c: Candidate,
+    relocations: Relocations,
+    file: &ElfFile64<'_, LE>,
+    bytes: &[u8],
+    target: Target,
+    policy: &Policy,
+) -> Result<Option<Asset>> {
+    let table = file.elf_section_table();
+    let syms = file.elf_symbol_table();
+    let raw = table.section(SectionIndex(c.index))?.data(LE, bytes)?;
+    let saving = policy.min_saving(c.readonly);
+    let mut fixups = Vec::new();
+    let record = match relocations {
+        Relocations::Unsupported => return Ok(None),
+        Relocations::None => {
+            let Some(bytes) = policy.codec.record(raw, c.readonly, saving)? else {
+                return Ok(None);
+            };
+            RelocatedRecord {
+                bytes,
+                slots: vec![],
+                slot_position: 0,
+            }
+        }
+        Relocations::Rela(index) => {
+            let sh = table.section(SectionIndex(index))?;
+            if !c.readonly
+                || sh.sh_link.get(LE) as usize != syms.section().0
+                || sh.sh_flags.get(LE) & !u64::from(SHF_INFO_LINK) != 0
+                || sh.sh_entsize.get(LE) != 24
+                || !sh.sh_size.get(LE).is_multiple_of(24)
+                || syms.shndx_section().0 != 0
+            {
+                return Ok(None);
+            }
+            let entries: &[Rela] = sh.data_as_array(LE, bytes)?;
+            if entries.len() > raw.len() / codec::MIN_FIXUP_BYTES {
+                return Ok(None);
+            }
+            fixups.extend_from_slice(entries);
+            fixups.sort_unstable_by_key(|r| r.r_offset.get(LE));
+            let mut fields = Vec::with_capacity(fixups.len());
+            for r in &fixups {
+                let Some(field) = field(target, r.r_type(LE, false)) else {
+                    return Ok(None);
+                };
+                let Some(sym) = syms.symbols().get(r.r_sym(LE, false) as usize) else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    sym.st_type(),
+                    STT_NOTYPE | STT_OBJECT | STT_FUNC | STT_SECTION
+                ) || !matches!(sym.st_bind(), STB_LOCAL | STB_GLOBAL)
+                    || sym.st_shndx.get(LE) >= SHN_LORESERVE
+                    || (sym.st_shndx.get(LE) == SHN_UNDEF
+                        && (sym.st_bind() == STB_LOCAL || field != Field::Address))
+                    || (field != Field::Address
+                        && policy.shared
+                        && sym.st_bind() != STB_LOCAL
+                        && sym.st_visibility() != STV_HIDDEN)
+                {
+                    return Ok(None);
+                }
+                fields.push((r.r_offset.get(LE) as usize, field));
+            }
+            let Some(record) = policy.codec.relocated_record(
+                raw,
+                true,
+                &fields,
+                policy.section_min(target, true),
+                saving,
+                SlotStorage::ElfRelro,
+            )?
+            else {
+                return Ok(None);
+            };
+            record
+        }
+    };
+    Ok(Some(Asset {
+        candidate: c,
+        record,
+        fixups,
+    }))
+}
+
 #[derive(Clone, Copy)]
 enum Payload {
     Debug,
@@ -60,7 +193,9 @@ fn payload(sh: &Sh, target: Target, policy: &Policy) -> Option<Payload> {
     } else if policy.data != Data::Off
         && flags & u64::from(SHF_ALLOC) != 0
         && flags & !u64::from(SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN) == 0
-        && size >= policy.section_min(target, readonly)
+        // A .data.rel.ro input is writable until relocation. Its name is
+        // available only to the full parser, so use the lower bound here.
+        && size >= policy.section_min(target, true)
     {
         Some(Payload::Data { readonly })
     } else {
@@ -120,7 +255,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     if header.e_phnum.get(LE) != 0
         || header.e_ehsize.get(LE) != 64
         || header.e_shentsize.get(LE) != 64
-        || table.len() + 2 >= usize::from(SHN_LORESERVE)
+        || table.len() + 4 >= usize::from(SHN_LORESERVE)
         || shstr == 0
         || shstr >= table.len()
         || header.e_shnum.get(LE) == 0
@@ -129,13 +264,16 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     }
     let mut debug = vec![];
     let mut candidates = vec![];
-    let mut relocated = vec![false; table.len()];
+    let mut relocated = vec![Relocations::None; table.len()];
     let mut early = false;
     for (idx, sh) in table.enumerate() {
         match sh.sh_type.get(LE) {
-            SHT_REL | SHT_RELA => {
+            SHT_REL | SHT_RELA | SHT_RELR => {
                 if let Some(used) = relocated.get_mut(sh.sh_info.get(LE) as usize) {
-                    *used = true;
+                    *used = match (*used, sh.sh_type.get(LE)) {
+                        (Relocations::None, SHT_RELA) => Relocations::Rela(idx.0),
+                        _ => Relocations::Unsupported,
+                    };
                 }
             }
             SHT_PREINIT_ARRAY => early = true,
@@ -150,7 +288,14 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             Payload::Debug if name.starts_with(b".debug_") && !name.ends_with(b".dwo") => {
                 debug.push(idx.0);
             }
-            Payload::Data { readonly } if policy.eligible(name, size) => {
+            Payload::Data { readonly } => {
+                let is_relro = policy.data == Data::Auto && relro(name);
+                let readonly = readonly || is_relro;
+                if size < policy.section_min(target, readonly)
+                    || !(is_relro || policy.eligible(name, size))
+                {
+                    continue;
+                }
                 candidates.push(Candidate {
                     index: idx.0,
                     size,
@@ -162,7 +307,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             _ => {}
         }
     }
-    candidates.retain(|c| !relocated[c.index]);
+    candidates.retain(|c| !matches!(relocated[c.index], Relocations::Unsupported));
     if candidates
         .iter()
         .fold(0usize, |total, c| total.saturating_add(c.size))
@@ -224,13 +369,12 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     let mut assets = Vec::new();
     let mut budget = Stats::default();
     for c in candidates {
-        let raw = headers[c.index].data(LE, bytes)?;
-        if let Some(record) = policy
-            .codec
-            .record(raw, c.readonly, policy.min_saving(c.readonly))?
-        {
-            budget.section(target, raw.len(), record.len(), true);
-            assets.push((c, record));
+        let relocs = relocated[c.index];
+        if let Some(asset) = encode(c, relocs, &file, bytes, target, policy)? {
+            let packed = asset.record.bytes.len() + asset.record.slots.len();
+            budget.section(target, asset.candidate.size, packed, true);
+            budget.fixups += asset.fixups.len() as u64;
+            assets.push(asset);
         }
     }
     if policy.worthwhile(budget.raw, budget.packed) {
@@ -240,21 +384,44 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     }
     let mut records = Vec::new();
     let mut relas = Vec::new();
+    let mut slots = Vec::new();
+    let mut slot_relas = Vec::new();
     let mut names = Cow::Borrowed(table.section(SectionIndex(shstr))?.data(LE, bytes)?);
     let mut bss = None;
-    for (c, record) in assets {
+    for Asset {
+        candidate: c,
+        record,
+        fixups,
+    } in assets
+    {
         let sh = &mut headers[c.index];
-        let offset = records.len() as u64;
-        let kind = if target.arm() {
-            R_AARCH64_PREL64
-        } else {
-            R_X86_64_PC64
-        };
-        let info = (u64::from(c.symbol.context("missing section symbol")?) << 32) | u64::from(kind);
-        relas.extend_from_slice(&offset.to_le_bytes());
-        relas.extend_from_slice(&info.to_le_bytes());
-        relas.extend_from_slice(&0i64.to_le_bytes());
-        records.extend_from_slice(&record);
+        pc64(
+            &mut relas,
+            target,
+            records.len(),
+            c.symbol.context("missing section symbol")?,
+            0,
+        );
+        if let Relocations::Rela(index) = relocated[c.index] {
+            // Keep indices stable, but move the native writes out of the
+            // zero-fill destination. The linker's PC64 addend selects this
+            // record's slice of the object's slot array.
+            changes.insert(index, Vec::new());
+            let reference = records.len() + record.slot_position;
+            pc64(
+                &mut relas,
+                target,
+                reference,
+                syms.len().try_into()?,
+                slots.len(),
+            );
+            for (n, mut fixup) in fixups.into_iter().enumerate() {
+                fixup.r_offset.set(LE, (slots.len() + n * 8) as u64);
+                slot_relas.extend_from_slice(pod::bytes_of(&fixup));
+            }
+            slots.extend_from_slice(&record.slots);
+        }
+        records.extend_from_slice(&record.bytes);
 
         let align = if !c.readonly {
             1
@@ -295,6 +462,45 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         rel.sh_entsize.set(LE, 24);
         headers.push(rel);
         changes.insert(index + 1, relas);
+        if !slots.is_empty() {
+            // Use a hidden anchor at the end of the symbol table. Inserting
+            // a local symbol would renumber every existing global reference.
+            let strtab = syms.string_section().0;
+            let key = format!(
+                "__packld_slots_{}_{}",
+                policy.input_index, policy.member_offset
+            );
+            let mut anchor = Sym64::<LE>::default();
+            let name = if strtab == shstr {
+                name_offset(names.to_mut(), key.as_bytes())?
+            } else {
+                let mut strings = headers[strtab].data(LE, bytes)?.to_vec();
+                let name = name_offset(&mut strings, key.as_bytes())?;
+                changes.insert(strtab, strings);
+                name
+            };
+            anchor.st_name.set(LE, name);
+            anchor.set_st_info(STB_GLOBAL, STT_OBJECT);
+            anchor.st_other = STV_HIDDEN;
+            anchor.st_shndx.set(LE, (index + 2).try_into()?);
+            anchor.st_size.set(LE, slots.len() as u64);
+            let mut symbols = pod::bytes_of_slice(syms.symbols()).to_vec();
+            symbols.extend_from_slice(pod::bytes_of(&anchor));
+            changes.insert(syms.section().0, symbols);
+            headers.push(section(
+                name_offset(names.to_mut(), b".data.rel.ro.packld")?,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE,
+            ));
+            changes.insert(index + 2, slots);
+            rel.sh_name.set(
+                LE,
+                name_offset(names.to_mut(), b".rela.data.rel.ro.packld")?,
+            );
+            rel.sh_info.set(LE, (index + 2) as u32);
+            headers.push(rel);
+            changes.insert(index + 3, slot_relas);
+        }
         changes.insert(shstr, names.into_owned());
     }
 

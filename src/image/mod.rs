@@ -63,7 +63,12 @@ pub struct CodeStats {
     pub target: Target,
 }
 
-pub fn pack_image(path: &Path, codec: Codec, jobs: usize) -> Result<Option<CodeStats>> {
+pub fn pack_image(
+    path: &Path,
+    codec: Codec,
+    jobs: usize,
+    has_runtime: bool,
+) -> Result<Option<CodeStats>> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(_) => return Ok(None),
@@ -73,7 +78,7 @@ pub fn pack_image(path: &Path, codec: Codec, jobs: usize) -> Result<Option<CodeS
         if bytes.starts_with(b"MZ") {
             pe::pack(&bytes, codec)
         } else if bytes.starts_with(b"\x7fELF") {
-            elf::pack(&bytes, codec)
+            elf::pack(&bytes, codec, has_runtime)
         } else {
             Ok(None)
         }

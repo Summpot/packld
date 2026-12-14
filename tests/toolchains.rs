@@ -363,6 +363,271 @@ fn gui_crt_restores_readonly_tables_with_internal_and_external_pointers() {
     assert_eq!(fs::read(lib).unwrap(), original);
 }
 
+#[cfg(any(target_os = "linux", target_env = "msvc"))]
+#[test]
+fn dense_fields_keep_native_absolute_and_site_relative_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (file, obj) in [("fields.S", "fields.o"), ("fields.c", "main.o")] {
+        run(program("clang", root)
+            .args(["-O2", "-c"])
+            .arg(source(file))
+            .args(["-o", obj]));
+    }
+    let input = fs::read(root.join("fields.o")).unwrap();
+    let output = exe(root, "rows");
+    let mut baseline = 0;
+    for (mode, codec, minimum, count) in [
+        ("off", "zstd", None, 0),
+        ("marked", "zstd", None, 0),
+        ("auto", "zstd", Some("131072"), 1),
+        ("auto", "zstd", None, 2),
+        ("auto", "misa77", None, 2),
+    ] {
+        let mut cmd = program(PACKLD, root);
+        cmd.env("PACKLD_TRACE", "1")
+            .env("PACKLD_CODE", "off")
+            .env("PACKLD_DATA", mode)
+            .env("PACKLD_ALGORITHM", codec);
+        if let Some(value) = minimum {
+            cmd.env("PACKLD_MIN_BYTES", value);
+        }
+        if MSVC {
+            cmd.args([
+                "/nologo",
+                "/subsystem:console",
+                "/defaultlib:libcmt",
+                "/defaultlib:kernel32",
+                "/out:rows.exe",
+            ]);
+        } else {
+            cmd.args([
+                "-pie",
+                "-Wl,-z,relro,-z,now,-z,text,--gc-sections",
+                "-o",
+                "rows",
+            ]);
+        }
+        let link = run(cmd.args(["main.o", "fields.o"]));
+        let log = String::from_utf8_lossy(&link.stderr);
+        let bytes = fs::read(&output).unwrap();
+        assert!(log.contains(&format!("assets={count} ")), "{log}");
+        if count == 0 {
+            if mode == "off" {
+                baseline = bytes.len();
+            }
+            assert_eq!(bytes.len(), baseline);
+            assert!(log.contains("fixups=0 "), "{log}");
+        } else {
+            let fixups = (if MSVC { 8192 } else { 6144 }) + (count - 1) * 3;
+            assert!(log.contains(&format!("fixups={fixups} ")), "{log}");
+            assert_native_format(&bytes);
+            assert!(bytes.len() + 65536 < baseline, "{log}");
+        }
+        run(&mut program(&output, root));
+    }
+    assert_eq!(input, fs::read(root.join("fields.o")).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_packlds_own_preinitializer_allows_a_compressed_code_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = source("table.c");
+    for (name, mode) in [("table.o", "-fPIC"), ("main.o", "-DTABLE_MAIN")] {
+        run(program("clang", root)
+            .args(["-O2", "-c", mode])
+            .arg(&src)
+            .args(["-o", name]));
+    }
+    // Leave a large compressible area between the native initializer and
+    // the real consumer. Exercise stripping, both codecs and both linkers.
+    fs::write(
+        root.join("space.s"),
+        ".text\n.space 524288\n.section .note.GNU-stack,\"\",%progbits\n",
+    )
+    .unwrap();
+    run(program("clang", root).args(["-c", "space.s", "-o", "space.o"]));
+    fs::write(
+        root.join("other.c"),
+        r#"
+        static int ready;
+        static void prepare(void) { ready = 1; }
+        __attribute__((used,section(".preinit_array")))
+        static void (*const callback)(void) = prepare;
+        __attribute__((constructor)) static void check(void) {
+            if (!ready) __builtin_trap();
+        }
+    "#,
+    )
+    .unwrap();
+    run(program("clang", root).args(["-c", "other.c", "-o", "other.o"]));
+    for (codec, lld) in [("zstd", false), ("misa77", true)] {
+        for other in [false, true] {
+            let mut cmd = program(PACKLD, root);
+            cmd.env("PACKLD_TRACE", "1")
+                .env("PACKLD_ALGORITHM", codec)
+                .args(["-pie", "-Wl,-s,-z,separate-code,-z,text,-z,relro,-z,now"]);
+            if lld {
+                cmd.env("PACKLD_REAL_LINKER", "clang").arg("-fuse-ld=lld");
+                if cfg!(target_env = "gnu") {
+                    cmd.arg("-Wl,-z,pack-relative-relocs");
+                }
+            }
+            if other {
+                cmd.arg("other.o");
+            }
+            let log = run(cmd.args(["table.o", "space.o", "main.o", "-o", "both"]));
+            let trace = String::from_utf8_lossy(&log.stderr);
+            assert!(trace.contains("assets=1 "), "{trace}");
+            assert_eq!(trace.contains("code_raw="), !other, "{trace}");
+            let bytes = fs::read(root.join("both")).unwrap();
+            assert_native_format(&bytes);
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            let preinit = file.section_by_name(".preinit_array").unwrap();
+            assert_eq!(preinit.size(), if other { 16 } else { 8 });
+            if !other {
+                let mark = file.section_by_name(".packld.early").unwrap();
+                let init = mark.address().wrapping_add(u64::from_le_bytes(
+                    mark.data().unwrap()[..8].try_into().unwrap(),
+                ));
+                assert!(init < file.entry());
+                assert!(bytes.len() < 420_000, "{trace}");
+            }
+            run(&mut program(root.join("both"), root));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn elf_shared_tables_require_private_storage_and_supported_targets() {
+    use object::ObjectSymbol;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = source("table.c");
+    fs::write(root.join("weak.h"), "#pragma weak lookup\n").unwrap();
+    fs::write(
+        root.join("caller.c"),
+        "extern int check_table(void); int main(void) { return check_table(); }\n",
+    )
+    .unwrap();
+    run(program("clang", root)
+        .args(["-O2", "-fPIC", "-DTABLE_MAIN", "-Dmain=check_table", "-c"])
+        .arg(&src)
+        .args(["-o", "check.o"]));
+    for (hidden, weak) in [(false, false), (true, false), (true, true)] {
+        let mut cc = program("clang", root);
+        if hidden {
+            cc.arg("-fvisibility=hidden");
+        }
+        if weak {
+            cc.args(["-include", "weak.h"]);
+        }
+        run(cc
+            .args(["-O2", "-fPIC", "-c"])
+            .arg(&src)
+            .args(["-o", "table.o"]));
+        let log = run(program(PACKLD, root).env("PACKLD_TRACE", "1").args([
+            "-shared",
+            "-Wl,-z,relro,-z,now,-z,text,-z,defs",
+            "table.o",
+            "check.o",
+            "-o",
+            "libtables.so",
+        ]));
+        let trace = String::from_utf8_lossy(&log.stderr);
+        assert!(
+            trace.contains(&format!("assets={} ", usize::from(hidden && !weak))),
+            "{trace}"
+        );
+        let bytes = fs::read(root.join("libtables.so")).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        assert_eq!(
+            file.dynamic_symbols().any(|s| s.name() == Ok("table")),
+            !hidden
+        );
+        assert!(!file.dynamic_symbols().any(|s| {
+            s.name()
+                .is_ok_and(|name| name.starts_with("__packld_slots_"))
+        }));
+        run(program("clang", root).args([
+            "caller.c",
+            "-L.",
+            "-ltables",
+            "-Wl,-rpath,$ORIGIN",
+            "-o",
+            "caller",
+        ]));
+        run(&mut program(root.join("caller"), root));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn elf_sparse_pointers_in_rodata_and_relro_work_in_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = source("table.c");
+    run(program("clang", root)
+        .args(["-O2", "-DTABLE_MAIN", "-c"])
+        .arg(&src)
+        .args(["-o", "main.o"]));
+    for (cc, link, codec) in [("-fno-pic", "-no-pie", "zstd"), ("-fPIC", "-pie", "misa77")] {
+        run(program("clang", root)
+            .args(["-O2", cc, "-c"])
+            .arg(&src)
+            .args(["-o", "table.o"]));
+        // Preparing the second member must not pull its undefined reference
+        // into the final link or keep its slots alive.
+        run(program("clang", root)
+            .args(["-O2", cc, "-Dtable=unused", "-Dlookup=unavailable", "-c"])
+            .arg(&src)
+            .args(["-o", "unused.o"]));
+        run(program("ar", root).args(["rcs", "tables.a", "table.o", "unused.o"]));
+        let original = fs::read(root.join("tables.a")).unwrap();
+        for lld in [false, true] {
+            let mut cmd = program(PACKLD, root);
+            if lld {
+                cmd.env("PACKLD_REAL_LINKER", "clang").arg("-fuse-ld=lld");
+            }
+            let log = run(cmd
+                .env("PACKLD_TRACE", "1")
+                .env("PACKLD_CODE", "off")
+                .env("PACKLD_ALGORITHM", codec)
+                .args([
+                    link,
+                    "-Wl,--gc-sections,-z,relro,-z,now,-z,text",
+                    "main.o",
+                    "tables.a",
+                    "-o",
+                    "table",
+                ]));
+            let trace = String::from_utf8_lossy(&log.stderr);
+            assert!(trace.contains("members=2 assets=2 "), "{trace}");
+            assert!(trace.contains("fixups=8 "), "{trace}");
+            let bytes = fs::read(root.join("table")).unwrap();
+            assert!(bytes.len() < 400_000, "{trace}");
+            assert_native_format(&bytes);
+            use object::LittleEndian as LE;
+            let file = object::read::elf::ElfFile64::<LE>::parse(bytes.as_slice()).unwrap();
+            let slots = file.section_by_name(".data.rel.ro").unwrap();
+            assert_eq!(slots.size(), 32);
+            assert!(file.elf_program_headers().iter().any(|p| {
+                let start = p.p_vaddr.get(LE);
+                p.p_type.get(LE) == elf::PT_GNU_RELRO
+                    && start <= slots.address()
+                    && slots.address() + slots.size() <= start + p.p_memsz.get(LE)
+            }));
+            let dyninfo = run(program("readelf", root).args(["-d", "table"]));
+            assert!(!String::from_utf8_lossy(&dyninfo.stdout).contains("TEXTREL"));
+            run(&mut program(root.join("table"), root));
+            assert_eq!(fs::read(root.join("tables.a")).unwrap(), original);
+        }
+    }
+}
+
 #[cfg(target_env = "msvc")]
 #[test]
 fn msvc_exports_are_quiet_and_linker_diagnostics_survive() {

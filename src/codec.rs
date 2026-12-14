@@ -3,10 +3,49 @@ use anyhow::{Result, ensure};
 use flate2::{Compression, write::ZlibEncoder};
 use misa77::CompressionMode;
 use rayon::prelude::*;
-use std::{io::Write, ops::Range};
+use std::{borrow::Cow, io::Write, ops::Range};
 
 const BLOCK: usize = 1 << 20;
 pub const HEADER: usize = 24;
+const HAS_FIXUPS: u64 = 1 << 62;
+// One native 8-byte slot and at least one tagged gap per field.
+pub const MIN_FIXUP_BYTES: usize = 9;
+
+/// Low two bits of an aligned gap between fields. Keep in sync with init.c.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Field {
+    Address = 0,
+    Rva = 1,
+    Relative32 = 2,
+    Relative64 = 3,
+}
+
+impl Field {
+    pub fn width(self) -> usize {
+        match self {
+            Self::Address | Self::Relative64 => 8,
+            Self::Rva | Self::Relative32 => 4,
+        }
+    }
+}
+
+/// For interleaved tables, compress a single stream with the fields zeroed
+/// out. The native linker writes values into aligned slots, never into that
+/// stream. ELF keeps the slots in RELRO, COFF appends them to the record.
+pub struct RelocatedRecord {
+    pub bytes: Vec<u8>,
+    pub slots: Vec<u8>,
+    /// Record-relative location of the first inline slot or the ELF PC64
+    /// reference to the out-of-line slot array.
+    pub slot_position: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlotStorage {
+    Coff,
+    ElfRelro,
+}
 
 /// Each literal stores its source range and the start of its bytes in the
 /// record. Only complete pointer words in these ranges are linker-addressable.
@@ -92,6 +131,101 @@ impl Codec {
                 min_saving,
             )?
             .map(|record| record.bytes))
+    }
+
+    /// Fields must be sorted in destination order, with their original
+    /// relocation records permuted the same way. A missed check would turn
+    /// two overlapping writes into order-dependent initialization.
+    pub fn relocated_record(
+        self,
+        input: &[u8],
+        readonly: bool,
+        fields: &[(usize, Field)],
+        minimum: usize,
+        min_saving: usize,
+        storage: SlotStorage,
+    ) -> Result<Option<RelocatedRecord>> {
+        let count = fields.len();
+        if count == 0 || input.len() > u32::MAX as usize || count > input.len() / MIN_FIXUP_BYTES {
+            return Ok(None);
+        }
+        let mut end = 0;
+        let mut max_gap = 0;
+        let mut covered = input.len();
+        for &(offset, field) in fields {
+            let width = field.width();
+            if !offset.is_multiple_of(width)
+                || offset < end
+                || offset
+                    .checked_add(width)
+                    .is_none_or(|end| end > input.len())
+            {
+                return Ok(None);
+            }
+            max_gap = max_gap.max(offset - end);
+            end = offset + width;
+            covered -= width;
+        }
+        // Use the smallest fixed width that fits every gap in this record.
+        // Aligned gaps leave the tag bits free even for adjacent fields.
+        let stride = match max_gap {
+            0..=0xff => 1,
+            0x100..=0xffff => 2,
+            _ => 4,
+        };
+        let trailer = 8
+            + usize::from(storage == SlotStorage::ElfRelro) * 8
+            + (count * stride).next_multiple_of(8);
+        let overhead = trailer + count * 8;
+        if covered < minimum || input.len().saturating_sub(overhead) <= min_saving {
+            return Ok(None);
+        }
+        // Most RELA fields are already zero. Borrow those tables directly
+        // instead of duplicating their entire uncompressed contents.
+        let mut masked = Cow::Borrowed(input);
+        let mut slots = vec![0; count * 8];
+        for (slot, &(offset, field)) in slots.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            let range = offset..offset + field.width();
+            let value = &input[range.clone()];
+            // COFF addends are stored in the field itself. ELF RELA carries
+            // the addend in the relocation, so its slots start out zeroed.
+            if storage == SlotStorage::Coff {
+                slot[..value.len()].copy_from_slice(value);
+            }
+            if value.iter().any(|&b| b != 0) {
+                masked.to_mut()[range].fill(0);
+            }
+        }
+        let Some(mut bytes) =
+            self.record(&masked, readonly, min_saving.saturating_add(overhead))?
+        else {
+            return Ok(None);
+        };
+        let info = input.len() as u64 | ((readonly as u64) << 63) | HAS_FIXUPS;
+        bytes[8..16].copy_from_slice(&info.to_le_bytes());
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        bytes.extend_from_slice(&(stride as u32).to_le_bytes());
+        let reference = bytes.len();
+        if storage == SlotStorage::ElfRelro {
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut previous = 0;
+        for &(offset, field) in fields {
+            let tagged = (offset - previous) as u32 | field as u32;
+            bytes.extend_from_slice(&tagged.to_le_bytes()[..stride]);
+            previous = offset + field.width();
+        }
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        let slot_position = if storage == SlotStorage::ElfRelro {
+            reference
+        } else {
+            bytes.len()
+        };
+        Ok(Some(RelocatedRecord {
+            bytes,
+            slots,
+            slot_position,
+        }))
     }
 
     /// Partition each table into fixed blocks. Bytes between the tables stay
@@ -303,6 +437,76 @@ mod tests {
                 assert!(record.literal_offset(invalid).is_err());
             }
             assert_eq!(unpack(&record.bytes, codec), expected);
+        }
+    }
+
+    #[test]
+    fn tagged_gaps_choose_the_smallest_width_without_losing_tag_bits() {
+        let raw = vec![0; 128 * 1024];
+        for (gap, width) in [(0, 1), (252, 1), (256, 2), (65532, 2), (65536, 4)] {
+            let fields = [(gap, Field::Relative32), (gap + 4, Field::Rva)];
+            let record = Codec::Zstd(3)
+                .relocated_record(&raw, true, &fields, 0, 0, SlotStorage::Coff)
+                .unwrap()
+                .unwrap();
+            let blocks = u64::from_le_bytes(record.bytes[16..24].try_into().unwrap());
+            let trailer = &record.bytes[HEADER + blocks as usize..];
+            assert_eq!(&trailer[..4], &2u32.to_le_bytes());
+            assert_eq!(&trailer[4..8], &(width as u32).to_le_bytes());
+            assert_eq!(
+                &trailer[8..8 + width],
+                &((gap | 2) as u32).to_le_bytes()[..width]
+            );
+            assert_eq!(
+                &trailer[8 + width..8 + 2 * width],
+                &1u32.to_le_bytes()[..width]
+            );
+            assert!(trailer[8 + 2 * width..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn relocated_tables_validate_ranges_and_include_the_whole_slot_budget() {
+        let raw = vec![0x54; BLOCK + 8];
+        let encode = |fields: &[(usize, Field)], minimum, saving, storage| {
+            Codec::Zstd(3)
+                .relocated_record(&raw, true, fields, minimum, saving, storage)
+                .unwrap()
+        };
+        use Field::*;
+        for bad in [
+            vec![(0, Address), (4, Rva)],
+            vec![(8, Relative32), (8, Relative32)],
+            vec![(8, Address), (0, Address)],
+            vec![(1, Rva)],
+            vec![(4, Relative64)],
+            vec![(raw.len(), Address)],
+            vec![(usize::MAX - 7, Address)],
+        ] {
+            assert!(encode(&bad, 0, 0, SlotStorage::Coff).is_none());
+        }
+        let fields = [(0, Address), (BLOCK - 4, Relative32), (BLOCK, Relative64)];
+        let covered = raw.len() - 20;
+        for storage in [SlotStorage::Coff, SlotStorage::ElfRelro] {
+            let record = encode(&fields, covered, 0, storage).unwrap();
+            assert_eq!(record.slot_position % 8, 0);
+            assert_eq!(record.slots.len(), 24);
+            let mut expected = raw.clone();
+            expected[..8].fill(0);
+            expected[BLOCK - 4..].fill(0);
+            assert_eq!(unpack(&record.bytes, Codec::Zstd(3)), expected);
+            if storage == SlotStorage::Coff {
+                assert_eq!(record.slot_position, record.bytes.len());
+                assert_eq!(&record.slots[..12], &[0x54; 12]);
+                assert_eq!(&record.slots[12..16], &[0; 4]);
+            } else {
+                assert_eq!(&record.bytes[record.slot_position..][..8], &[0; 8]);
+                assert_eq!(record.slots, [0; 24]);
+            }
+            let saved = raw.len() - record.bytes.len() - record.slots.len();
+            assert!(encode(&fields, covered, saved, storage).is_none());
+            assert!(encode(&fields, covered, saved - 1, storage).is_some());
+            assert!(encode(&fields, covered + 1, 0, storage).is_none());
         }
     }
 

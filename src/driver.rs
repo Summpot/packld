@@ -558,7 +558,7 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
     }
     if config.trace {
         eprintln!(
-            "packld: backend={:?} flavor={:?} codec={:?} jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} bitcode={} prelink_ms={:.3}",
+            "packld: backend={:?} flavor={:?} codec={:?} jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} bitcode={} prelink_ms={:.3}",
             cmd.get_program(),
             plan.flavor,
             plan.policy.codec,
@@ -569,6 +569,7 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
             stats.dwarf,
             stats.raw,
             stats.packed,
+            stats.fixups,
             bitcode || plan.plugin,
             start.elapsed().as_secs_f64() * 1000.0
         );
@@ -589,9 +590,12 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
         }
         if !config.disabled && !plan.query && !plan.policy.shared && config.code != Code::Off {
             let img_start = Instant::now();
-            if let Some(code_stats) =
-                image::pack_image(&plan.output, plan.policy.codec, config.jobs)?
-                && config.trace
+            if let Some(code_stats) = image::pack_image(
+                &plan.output,
+                plan.policy.codec,
+                config.jobs,
+                stats.assets > 0,
+            )? && config.trace
             {
                 eprintln!(
                     "packld: code_raw={} code_packed={} code_saved={} target={:?} image_ms={:.3}",

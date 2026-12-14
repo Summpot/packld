@@ -91,16 +91,16 @@ def build_stage(
     env.pop("PACKLD_CODE", None)
     env["PACKLD_JOBS"] = str(jobs)
     env["PACKLD_TRACE"] = "1"
-    rustflags = []
     if static_crt and os.name == "nt":
-        rustflags.append("-Ctarget-feature=+crt-static")
-    if linker is not None:
-        rustflags.append(f"-Clinker={linker}")
-    if rustflags:
-        env["RUSTFLAGS"] = " ".join(rustflags)
-    cmd = ["cargo", "build", "--locked", "--release"]
+        env["RUSTFLAGS"] = "-Ctarget-feature=+crt-static"
+    # Changing RUSTFLAGS between stages rebuilds dependencies with different
+    # crate identities and can change ThinLTO code layout before linking.
+    # Apply the stage linker only to the final binary being compared.
+    cmd = ["cargo", "rustc", "--bin", "packld", "--locked", "--release"]
     if offline:
         cmd.append("--offline")
+    if linker is not None:
+        cmd.extend(["--", f"-Clinker={linker}"])
     subprocess.run(cmd, cwd=root, env=env, check=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(built, dest)

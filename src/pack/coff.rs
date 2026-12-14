@@ -1,6 +1,7 @@
 //! Preserve the symbol table, auxiliary records, CodeView, unwind records and
 //! relocations in place relative to their section indices. Add one record section.
 use super::{Changed, Policy, Stats, Target};
+use crate::codec::{Field, SlotStorage};
 use anyhow::{Context, Result, ensure};
 use object::{
     LittleEndian as LE,
@@ -11,6 +12,18 @@ use object::{
 use std::{collections::BTreeMap, ops::Range};
 
 const MAX_LITERAL_BYTES: usize = 64 * 1024;
+
+fn field(target: Target, kind: u16) -> Option<Field> {
+    match (target, kind) {
+        (Target::WindowsX64, IMAGE_REL_AMD64_ADDR64)
+        | (Target::WindowsArm64, IMAGE_REL_ARM64_ADDR64) => Some(Field::Address),
+        (Target::WindowsX64, IMAGE_REL_AMD64_ADDR32NB)
+        | (Target::WindowsArm64, IMAGE_REL_ARM64_ADDR32NB) => Some(Field::Rva),
+        (Target::WindowsX64, IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5)
+        | (Target::WindowsArm64, IMAGE_REL_ARM64_REL32) => Some(Field::Relative32),
+        _ => None,
+    }
+}
 
 /// Keep pointer words and small gaps in literal blocks. Reject the whole
 /// contribution if any pointer is misaligned, overlaps, or lies out of bounds.
@@ -49,7 +62,7 @@ fn candidate(sh: &ImageSectionHeader, target: Target, policy: &Policy) -> bool {
     let allowed = required | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_ALIGN_MASK | IMAGE_SCN_LNK_COMDAT;
     let plain = sh.number_of_relocations.get(LE) == 0;
     let readonly = flags & IMAGE_SCN_MEM_WRITE == 0;
-    sh.size_of_raw_data.get(LE) as usize >= policy.section_min(target, plain && readonly)
+    sh.size_of_raw_data.get(LE) as usize >= policy.section_min(target, readonly)
         && flags & !allowed == 0
         && flags & required == required
         && (plain || (readonly && (policy.gnu || flags & IMAGE_SCN_LNK_COMDAT == 0)))
@@ -123,9 +136,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             return Ok(None);
         }
         let size = sh.size_of_raw_data.get(LE) as usize;
-        if !candidate(sh, target, policy)
-            || (sh.number_of_relocations.get(LE) != 0 && sh.name(symbols.strings())? != b".rdata")
-        {
+        if !candidate(sh, target, policy) {
             continue;
         }
         if policy.eligible(sh.name(symbols.strings())?, size) {
@@ -186,22 +197,22 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         } else {
             IMAGE_REL_AMD64_ADDR64
         };
-        // Only absolute addresses are independent of the relocation site.
         // Keep unresolved MinGW imports with their original data because
         // the toolchain may apply pseudo-relocations during initialization.
         let fixups = sh.coff_relocations(bytes)?;
         if relocs.len() / 10 + fixups.len() + 1 >= 65535 {
             continue;
         }
-        let mut offsets = Vec::with_capacity(fixups.len());
+        let mut sorted = Vec::with_capacity(fixups.len());
         for fixup in fixups {
-            if fixup.typ.get(LE) != kind {
+            let Some(field) = field(target, fixup.typ.get(LE)) else {
                 break;
-            }
+            };
             let target_symbol = symbols.symbol(object::SymbolIndex(
                 fixup.symbol_table_index.get(LE) as usize,
             ))?;
             let external = !policy.gnu
+                && field != Field::Relative32
                 && target_symbol.section_number() == 0
                 && target_symbol.storage_class == IMAGE_SYM_CLASS_EXTERNAL
                 && target_symbol.value() == 0
@@ -209,23 +220,50 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             if target_symbol.section_number() <= 0 && !external {
                 break;
             }
-            offsets.push(fixup.virtual_address.get(LE) as usize);
+            sorted.push((fixup.virtual_address.get(LE) as usize, field, fixup));
         }
-        if offsets.len() != fixups.len() {
+        if sorted.len() != fixups.len() {
             continue;
         }
-        let minimum = policy.section_min(target, readonly && fixups.is_empty());
-        let Some(tables) = table_ranges(raw.len(), &mut offsets, minimum) else {
-            continue;
+        sorted.sort_unstable_by_key(|r| r.0);
+        let minimum = policy.section_min(target, readonly);
+        let saving = policy.min_saving(readonly);
+        // Sparse pointers can stay as literals. Small or numerous gaps are
+        // cheaper as one stream with a separate array of native fields.
+        let tables = if sorted.iter().all(|r| r.1 == Field::Address) {
+            let mut offsets: Vec<_> = sorted.iter().map(|r| r.0).collect();
+            table_ranges(raw.len(), &mut offsets, minimum)
+        } else {
+            None
         };
-        let Some(record) = policy.codec.record_with_literals(
-            raw,
-            readonly,
-            &tables,
-            policy.min_saving(readonly),
-        )?
-        else {
-            continue;
+        let mut positions = Vec::with_capacity(sorted.len());
+        let record = if let Some(tables) = tables {
+            let Some(record) = policy
+                .codec
+                .record_with_literals(raw, readonly, &tables, saving)?
+            else {
+                continue;
+            };
+            for &(offset, _, _) in &sorted {
+                positions.push(record.literal_offset(offset)?);
+            }
+            record.bytes
+        } else {
+            let fields: Vec<_> = sorted.iter().map(|r| (r.0, r.1)).collect();
+            let Some(mut record) = policy.codec.relocated_record(
+                raw,
+                readonly,
+                &fields,
+                minimum,
+                saving,
+                SlotStorage::Coff,
+            )?
+            else {
+                continue;
+            };
+            positions.extend((0..sorted.len()).map(|n| record.slot_position + n * 8));
+            record.bytes.extend_from_slice(&record.slots);
+            record.bytes
         };
         let pos = sh.pointer_to_raw_data.get(LE) as usize;
         ensure!(
@@ -236,15 +274,15 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         relocs.extend_from_slice(&u32::try_from(records.len())?.to_le_bytes());
         relocs.extend_from_slice(&symbol.to_le_bytes());
         relocs.extend_from_slice(&kind.to_le_bytes());
-        for fixup in fixups {
-            let pos =
-                records.len() + record.literal_offset(fixup.virtual_address.get(LE) as usize)?;
+        for ((_, _, fixup), pos) in sorted.into_iter().zip(positions) {
+            let pos = records.len() + pos;
             relocs.extend_from_slice(&u32::try_from(pos)?.to_le_bytes());
             relocs.extend_from_slice(&fixup.symbol_table_index.get(LE).to_le_bytes());
-            relocs.extend_from_slice(&kind.to_le_bytes());
+            relocs.extend_from_slice(&fixup.typ.get(LE).to_le_bytes());
         }
-        stats.section(target, raw.len(), record.bytes.len(), true);
-        records.extend_from_slice(&record.bytes);
+        stats.section(target, raw.len(), record.len(), true);
+        stats.fixups += fixups.len() as u64;
+        records.extend_from_slice(&record);
 
         let mut alignment = flags & IMAGE_SCN_ALIGN_MASK;
         let mut size = raw.len();

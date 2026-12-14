@@ -66,7 +66,7 @@ fn compile_unit(
         cc.arg("-mno-outline-atomics");
     }
     if os == "linux" {
-        cc.args(["-fPIC", "-fvisibility=hidden"]);
+        cc.args(["-fPIC", "-fvisibility=hidden", "-fno-plt"]);
         cc.arg(if arch == "aarch64" {
             "-mbranch-protection=standard"
         } else {
