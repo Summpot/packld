@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use object::{
     LittleEndian as LE,
     pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE},
