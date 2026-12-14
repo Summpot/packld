@@ -19,6 +19,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[cfg(windows)]
+mod msvc;
+
 fn program_in_path(exe: &str) -> bool {
     env::var_os("PATH")
         .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(exe).is_file()))
@@ -570,9 +573,16 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
             start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    let status = cmd
-        .status()
-        .with_context(|| format!("starting {:?} (PACKLD_REAL_LINKER)", cmd.get_program()))?;
+    #[cfg(windows)]
+    let status = if flavor == Flavor::Msvc && !plan.query && msvc::is_link(cmd.get_program()) {
+        msvc::run(&mut cmd)
+    } else {
+        cmd.status()
+    };
+    #[cfg(not(windows))]
+    let status = cmd.status();
+    let status =
+        status.with_context(|| format!("running {:?} (PACKLD_REAL_LINKER)", cmd.get_program()))?;
     if status.success() {
         if let Some(database) = pdb {
             database.publish()?;

@@ -365,6 +365,52 @@ fn gui_crt_restores_readonly_tables_with_internal_and_external_pointers() {
 
 #[cfg(target_env = "msvc")]
 #[test]
+fn msvc_exports_are_quiet_and_linker_diagnostics_survive() {
+    let dir = tempfile::Builder::new()
+        .prefix("link output ")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("export.rs"),
+        "#[unsafe(no_mangle)] pub extern \"C\" fn exported() -> u32 { 42 }\nfn main() {}\n",
+    )
+    .unwrap();
+    let link = |extra: &[&str]| {
+        let mut cmd = program("rustc", root);
+        cmd.args(["export.rs", "--edition=2024", "-Clink-arg=/EXPORT:exported"])
+            .arg(format!("-Clinker={PACKLD}"))
+            .arg("-o")
+            .arg(exe(root, "export test"))
+            .args(extra);
+        cmd
+    };
+    let clean = run(&mut link(&["-Dlinker-messages"]));
+    assert!(
+        clean.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    for ext in ["exe", "lib", "exp"] {
+        assert!(root.join(format!("export test.{ext}")).is_file());
+    }
+    let warning = run(&mut link(&["-Clink-arg=/PACKLD_UNKNOWN_OPTION"]));
+    let message = String::from_utf8(warning.stderr).unwrap();
+    assert!(message.contains("LNK4044"), "{message}");
+    assert!(!message.contains("Non-UTF-8 output"), "{message}");
+    assert!(!message.contains("export test.exp"), "{message}");
+
+    let failure = link(&["-Clink-arg=/INCLUDE:packld_missing_symbol"])
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    let message = String::from_utf8(failure.stderr).unwrap();
+    assert!(message.contains("LNK2001"), "{message}");
+    assert!(message.contains("packld_missing_symbol"), "{message}");
+}
+
+#[cfg(target_env = "msvc")]
+#[test]
 fn repeated_debug_links_and_large_utf16_response() {
     let dir = tempfile::Builder::new()
         .prefix("link test ")

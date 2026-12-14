@@ -1,6 +1,6 @@
 [package]
 name = "packld"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "A Rust linker driver for static data, DWARF and executable code compression on Linux and Windows"
@@ -22,6 +22,9 @@ rayon = "1.11"
 tempfile = "3"
 zstd = { version = "0.13", default-features = false }
 zstd-sys = { version = "=2.1.2", default-features = false, features = ["vendored"] }
+
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [build-dependencies]
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "std", "unaligned"] }
