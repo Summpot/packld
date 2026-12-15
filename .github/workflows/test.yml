@@ -1,6 +1,11 @@
 name: Link and run
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -86,7 +91,6 @@ jobs:
           "target/plain$suffix" | grep -F '524289 123'
           python3 tools/package.py --target "$TARGET"
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'pull_request'
         with:
           name: packld-${{ matrix.distribution }}
           path: target/dist/*
@@ -131,3 +135,57 @@ jobs:
             Install-MingwArchive $url 'DB014A73B71907C6C778FD1C938056CDDCAE9023F89F8DFFF7783D9E45BAF975'
             Test-MingwWorkspace 'x86_64-pc-windows-gnu' 'mingw64'
           }
+
+  nuget:
+    name: Pack the Native AOT drivers
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packld-*
+          path: target/dist
+      - run: python3 tools/nuget.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nuget
+          path: target/nuget/Packld.*.nupkg
+          if-no-files-found: error
+          retention-days: 7
+
+  nativeaot:
+    name: Publish and run Native AOT (${{ matrix.runner }}, net${{ matrix.dotnet }})
+    needs: nuget
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm]
+        dotnet: ['10.0']
+        include:
+          - runner: windows-2025
+            dotnet: '11.0'
+          - runner: ubuntu-24.04
+            dotnet: '11.0'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Native AOT prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang binutils zlib1g-dev
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '${{ matrix.dotnet }}.x'
+      - uses: actions/download-artifact@v8
+        with:
+          name: nuget
+          path: target/nuget
+      - shell: bash
+        run: python3 tools/test_nuget.py --framework net${{ matrix.dotnet }}

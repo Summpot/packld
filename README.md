@@ -21,6 +21,19 @@ packld --packld-version
 packld --packld-help
 ```
 
+For a published [crates.io release](https://crates.io/crates/packld), use `cargo install packld --locked` with the same build prerequisites.
+
+## .NET Native AOT
+
+Add [Packld](https://www.nuget.org/packages/Packld) directly to an application with `dotnet add package Packld`. Keep `<PublishAot>true</PublishAot>` in the application project. The package supplies a build host driver for Windows or Linux on x64 or arm64. Only the [Native AOT toolchain](https://learn.microsoft.com/dotnet/core/deploying/native-aot/) is required on the build machine.
+
+```sh
+dotnet publish -c Release -r win-x64
+dotnet publish -c Release -r linux-x64
+```
+
+Use the command for your platform. Packld runs by default for Native AOT executables. Pass `-p:UsePackld=false` for a native baseline. On Linux the package lets the SDK's compiler driver link the program and splits debug symbols before compressing the ELF image. See the [package guide](nuget/README.md) for details.
+
 ## Cargo and C/C++ usage
 
 Add the target entries to `.cargo/config.toml`:
@@ -153,3 +166,8 @@ Example self-hosting results with Zstd level 9 are shown in bytes. Stage 1 and S
 | Linux x86-64, Rust 1.99.1, glibc | 2,800,984 | 1,690,936 | 60.37% |
 
 On Windows x86-64, the default settings reduced the Winc executable from 23.44 MiB with native MSVC to 12.27 MiB, down from 14.17 MiB with packld 0.1.2. Across three sample files, the median of the within-round differences put the first frame 17.6–24.2 ms earlier than 0.1.2 and 4.1–7.0 ms later than native. See the [startup distributions and measurement conditions](benchmarks/README.md#winc-startup-on-windows-x86-64) and the [native and UPX comparisons](benchmarks/README.md#workloads).
+
+## License
+
+Choose either the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
+[Third-party notices](THIRD_PARTY_NOTICES.txt) cover the dependencies and embedded decoders.

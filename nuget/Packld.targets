@@ -1,0 +1,66 @@
+<Project>
+  <PropertyGroup>
+    <UsePackld Condition="'$(UsePackld)' == ''">true</UsePackld>
+  </PropertyGroup>
+
+  <!-- LinkNative's incremental inputs do not include the choice of linker. -->
+  <PropertyGroup Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true'
+                            and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe')
+                            and '$(NativeLib)' == '' and '$(NativeOutputPath)' == ''">
+    <NativeOutputPath>$(OutputPath)native/packld/</NativeOutputPath>
+  </PropertyGroup>
+
+  <Target Name="PackldSelectLinker" BeforeTargets="LinkNative"
+          Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true' and '$(IsNativeExecutable)' == 'true'">
+    <PropertyGroup>
+      <_PackldHost>$(NETCoreSdkPortableRuntimeIdentifier.Replace('linux-musl-', 'linux-'))</_PackldHost>
+      <_PackldTools>$(MSBuildThisFileDirectory)../tools/</_PackldTools>
+      <_PackldExe>$(_PackldTools)$(_PackldHost)/packld</_PackldExe>
+      <_PackldExe Condition="'$(OS)' == 'Windows_NT'">$(_PackldExe).exe</_PackldExe>
+      <_PackldSdkLinker>$(CppLinker)</_PackldSdkLinker>
+      <_PackldStripSymbols>$(StripSymbols)</_PackldStripSymbols>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_PackldExe)')"
+           Text="Packld supports Windows and Linux x64 and arm64 build hosts. No driver for $(_PackldHost). Set UsePackld=false to use the SDK linker." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RuntimeIdentifier)', '^(win|linux|linux-musl)-(x64|arm64)$'))"
+           Text="Packld does not support target $(RuntimeIdentifier). Set UsePackld=false for this target." />
+
+    <!-- NuGet caches may be read-only and may not retain Unix execute permissions. -->
+    <PropertyGroup Condition="'$(OS)' != 'Windows_NT'">
+      <_PackldDir>$(NativeIntermediateOutputPath)packld/</_PackldDir>
+      <_PackldObjCopy Condition="'$(StripSymbols)' == 'true'">$(ObjCopyName)</_PackldObjCopy>
+      <_PackldSymbols Condition="'$(NativeDebugSymbols)' == 'true'">$(NativeBinary)$(NativeSymbolExt)</_PackldSymbols>
+    </PropertyGroup>
+    <Copy Condition="'$(OS)' != 'Windows_NT'" SourceFiles="$(_PackldExe);$(_PackldTools)packld-cc.sh"
+          DestinationFolder="$(_PackldDir)" SkipUnchangedFiles="true" />
+    <Exec Condition="'$(OS)' != 'Windows_NT'"
+          Command="chmod u+x &quot;$(_PackldDir)packld&quot; &quot;$(_PackldDir)packld-cc.sh&quot;" />
+    <ItemGroup Condition="'$(OS)' != 'Windows_NT'">
+      <CustomLinkerArg Include="--packld-nativeaot &quot;$(CppLinker)&quot; &quot;$(NativeBinary)&quot; &quot;$(_PackldObjCopy)&quot; &quot;$(_PackldSymbols)&quot;" />
+    </ItemGroup>
+    <PropertyGroup>
+      <CppLinker Condition="'$(OS)' == 'Windows_NT'">$(_PackldExe)</CppLinker>
+      <CppLinker Condition="'$(OS)' != 'Windows_NT'">$(_PackldDir)packld-cc.sh</CppLinker>
+      <!-- The Linux driver already runs objcopy before compression. -->
+      <StripSymbols Condition="'$(OS)' != 'Windows_NT'">false</StripSymbols>
+    </PropertyGroup>
+  </Target>
+
+  <!-- Later SDK targets can link additional executables with their own arguments. -->
+  <Target Name="PackldRestoreLinker" AfterTargets="LinkNative" Condition="'$(_PackldSdkLinker)' != ''">
+    <PropertyGroup>
+      <CppLinker>$(_PackldSdkLinker)</CppLinker>
+      <StripSymbols>$(_PackldStripSymbols)</StripSymbols>
+    </PropertyGroup>
+  </Target>
+
+  <!-- .NET 11 can switch to an older cached binary when UsePackld changes. -->
+  <Target Name="PackldSelectPublishFiles" AfterTargets="NativeCompile"
+          Condition="'$(PublishAot)' == 'true' and '$(IsNativeExecutable)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Update="$(NativeBinary);$(_symbolSourcePath)">
+        <CopyToPublishDirectory>IfDifferent</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>Packld</id>
+    <version>$version$</version>
+    <authors>Summpot</authors>
+    <license type="expression">MIT OR Apache-2.0</license>
+    <readme>README.md</readme>
+    <projectUrl>https://github.com/Summpot/packld</projectUrl>
+    <repository type="git" url="https://github.com/Summpot/packld" />
+    <description>Compress .NET Native AOT executables during linking. Includes the packld driver for Windows and Linux on x64 and Arm64.</description>
+    <tags>NativeAOT linker compression MSBuild packld</tags>
+  </metadata>
+  <files>
+    <file src="Packld.targets" target="build" />
+    <file src="tools/packld-cc.sh" target="tools" />
+    <file src="tools/win-x64/packld.exe" target="tools/win-x64" />
+    <file src="tools/win-arm64/packld.exe" target="tools/win-arm64" />
+    <file src="tools/linux-x64/packld" target="tools/linux-x64/packld" />
+    <file src="tools/linux-arm64/packld" target="tools/linux-arm64/packld" />
+    <file src="README.md" target="README.md" />
+    <file src="LICENSE-MIT" target="LICENSE-MIT" />
+    <file src="LICENSE-APACHE" target="LICENSE-APACHE" />
+    <file src="THIRD_PARTY_NOTICES.txt" target="THIRD_PARTY_NOTICES.txt" />
+  </files>
+</package>

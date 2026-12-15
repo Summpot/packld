@@ -5,10 +5,15 @@ edition = "2024"
 rust-version = "1.89"
 description = "A Rust linker driver for static data, DWARF and executable code compression on Linux and Windows"
 repository = "https://github.com/Summpot/packld"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["linker", "compression", "elf", "pe", "nativeaot"]
+categories = ["development-tools::build-utils", "command-line-utilities", "compression"]
 include = [
     "/src/**", "/runtime/**", "/tests/**", "/benchmarks/**",
-    "/Cargo.toml", "/Cargo.lock", "/build.rs", "/tools/package.py", "/tools/bootstrap.py",
-    "/README.md", "/THIRD_PARTY_NOTICES.txt", "/.github/workflows/test.yml",
+    "/Cargo.toml", "/Cargo.lock", "/build.rs", "/tools/*.py",
+    "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/THIRD_PARTY_NOTICES.txt",
+    "/.github/workflows/*.yml", "/nuget/*",
 ]
 
 [dependencies]

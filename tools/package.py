@@ -20,11 +20,8 @@ TARGETS = {
 }
 
 
-def executable(directory, target):
+def check_executable(target, data, binary):
     windows = "windows" in target
-    name = "packld.exe" if windows else "packld"
-    binary = directory / target / "release" / name
-    data = binary.read_bytes()
     if windows and data.startswith(b"MZ"):
         offset = struct.unpack_from("<I", data, 60)[0]
         if data[offset:offset + 4] != b"PE\0\0":
@@ -36,12 +33,22 @@ def executable(directory, target):
         raise ValueError(f"unexpected executable format: {binary}")
     if machine != TARGETS[target]:
         raise ValueError(f"wrong architecture for {target}: {binary}")
+
+
+def executable(directory, target):
+    name = "packld.exe" if "windows" in target else "packld"
+    binary = directory / target / "release" / name
+    data = binary.read_bytes()
+    check_executable(target, data, binary)
     return name, data
 
 
 def distribution_files():
-    for name in ["README.md", "THIRD_PARTY_NOTICES.txt", "Cargo.toml", "Cargo.lock", "build.rs",
-                 ".github/workflows/test.yml", "tools/package.py", "tools/bootstrap.py",
+    for name in ["README.md", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.txt",
+                 "Cargo.toml", "Cargo.lock", "build.rs", ".github/workflows/test.yml",
+                 ".github/workflows/publish.yml", "tools/package.py", "tools/bootstrap.py",
+                 "tools/nuget.py", "tools/test_nuget.py", "nuget/Packld.nuspec",
+                 "nuget/Packld.targets", "nuget/packld-cc.sh", "nuget/README.md",
                  "benchmarks/README.md", "benchmarks/bench.py", "benchmarks/prelink.py",
                  "benchmarks/probe.rs", "benchmarks/winc.py"]:
         yield name, (ROOT / name).read_bytes()

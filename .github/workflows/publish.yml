@@ -1,0 +1,91 @@
+name: Publish packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Check the release version and build the crate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version to match Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: cargo package --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: crate
+          path: target/package/packld-*.crate
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    uses: ./.github/workflows/test.yml
+
+  nuget:
+    name: Publish Packld to NuGet.org
+    needs: [package, verify]
+    if: github.event_name == 'push' && github.repository == 'Summpot/packld' && vars.NUGET_USER != ''
+    runs-on: ubuntu-24.04
+    environment: nuget
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget
+          path: packages
+      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Push the tested package
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "packages/Packld.$VERSION.nupkg" \
+            --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY"
+
+  crates:
+    name: Publish packld to crates.io
+    needs: [package, verify]
+    if: github.event_name == 'push' && github.repository == 'Summpot/packld' && vars.CRATES_IO_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: login
+      - name: Publish the verified source without building with the token
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.login.outputs.token }}
+        run: cargo publish --locked --no-verify --registry crates-io
