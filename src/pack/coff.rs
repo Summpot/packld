@@ -588,6 +588,7 @@ mod tests {
             debug: DebugFormat::Off,
             shared: false,
             native_aot: false,
+            local_cpu_features: false,
             gnu: true,
             input_index: 3,
             member_offset: 0,

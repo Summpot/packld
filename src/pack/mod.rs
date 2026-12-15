@@ -148,6 +148,7 @@ pub struct Policy {
     pub debug: DebugFormat,
     pub shared: bool,
     pub native_aot: bool,
+    pub local_cpu_features: bool,
     pub gnu: bool,
     pub input_index: usize,
     pub member_offset: usize,

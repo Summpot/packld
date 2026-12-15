@@ -142,6 +142,37 @@ fn custom_init(option: &str) -> bool {
     matches!(option.split('=').next(), Some("-init" | "--init"))
 }
 
+// The .NET 8 SDK emits g_requiredCpuFeatures with default visibility but
+// localizes it in the library's version script. Only accept the SDK's
+// explicit export list followed by a catch-all local clause.
+fn local_cpu_features(args: &[OsString]) -> bool {
+    let mut scripts = args
+        .iter()
+        .filter_map(|arg| operand(arg).to_str()?.strip_prefix("--version-script="));
+    let Some(script) = scripts.next() else {
+        return false;
+    };
+    if scripts.next().is_some() || !script.ends_with(".exports") {
+        return false;
+    }
+    let Ok(script) = std::fs::read_to_string(script) else {
+        return false;
+    };
+    let Some(exports) = script
+        .trim()
+        .strip_prefix("V1.0 {")
+        .and_then(|s| s.strip_suffix("};"))
+        .and_then(|s| s.trim().strip_suffix("local: *;"))
+        .and_then(|s| s.trim().strip_prefix("global:"))
+    else {
+        return false;
+    };
+    exports.split(';').map(str::trim).all(|name| {
+        name != "g_requiredCpuFeatures"
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
 fn library_dirs(args: &[OsString], msvc: bool) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut it = args.iter();
@@ -563,6 +594,7 @@ impl Plan {
             debug,
             shared,
             native_aot,
+            local_cpu_features: native_aot && shared && !msvc && local_cpu_features(args),
             min_bytes: config.min_bytes.unwrap_or(128 * 1024),
             group_readonly: config.min_bytes.is_none() && data == Data::Auto,
             gnu: !msvc,
@@ -829,6 +861,41 @@ mod tests {
             assert!(!plan.policy.native_aot, "{extra:?}");
             assert_eq!(plan.policy.data, Data::Off, "{extra:?}");
         }
+    }
+
+    #[test]
+    fn native_aot_cpu_features_must_be_private_in_the_final_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = dir.path().join("libbootstrapperdll.o");
+        fs::write(&bootstrap, []).unwrap();
+        let script = dir.path().join("library exports.exports");
+        let option = format!("-Wl,--version-script={}", script.display());
+        let mut link = args(&["--target=x86_64-linux-gnu", "-shared", "-Wl,-e0x0", &option]);
+        link.push(bootstrap.into_os_string());
+        let private = |link: &[OsString]| {
+            Plan::parse(link, Flavor::Cc, &config())
+                .policy
+                .local_cpu_features
+        };
+        assert!(!private(&link));
+        for (name, expected) in [
+            ("verify_asset", true),
+            ("g_requiredCpuFeatures", false),
+            ("g_*", false),
+            ("*", false),
+        ] {
+            fs::write(
+                &script,
+                format!("V1.0 {{\n global: _init; _fini;\n {name};\n local: *;\n}};\n"),
+            )
+            .unwrap();
+            assert_eq!(private(&link), expected, "{name}");
+        }
+        fs::write(&script, "V1.0 { global: verify_asset; };").unwrap();
+        assert!(!private(&link));
+        fs::write(&script, "V1.0 { global: verify_asset; local: *; };").unwrap();
+        link.push(option.into());
+        assert!(!private(&link));
     }
 
     #[test]

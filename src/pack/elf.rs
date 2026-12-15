@@ -349,7 +349,13 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             };
             let c = &mut candidates[slot];
             let local = sym.st_bind() == STB_LOCAL || sym.st_visibility() == STV_HIDDEN;
-            if !local && policy.shared {
+            if !local
+                && policy.shared
+                && !(policy.local_cpu_features
+                    && sym.st_bind() == STB_GLOBAL
+                    && sym.st_type() == STT_NOTYPE
+                    && syms.symbol_name(LE, sym)? == b"g_requiredCpuFeatures")
+            {
                 c.exposed = true;
             }
             if sym.st_value.get(LE) == 0

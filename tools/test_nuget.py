@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from xml.sax.saxutils import quoteattr
+from zlib import crc32
 
 from package import ROOT, VERSION
 
@@ -112,8 +113,14 @@ public static class Program
                 raise RuntimeError("Executable data mismatch")
         if not windows:
             symbols = folder / (binary.name + ".dbg")
-            if not symbols.is_file() or not symbols.stat().st_size or symbols.name.encode() not in binary.read_bytes():
-                raise RuntimeError(f"Missing debug symbols or debug link for {binary}")
+            if not symbols.is_file() or not symbols.stat().st_size:
+                raise RuntimeError(f"Missing debug symbols for {binary}")
+            # .gnu_debuglink stores the NUL-terminated basename padded to
+            # four bytes, followed by the little-endian CRC of the debug file.
+            link = symbols.name.encode() + b"\0"
+            link += bytes(-len(link) % 4) + crc32(symbols.read_bytes()).to_bytes(4, "little")
+            if link not in binary.read_bytes():
+                raise RuntimeError(f"Missing or mismatched debug link for {binary}")
         if any(p.name.lower().startswith("packld") for p in folder.iterdir()):
             raise RuntimeError("Build tools must not be published with the application")
         return binary.read_bytes(), log

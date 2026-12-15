@@ -109,6 +109,24 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
     for name in &stats.keep {
         extra.push(linker_arg(plan.flavor, &format!("--undefined={name}")));
     }
+    // AArch64 BFD can place read-only data after .text in a combined
+    // executable load. The preinitializer needs that data before startup.
+    if plan.policy.native_aot
+        && plan.arm
+        && !plan.mingw
+        && plan.flavor == Flavor::Cc
+        && config.code != Code::Off
+        && !args.iter().filter_map(|s| s.to_str()).any(|s| {
+            s.split(',').any(|v| {
+                matches!(
+                    v,
+                    "separate-code" | "noseparate-code" | "-zseparate-code" | "-znoseparate-code"
+                )
+            })
+        })
+    {
+        extra.push(linker_arg(plan.flavor, "-z,separate-code"));
+    }
     if plan.mingw && plan.policy.shared && stats.assets > 0 {
         let mut hidden = vec!["packld_decode_v1"];
         if matches!(plan.policy.codec, Codec::Zstd(_)) {
