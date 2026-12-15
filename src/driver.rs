@@ -415,14 +415,21 @@ fn rustc_temporary(path: &Path) -> bool {
         .is_some_and(|dir| dir.len() == 11 && dir.starts_with("rustc"))
 }
 
-fn runtime(dir: &Path, plan: &Plan, stats: &Stats) -> Result<Vec<OsString>> {
-    let target = stats.target.context("missing runtime target")?;
+fn runtime(
+    dir: &Path,
+    plan: &Plan,
+    target: pack::Target,
+    kind: pack::Runtime,
+) -> Result<Vec<OsString>> {
     ensure!(
         target.windows() == (plan.mingw || plan.flavor == Flavor::Msvc),
         "linker and input formats disagree. Check PACKLD_FLAVOR and the target toolchain"
     );
-    let units = target.runtime(plan.policy.codec, plan.policy.shared);
+    let units = target.runtime(plan.policy.codec, kind);
     let mut out = vec![];
+    if kind == pack::Runtime::NativeAotLibrary {
+        out.push(linker_arg(plan.flavor, "-init=packld_aot_init"));
+    }
     for (name, unit) in ["packld-init.o", "packld-decode.o"].into_iter().zip(units) {
         let path = dir.join(name);
         fs::write(&path, unit)?;
@@ -491,7 +498,23 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
                     plan.mingw = target.windows();
                 }
             }
-            if stats.assets > 0 {
+            let kind = if !plan.policy.shared {
+                pack::Runtime::Executable
+            } else if plan.policy.native_aot
+                && flavor == Flavor::Cc
+                && !plan.mingw
+                && config.code != Code::Off
+                && detected.is_some()
+            {
+                pack::Runtime::NativeAotLibrary
+            } else {
+                pack::Runtime::Shared
+            };
+            if stats.assets > 0 || kind == pack::Runtime::NativeAotLibrary {
+                let target = stats
+                    .target
+                    .or(detected)
+                    .context("missing runtime target")?;
                 let dir = staging.path()?;
                 if plan.implicit_output {
                     let mut output = OsString::from("/OUT:");
@@ -499,7 +522,7 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
                     args.push(output);
                 }
                 let index = plan.inputs[0].index + usize::from(flavor == Flavor::Msvc);
-                args.splice(index..index, runtime(dir, &plan, &stats)?);
+                args.splice(index..index, runtime(dir, &plan, target, kind)?);
             }
         }
         options(&mut args, &config, &plan, &stats);
@@ -593,7 +616,11 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
         if let Some(database) = pdb {
             database.publish()?;
         }
-        if !config.disabled && !plan.query && !plan.policy.shared && config.code != Code::Off {
+        if !config.disabled
+            && !plan.query
+            && (!plan.policy.shared || plan.policy.native_aot)
+            && config.code != Code::Off
+        {
             let img_start = Instant::now();
             if let Some(code_stats) =
                 image::pack_image(&plan.output, plan.policy.codec, &config, &stats, flavor)?

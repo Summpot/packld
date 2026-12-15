@@ -6,7 +6,7 @@ if [ "$1" = --packld-nativeaot ]; then
     export PACKLD_AOT_CC="${PACKLD_REAL_LINKER:-$2}" PACKLD_AOT_OUTPUT="$3"
     export PACKLD_AOT_OBJCOPY="$4" PACKLD_AOT_SYMBOLS="$5"
     shift 5
-    export PACKLD_FLAVOR=cc PACKLD_DATA="${PACKLD_DATA:-off}"
+    export PACKLD_FLAVOR=cc
     export PACKLD_REAL_LINKER="$0"
     exec "${0%/*}/packld" "$@"
 fi

@@ -32,7 +32,7 @@ dotnet publish -c Release -r win-x64
 dotnet publish -c Release -r linux-x64
 ```
 
-Use the command for your platform. Packld runs by default for Native AOT executables. Pass `-p:UsePackld=false` for a native baseline. On Linux the package lets the SDK's compiler driver link the program and splits debug symbols before compressing the ELF image. See the [package guide](nuget/README.md) for details.
+Use the command for your platform. Packld runs by default for Native AOT executables and shared libraries (`NativeLib=Shared`). Static libraries and managed builds are unaffected. Pass `-p:UsePackld=false` for a native baseline. On Linux the SDK's compiler driver links the image and the package runs the requested symbol processing before code compression. This preserves the separate `.dbg` file and its debug link. Avoid running `strip` or `objcopy` on the compressed image. See the [package guide](nuget/README.md) for details.
 
 ## Cargo and C/C++ usage
 
@@ -88,9 +88,9 @@ packld keeps the original section and symbol indices and reserves zero-filled sp
 
 ELF `.rodata` and `.data.rel.ro` tables, including their subsections, can use this layout. The native slots go in `.data.rel.ro.packld`, covered by the linker's normal RELRO mapping when enabled. The restored table lives on separate non-executable pages which the initializer protects with `mprotect(PROT_READ)`. COFF keeps the slots in the data record. For sparse COFF `ADDR64` tables, packld can instead leave pointer words and short gaps in literal blocks of up to 64 KiB total and compress the spans of at least 4 KiB between them.
 
-Each record stores the distance from the end of the previous field to the start of the next, with two low bits for the relocation kind. The default width is one, two or four bytes according to the largest gap. If ULEB128 makes the aligned array smaller, packld uses it for that record. The native slots keep their original width and alignment. The savings check includes these offsets, the slots and padding. Only non-relocated bytes count toward the section threshold. Overlapping, misaligned or unsupported fields leave that section unchanged. Site-relative fields require a target defined in the same object. Writable tables with relocations, unresolved MinGW imports, ELF weak or TLS targets and externally visible tables in ELF shared objects stay native.
+Each record stores the distance from the end of the previous field to the start of the next, with two low bits for the relocation kind. The default width is one, two or four bytes according to the largest gap. If ULEB128 makes the aligned array smaller, packld uses it for that record. Tables with unaligned 32-bit site-relative fields use byte distances. The native slots stay aligned. The savings check includes these offsets, the slots and padding. Only non-relocated bytes count toward the section threshold. Overlapping fields, other misaligned fields and unsupported relocations leave that section unchanged. Site-relative fields require a target defined in the same object, except for 32-bit references to statically linked Native AOT runtime helpers (`Rhp*`). Writable tables with relocations, unresolved MinGW imports, ELF weak or TLS targets and externally visible tables in ELF shared objects stay native.
 
-Rust GUI executables using `/SUBSYSTEM:WINDOWS` with `/ENTRY:mainCRTStartup` run the normal C runtime initializer. Custom entry points disable automatic data compression.
+Rust GUI executables using `/SUBSYSTEM:WINDOWS` with `/ENTRY:mainCRTStartup` run the normal C runtime initializer. Native AOT console and GUI applications can also use `/ENTRY:wmainCRTStartup` with the SDK's `/MERGE:.managedcode=.text` and `/MERGE:hydrated=.bss` options. Custom entry points and other section merges disable automatic data compression.
 
 For ordinary archives of 8 MiB or more, packld checks member and section headers before reading candidate bodies. When a member changes, packld updates the archive indexes and streams unchanged ranges into a private staging file. The original archive and its symbol order stay intact.
 
@@ -98,7 +98,7 @@ Set `PACKLD_TRACE=1` to see selected data sections (`assets`), their original re
 
 ## How code compression works
 
-With the default `PACKLD_CODE=auto`, the driver waits for a successful native link and then processes the output executable in the same invocation. This requires no linker plugin. It compresses eligible machine code in parallel 256 KiB blocks and attaches a freestanding, zero-relocation PIC unpacker stub.
+With the default `PACKLD_CODE=auto`, the driver processes eligible images after a successful native link in the same invocation. This requires no linker plugin. It compresses machine code in parallel 256 KiB blocks. Executables use a freestanding, zero-relocation PIC unpacker stub.
 
 When `PACKLD_BCJ=auto`, packld also tries a block-local branch filter on images eligible for parallel startup. It adjusts x86-64 `E8` call operands or AArch64 `BL` displacements relative to the start of the block. Workers can undo the transform independently before code relocations are applied. The driver compares aligned sizes per block and keeps the original encoding on a tie. `PACKLD_BCJ=on` extends the trial to single-threaded images, including ELF. `PACKLD_BCJ=off` skips it. The trace reports the selected block count in `bcj_blocks` and the difference in padded payload bytes in `bcj_saved`. Only `code_saved` includes the final image layout and stub costs.
 
@@ -108,6 +108,8 @@ Identical code folding follows the native linker's settings. packld does not cha
 - On **Linux x86-64 and AArch64** (glibc and musl, PIE and non-PIE), packld inspects dynamic REL, RELA, RELR and PLT relocations. It keeps a native prefix through the last page needed for loader metadata or relocation writes, including writes that cross a page boundary. Only the remaining contiguous suffix of the executable `PT_LOAD` is compressed. Virtual addresses and `p_memsz` stay unchanged. On startup the stub restores the suffix on `RW` pages, flushes the instruction cache on AArch64, seals the pages `RX` and transfers control to the original `e_entry`. The trace reports the suffix size as `code_raw` and net file savings as `code_saved`.
 
 The ELF loader can run preinitializers before reaching the entry point. Data and code compression can run together when the sole dynamic preinitializer is packld's own. The driver uses the two link-time address differences in `.packld.early` to locate the initializer and decoder even in stripped executables, and keeps both input code sections native. Additional callbacks, unresolved code boundaries, defined dynamic IFUNCs, `IRELATIVE` relocations or unrecognized dynamic relocation formats disable image compression. Pre-link data and DWARF compression remain available.
+
+Shared library code compression requires the Native AOT SDK's library startup objects. On Windows the DLL uses the single-threaded PE startup path. On Linux the library retains a zero entry point. A linked `DT_INIT` function restores code before calling the CRT initializer and before the loader runs the constructor array. Libraries with a custom initializer or an unrecognized startup layout keep their native code.
 
 packld keeps the native image if it cannot save at least 4 KiB after stub and alignment costs. PE images with Control Flow Guard (`GUARD_CF`), Authenticode signatures, CLR/.NET headers or overlays also keep their native code.
 

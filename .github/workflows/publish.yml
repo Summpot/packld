@@ -19,7 +19,18 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
+      nuget: ${{ steps.registries.outputs.nuget }}
+      crates: ${{ steps.registries.outputs.crates }}
     steps:
+      - name: Check publishing configuration
+        id: registries
+        env:
+          NUGET: ${{ (vars.NUGET_USER != '' || secrets.NUGET_USER != '') && 'enabled' || 'disabled' }}
+          CRATES: ${{ (vars.CRATES_IO_PUBLISH || secrets.CRATES_IO_PUBLISH) == 'true' && 'enabled' || 'disabled' }}
+        run: |
+          echo "nuget=$NUGET" >> "$GITHUB_OUTPUT"
+          echo "crates=$CRATES" >> "$GITHUB_OUTPUT"
+          echo "NuGet publishing $NUGET, crates.io publishing $CRATES"
       - uses: actions/checkout@v6
       - id: version
         run: |
@@ -43,7 +54,7 @@ jobs:
   nuget:
     name: Publish Packld to NuGet.org
     needs: [package, verify]
-    if: github.event_name == 'push' && github.repository == 'Summpot/packld' && vars.NUGET_USER != ''
+    if: github.event_name == 'push' && github.repository == 'Summpot/packld' && needs.package.outputs.nuget == 'enabled'
     runs-on: ubuntu-24.04
     environment: nuget
     timeout-minutes: 10
@@ -60,7 +71,7 @@ jobs:
       - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         id: login
         with:
-          user: ${{ vars.NUGET_USER }}
+          user: ${{ vars.NUGET_USER || secrets.NUGET_USER }}
       - name: Push the tested package
         env:
           VERSION: ${{ needs.package.outputs.version }}
@@ -72,7 +83,7 @@ jobs:
   crates:
     name: Publish packld to crates.io
     needs: [package, verify]
-    if: github.event_name == 'push' && github.repository == 'Summpot/packld' && vars.CRATES_IO_PUBLISH == 'true'
+    if: github.event_name == 'push' && github.repository == 'Summpot/packld' && needs.package.outputs.crates == 'enabled'
     runs-on: ubuntu-24.04
     environment: crates-io
     timeout-minutes: 10

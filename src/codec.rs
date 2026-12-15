@@ -11,13 +11,16 @@ use std::{borrow::Cow, io::Write, ops::Range};
 const BLOCK: usize = 1 << 20;
 pub const HEADER: usize = 24;
 const HAS_FIXUPS: u64 = 1 << 62;
+// A record has at most u32::MAX / MIN_FIXUP_BYTES slots. The top bit of
+// the count selects byte gaps for unaligned Native AOT relative pointers.
+const BYTE_GAPS: u32 = 1 << 31;
 // In this mode the lower 31 bits hold the unpadded byte count.
 // Otherwise the format word is the fixed stride (1, 2 or 4 bytes).
 const ULEB_GAPS: u32 = 1 << 31;
 // One native 8-byte slot and at least one tagged gap per field.
 pub const MIN_FIXUP_BYTES: usize = 9;
 
-/// Low two bits of an aligned gap between fields. Keep in sync with init.c.
+/// Low two bits of a tagged gap between fields. Keep in sync with init.c.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Field {
@@ -156,13 +159,15 @@ impl Codec {
         if count == 0 || input.len() > u32::MAX as usize || count > input.len() / MIN_FIXUP_BYTES {
             return Ok(None);
         }
+        let byte_gaps = fields.iter().any(|&(offset, _)| !offset.is_multiple_of(4));
+        let shift = if byte_gaps { 2 } else { 0 };
         let mut end = 0;
         let mut max_gap = 0;
         let mut uleb_len = 0;
         let mut covered = input.len();
         for &(offset, field) in fields {
             let width = field.width();
-            if !offset.is_multiple_of(width)
+            if (field != Field::Relative32 && !offset.is_multiple_of(width))
                 || offset < end
                 || offset
                     .checked_add(width)
@@ -170,7 +175,10 @@ impl Codec {
             {
                 return Ok(None);
             }
-            let gap = offset - end;
+            if offset - end > (u32::MAX as usize >> shift) {
+                return Ok(None);
+            }
+            let gap = (offset - end) << shift;
             max_gap = max_gap.max(gap);
             // Tags occupy the low two bits of an aligned gap and cannot
             // change its ULEB128 length. Zero also occupies one byte.
@@ -226,7 +234,8 @@ impl Codec {
         };
         let info = input.len() as u64 | ((readonly as u64) << 63) | HAS_FIXUPS;
         bytes[8..16].copy_from_slice(&info.to_le_bytes());
-        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        let tagged_count = count as u32 | if byte_gaps { BYTE_GAPS } else { 0 };
+        bytes.extend_from_slice(&tagged_count.to_le_bytes());
         bytes.extend_from_slice(&format.to_le_bytes());
         let reference = bytes.len();
         if storage == SlotStorage::ElfRelro {
@@ -234,7 +243,7 @@ impl Codec {
         }
         let mut previous = 0;
         for &(offset, field) in fields {
-            let mut tagged = (offset - previous) as u32 | field as u32;
+            let mut tagged = ((offset - previous) as u32) << shift | field as u32;
             if variable {
                 while tagged >= 0x80 {
                     bytes.push(tagged as u8 | 0x80);
@@ -464,6 +473,29 @@ mod tests {
                 &1u32.to_le_bytes()[..width]
             );
             assert!(trailer[8 + 2 * width..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn byte_gaps_preserve_unaligned_relative_pointers_and_aligned_slots() {
+        let raw = vec![0; 128 * 1024];
+        let fields = [
+            (1, Field::Relative32),
+            (7, Field::Relative32),
+            (16, Field::Address),
+        ];
+        for storage in [SlotStorage::Coff, SlotStorage::ElfRelro] {
+            let record = Codec::Zstd(3)
+                .relocated_record(&raw, true, &fields, 0, 0, storage)
+                .unwrap()
+                .unwrap();
+            let blocks = u64::from_le_bytes(record.bytes[16..24].try_into().unwrap());
+            let trailer = &record.bytes[HEADER + blocks as usize..];
+            assert_eq!(&trailer[..4], &(BYTE_GAPS | 3).to_le_bytes());
+            assert_eq!(&trailer[4..8], &1u32.to_le_bytes());
+            let start = 8 + usize::from(storage == SlotStorage::ElfRelro) * 8;
+            assert_eq!(&trailer[start..start + 3], &[6, 10, 20]);
+            assert_eq!(record.slot_position % 8, 0);
         }
     }
 

@@ -138,6 +138,10 @@ fn operand(arg: &OsStr) -> &OsStr {
         .map_or(arg, OsStr::new)
 }
 
+fn custom_init(option: &str) -> bool {
+    matches!(option.split('=').next(), Some("-init" | "--init"))
+}
+
 fn library_dirs(args: &[OsString], msvc: bool) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut it = args.iter();
@@ -284,7 +288,9 @@ impl Plan {
         let mut output = PathBuf::from(if msvc { "" } else { "a.out" });
         let mut custom = false;
         let mut windows_gui = false;
-        let mut main_crt = false;
+        let mut windows_console = false;
+        let mut crt_entry = None;
+        let mut zero_entry = false;
         let mut inputs = Vec::new();
         let dirs = library_dirs(args, msvc);
         let mut only_static = false;
@@ -324,21 +330,26 @@ impl Plan {
                         shared = true;
                     }
                     if let Some(subsystem) = opt.strip_prefix("subsystem:") {
-                        windows_gui = subsystem.split(',').next() == Some("windows");
+                        let name = subsystem.split(',').next();
+                        windows_gui = name == Some("windows");
+                        windows_console = name == Some("console");
                     }
                     if opt.starts_with("entry:") {
-                        // rustc selects the ordinary CRT initializer explicitly for
-                        // Windows GUI executables. The symbol itself is case sensitive.
-                        if s.split_once(':')
-                            .is_some_and(|(_, name)| name == "mainCRTStartup")
-                        {
-                            main_crt = true;
-                        } else {
+                        // The CRT symbol and section names are case sensitive.
+                        if crt_entry.is_some() {
                             custom = true;
                         }
+                        crt_entry = s.split_once(':').map(|(_, name)| name);
                     }
+                    // Native AOT combines managed code and hydrated BSS without
+                    // changing CRT initialization or the data restoration sections.
+                    let custom_merge = opt.starts_with("merge:")
+                        && !matches!(
+                            s.split_once(':'),
+                            Some((_, ".managedcode=.text" | "hydrated=.bss"))
+                        );
                     if opt == "nodefaultlib"
-                        || opt.starts_with("merge:")
+                        || custom_merge
                         || opt.starts_with("align:")
                         || opt.starts_with("order:")
                         || opt == "noentry"
@@ -416,6 +427,7 @@ impl Plan {
                         && let Some(next) = args.get(i + 1).and_then(|x| x.to_str())
                     {
                         if matches!(next, "-r" | "--relocatable" | "-e" | "--entry" | "--script")
+                            || custom_init(next)
                             || next.starts_with("-T")
                             || next.starts_with("--entry=")
                             || next.starts_with("--script=")
@@ -432,6 +444,13 @@ impl Plan {
                     i += 2;
                     continue;
                 }
+                // Native AOT explicitly requests an ELF library with no process entry.
+                if matches!(s, "-Wl,-e,0x0" | "-e0x0") {
+                    custom |= zero_entry;
+                    zero_entry = true;
+                    i += 1;
+                    continue;
+                }
                 for opt in s.strip_prefix("-Wl,").unwrap_or(s).split(',') {
                     match opt {
                         "-shared" | "--shared" | "-dll" => shared = true,
@@ -446,7 +465,8 @@ impl Plan {
                         "-s" | "--strip-all" | "-S" | "--strip-debug" => debug = DebugFormat::Off,
                         "-nostdlib" | "-nostartfiles" | "-e" | "--entry" | "-r"
                         | "--relocatable" | "-Ur" | "--script" | "--oformat" => custom = true,
-                        _ if opt.starts_with("-T")
+                        _ if custom_init(opt)
+                            || opt.starts_with("-T")
                             || opt.starts_with("--script=")
                             || opt.starts_with("--entry=")
                             || opt.starts_with("--oformat=") =>
@@ -486,7 +506,41 @@ impl Plan {
             }
             i += 1 + usize::from(separate_name);
         }
-        if custom || (main_crt && (!windows_gui || shared)) {
+        let standard_startup = match crt_entry {
+            None => true,
+            Some("mainCRTStartup") => windows_gui && !shared,
+            Some("wmainCRTStartup") => (windows_gui || windows_console) && !shared,
+            _ => false,
+        };
+        let has_object = |name: &str| {
+            inputs
+                .iter()
+                .any(|input| input.path.file_name() == Some(OsStr::new(name)))
+        };
+        let native_aot = !custom
+            && standard_startup
+            && match flavor {
+                Flavor::Msvc => {
+                    // Older SDKs include DllMain in the runtime library.
+                    let runtime = has_object("Runtime.WorkstationGC.lib")
+                        || has_object("Runtime.ServerGC.lib");
+                    if shared {
+                        has_object("bootstrapperdll.obj") && (has_object("dllmain.obj") || runtime)
+                    } else {
+                        has_object("bootstrapper.obj") && runtime
+                    }
+                }
+                Flavor::Cc => {
+                    !mingw
+                        && if shared {
+                            zero_entry && has_object("libbootstrapperdll.o")
+                        } else {
+                            !zero_entry && has_object("libbootstrapper.o")
+                        }
+                }
+                Flavor::Ld => false,
+            };
+        if custom || !standard_startup || (zero_entry && !native_aot) {
             data = Data::Off;
         }
         let implicit_output = msvc && output.as_os_str().is_empty();
@@ -508,6 +562,7 @@ impl Plan {
             data,
             debug,
             shared,
+            native_aot,
             min_bytes: config.min_bytes.unwrap_or(128 * 1024),
             group_readonly: config.min_bytes.is_none() && data == Data::Auto,
             gnu: !msvc,
@@ -678,6 +733,101 @@ mod tests {
         ] {
             assert_eq!(policy(&[gui, crt, arg]), Data::Off, "{arg}");
             assert_eq!(policy(&[arg, crt, gui]), Data::Off, "{arg}");
+        }
+    }
+
+    #[test]
+    fn native_aot_keeps_data_only_with_standard_crt_and_section_merges() {
+        let policy = |argv: &[&str]| {
+            Plan::parse(&args(argv), Flavor::Msvc, &config())
+                .policy
+                .data
+        };
+        let default_merges = ["/MERGE:.managedcode=.text", "/MERGE:hydrated=.bss"];
+        for subsystem in ["/SUBSYSTEM:CONSOLE", "-subsystem:windows,6.02"] {
+            let mut link = default_merges.to_vec();
+            link.extend([
+                subsystem,
+                "/ENTRY:wmainCRTStartup",
+                "/NODEFAULTLIB:libucrt.lib",
+            ]);
+            assert_eq!(policy(&link), Data::Auto);
+            for opt in [
+                "/DLL",
+                "/NOENTRY",
+                "/ENTRY:custom",
+                "/MERGE:.rdata=.text",
+                "/MERGE:hydrated=.data",
+                "/MERGE:.ManagedCode=.text",
+                "/NODEFAULTLIB",
+            ] {
+                link.push(opt);
+                assert_eq!(policy(&link), Data::Off, "{opt}");
+                link.pop();
+            }
+        }
+        assert_eq!(
+            policy(&["/DLL", default_merges[0], default_merges[1]]),
+            Data::Auto
+        );
+        assert_eq!(policy(&["/ENTRY:wmainCRTStartup"]), Data::Off);
+        assert_eq!(
+            policy(&["/SUBSYSTEM:CONSOLE", "/ENTRY:WmainCRTStartup"]),
+            Data::Off
+        );
+    }
+
+    #[test]
+    fn only_native_aot_library_bootstrappers_use_shared_code_compression() {
+        let dir = tempfile::tempdir().unwrap();
+        let object = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, []).unwrap();
+            path.into_os_string()
+        };
+        let mut dll = args(&["/DLL"]);
+        dll.push(object("bootstrapperdll.obj"));
+        assert!(!Plan::parse(&dll, Flavor::Msvc, &config()).policy.native_aot);
+        let mut legacy = dll.clone();
+        legacy.push(object("Runtime.WorkstationGC.lib"));
+        assert!(
+            Plan::parse(&legacy, Flavor::Msvc, &config())
+                .policy
+                .native_aot
+        );
+        dll.push(object("dllmain.obj"));
+        assert!(Plan::parse(&dll, Flavor::Msvc, &config()).policy.native_aot);
+        dll.push("/NOENTRY".into());
+        assert!(!Plan::parse(&dll, Flavor::Msvc, &config()).policy.native_aot);
+
+        let mut linux = args(&["--target=x86_64-unknown-linux-gnu", "-shared", "-Wl,-e,0x0"]);
+        let other = Plan::parse(&linux, Flavor::Cc, &config());
+        assert!(!other.policy.native_aot);
+        assert_eq!(other.policy.data, Data::Off);
+        linux.push(object("libbootstrapperdll.o"));
+        let library = Plan::parse(&linux, Flavor::Cc, &config());
+        assert!(library.policy.native_aot);
+        assert_eq!(library.policy.data, Data::Auto);
+        let mut legacy = linux.clone();
+        legacy[2] = "-Wl,-e0x0".into();
+        assert!(
+            Plan::parse(&legacy, Flavor::Cc, &config())
+                .policy
+                .native_aot
+        );
+        for extra in [
+            &["-Wl,-init,custom"][..],
+            &["-Wl,--init=custom"],
+            &["-Xlinker", "-init=custom"],
+            &["-Wl,-e,0x0"],
+            &["-Wl,--entry=user"],
+            &["-nostartfiles"],
+        ] {
+            let mut argv = linux.clone();
+            argv.extend(args(extra));
+            let plan = Plan::parse(&argv, Flavor::Cc, &config());
+            assert!(!plan.policy.native_aot, "{extra:?}");
+            assert_eq!(plan.policy.data, Data::Off, "{extra:?}");
         }
     }
 

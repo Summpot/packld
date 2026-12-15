@@ -37,7 +37,8 @@ static uint64_t u64(const byte *p) {
 static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t end) {
     if (end - pos < 8) __builtin_trap();
     uint64_t header = u64((const byte *)pos);
-    size_t count = (uint32_t)header, format = header >> 32;
+    unsigned byte_gaps = (uint32_t)header >> 31;
+    size_t count = header & 0x7fffffffu, format = header >> 32;
     pos += 8;
 #ifndef _WIN32
     // ELF's loader has already relocated the separate .data.rel.ro array.
@@ -76,10 +77,12 @@ static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t
         } else if (format == 1) tagged = gaps[i];
         else if (format == 2) __builtin_memcpy(&tagged, gaps + 2 * i, 2);
         else __builtin_memcpy(&tagged, gaps + 4 * i, 4);
-        size_t offset = previous + (tagged & ~3u);
+        size_t offset = previous + (byte_gaps ? tagged >> 2 : (tagged & ~3u));
         unsigned kind = tagged & 3u;
         size_t width = kind == 0 || kind == 3 ? 8 : 4;
-        if (offset % width || offset > size || width > size - offset) __builtin_trap();
+        if ((offset % width && !(byte_gaps && kind == 2)) ||
+            offset > size || width > size - offset)
+            __builtin_trap();
         const byte *slot = slots + i * 8;
         uint64_t value = u64(slot);
         // For S + A - P, compensate for the linker using the slot as P.
@@ -92,6 +95,31 @@ static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t
     }
     if (variable && gaps != limit) __builtin_trap();
     return pos;
+}
+
+static inline void decode_blocks(byte *out, size_t size, const byte *p, size_t length,
+                                 void (*inverse)(byte *, size_t)) {
+    size_t written = 0;
+    for (size_t left = length; left;) {
+        if (left < 8) __builtin_trap();
+        uint64_t header = u64(p);
+        unsigned filtered = (uint32_t)header >> 31;
+        size_t stored = (uint32_t)header & 0x7fffffffu, raw = header >> 32;
+        size_t padded = (stored + 7) & ~(size_t)7;
+        if (!stored || padded > left - 8 || stored > raw || raw > size - written ||
+            (filtered && stored == raw))
+            __builtin_trap();
+        if (stored == raw)
+            PACKLD_COPY(out + written, p + 8, raw);
+        else if (!packld_decode_v1(out + written, raw, p + 8, stored))
+            __builtin_trap();
+        else if (filtered)
+            inverse(out + written, raw);
+        p += 8 + padded;
+        left -= 8 + padded;
+        written += raw;
+    }
+    if (written != size) __builtin_trap();
 }
 
 // Each record is 8-byte aligned. The target is an isolated non-executable
@@ -114,28 +142,7 @@ static void unpack(uintptr_t pos, uintptr_t end) {
         size_t size = info & ((UINT64_C(1) << 62) - 1);
         size_t length = u64(record + 16);
         if (length > end - pos - 24) __builtin_trap();
-        const byte *p = record + 24;
-        size_t written = 0;
-        for (size_t left = length; left;) {
-            if (left < 8) __builtin_trap();
-            uint64_t header = u64(p);
-            unsigned filtered = (uint32_t)header >> 31;
-            size_t stored = (uint32_t)header & 0x7fffffffu, raw = header >> 32;
-            size_t padded = (stored + 7) & ~(size_t)7;
-            if (!stored || padded > left - 8 || stored > raw || raw > size - written ||
-                (filtered && stored == raw))
-                __builtin_trap();
-            if (stored == raw)
-                PACKLD_COPY(out + written, p + 8, raw);
-            else if (!packld_decode_v1(out + written, raw, p + 8, stored))
-                __builtin_trap();
-            else if (filtered)
-                pk_unshuffle(out + written, raw);
-            p += 8 + padded;
-            left -= 8 + padded;
-            written += raw;
-        }
-        if (written != size) __builtin_trap();
+        decode_blocks(out, size, record + 24, length, pk_unshuffle);
         pos += 24 + ((length + 7) & ~(size_t)7);
         if (info & (UINT64_C(1) << 62)) pos = restore_fields(out, size, pos, end);
         if ((info >> 63) && !seal(out, size)) __builtin_trap();
@@ -173,4 +180,7 @@ __asm__(".pushsection .packld.early,\"aR\",%progbits\n"
 #endif
 __attribute__((section(".init_array.00000"), used))
 static void (*const init_hook)(void) = initialize;
+#ifdef PACKLD_AOT_LIBRARY
+#include "library.h"
+#endif
 #endif

@@ -24,6 +24,31 @@ fn image(machine: u16, page: usize) -> Vec<u8> {
 }
 
 #[test]
+fn zero_entry_needs_an_identifiable_shared_library_initializer() {
+    let mut bytes = image(EM_X86_64, 4096);
+    put_u64(&mut bytes, 24, 0);
+    let skipped = |image: &[u8]| {
+        pack(image, Codec::Zstd(3), true, 0, Bcj::Auto)
+            .unwrap()
+            .is_none()
+    };
+    assert!(skipped(&bytes));
+    put_u32(&mut bytes, EXTRA, PT_DYNAMIC);
+    for offset in [8, 16] {
+        put_u64(&mut bytes, EXTRA + offset, 0x200);
+    }
+    for offset in [32, 40] {
+        put_u64(&mut bytes, EXTRA + offset, 48);
+    }
+    assert!(skipped(&bytes));
+    put_u64(&mut bytes, 0x200, DT_INIT.into());
+    put_u64(&mut bytes, 0x208, 0x1500);
+    assert!(skipped(&bytes));
+    bytes[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    assert!(skipped(&bytes));
+}
+
+#[test]
 fn requested_prefix_is_page_aligned_and_may_exclude_the_entire_segment() {
     let mut bytes = image(EM_X86_64, 4096);
     bytes[0x1fff] = 42;

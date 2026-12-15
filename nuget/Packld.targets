@@ -1,17 +1,18 @@
-<Project>
+<Project TreatAsLocalProperty="CppLinker;StripSymbols">
   <PropertyGroup>
     <UsePackld Condition="'$(UsePackld)' == ''">true</UsePackld>
   </PropertyGroup>
 
   <!-- LinkNative's incremental inputs do not include the choice of linker. -->
   <PropertyGroup Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true'
-                            and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe')
-                            and '$(NativeLib)' == '' and '$(NativeOutputPath)' == ''">
+                            and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(OutputType)' == 'Library')
+                            and '$(NativeLib)' != 'Static' and '$(NativeOutputPath)' == ''">
     <NativeOutputPath>$(OutputPath)native/packld/</NativeOutputPath>
   </PropertyGroup>
 
   <Target Name="PackldSelectLinker" BeforeTargets="LinkNative"
-          Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true' and '$(IsNativeExecutable)' == 'true'">
+          Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true'
+                     and ('$(IsNativeExecutable)' == 'true' or '$(NativeLib)' == 'Shared')">
     <PropertyGroup>
       <_PackldHost>$(NETCoreSdkPortableRuntimeIdentifier.Replace('linux-musl-', 'linux-'))</_PackldHost>
       <_PackldTools>$(MSBuildThisFileDirectory)../tools/</_PackldTools>
@@ -56,7 +57,7 @@
 
   <!-- .NET 11 can switch to an older cached binary when UsePackld changes. -->
   <Target Name="PackldSelectPublishFiles" AfterTargets="NativeCompile"
-          Condition="'$(PublishAot)' == 'true' and '$(IsNativeExecutable)' == 'true'">
+          Condition="'$(PublishAot)' == 'true' and ('$(IsNativeExecutable)' == 'true' or '$(NativeLib)' == 'Shared')">
     <ItemGroup>
       <ResolvedFileToPublish Update="$(NativeBinary);$(_symbolSourcePath)">
         <CopyToPublishDirectory>IfDifferent</CopyToPublishDirectory>

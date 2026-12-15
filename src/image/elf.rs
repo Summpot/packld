@@ -77,7 +77,8 @@ pub fn pack(
     let Some(sh_end) = e_shoff.checked_add(e_shnum * e_shentsize) else {
         return Ok(None);
     };
-    if e_entry == 0
+    let library = e_entry == 0;
+    if (library && e_type != ET_DYN)
         || e_phnum == 0
         || e_phoff < 64
         || e_phentsize < 56
@@ -121,16 +122,20 @@ pub fn pack(
         phdrs.push(p);
     }
 
-    let Some(exec_idx) = phdrs.iter().position(|p| {
+    if library && (dynamic_ph.is_none() || phdrs.iter().any(|p| p.typ == PT_INTERP)) {
+        return Ok(None);
+    }
+    let mut executable = phdrs.iter().filter(|p| {
         p.typ == PT_LOAD
             && p.flags & (PF_R | PF_W | PF_X) == (PF_R | PF_X)
-            && p.filesz >= 16384
-            && e_entry >= p.vaddr
-            && e_entry < p.vaddr + p.filesz
-    }) else {
+            && (library || (e_entry >= p.vaddr && e_entry < p.vaddr + p.filesz))
+    });
+    let Some(&seg) = executable.next() else {
         return Ok(None);
     };
-    let seg = phdrs[exec_idx];
+    if seg.filesz < 16384 || executable.next().is_some() {
+        return Ok(None);
+    }
     // Leave a contiguous native prefix for everything the loader must
     // access before e_entry. No additional PT_LOAD or new runtime mapping
     // format is needed for a partially compressed segment.
@@ -152,18 +157,28 @@ pub fn pack(
             keep_until = keep_until.max(p.vaddr.saturating_add(p.memsz));
         }
     }
+    let mut library_init = None;
     if let Some(dynamic) = dynamic_ph {
         let Some(required) = dynamic::scan(bytes, &loads, seg, dynamic, target) else {
             return Ok(None);
         };
-        if let Some(preinit) = required.preinit {
+        if library {
+            let Some(init) = required.init.filter(|_| required.preinit.is_none()) else {
+                return Ok(None);
+            };
+            let Some(info) = early::inspect(bytes, seg, target, codec, init, true) else {
+                return Ok(None);
+            };
+            keep_until = keep_until.max(info.end);
+            library_init = Some(info);
+        } else if let Some(preinit) = required.preinit {
             if !has_runtime || !phdrs.iter().any(|p| p.typ == PT_INTERP) {
                 return Ok(None);
             }
-            let Some(end) = early::native_end(bytes, seg, target, codec, preinit) else {
+            let Some(info) = early::inspect(bytes, seg, target, codec, preinit, false) else {
                 return Ok(None);
             };
-            keep_until = keep_until.max(end);
+            keep_until = keep_until.max(info.end);
         }
         keep_until = keep_until.max(required.end);
     }
@@ -202,7 +217,7 @@ pub fn pack(
         bcj_saved,
     } = blocks::compress(codec, raw_slice, target, bcj, 1)?;
     let stub = target.stub(codec);
-    let c_len = stub.bytes.len() + payload.len();
+    let c_len = if library { 0 } else { stub.bytes.len() } + payload.len();
     // The compressed suffix starts on a page boundary. The load's initial
     // offset itself need not be aligned, notably in LLD output.
     let new_seg_filesz = keep_len + c_len.next_multiple_of(page_align);
@@ -215,30 +230,49 @@ pub fn pack(
     if delta < MIN_SAVING.max(page_align) {
         return Ok(None);
     }
-    let mut stub_bytes = stub.bytes.to_vec();
-    let cfg = StubConfig {
-        stub_size: stub_bytes.len() as u64,
-        payload_delta: (stub_bytes.len() - stub.cfg_offset) as i64,
-        payload_size: payload.len() as u64,
-        target_delta: -(stub.cfg_offset as i64),
-        target_raw_size: target_filesz as u64,
-        target_map_size: (map_end - target_vaddr) as u64,
-        entry_delta: e_entry.wrapping_sub(target_vaddr + stub.cfg_offset) as i64,
-        page_size: page_align as u64,
-        ..StubConfig::default()
-    };
-    let encoded = cfg.encode();
-    stub_bytes[stub.cfg_offset..stub.cfg_offset + encoded.len()].copy_from_slice(&encoded);
-
     let mut out = Vec::with_capacity(bytes.len() - delta);
     out.extend_from_slice(&bytes[..target_off]);
-    out.extend_from_slice(&stub_bytes);
+    if !library {
+        let cfg = StubConfig {
+            stub_size: stub.bytes.len() as u64,
+            payload_delta: (stub.bytes.len() - stub.cfg_offset) as i64,
+            payload_size: payload.len() as u64,
+            target_delta: -(stub.cfg_offset as i64),
+            target_raw_size: target_filesz as u64,
+            target_map_size: (map_end - target_vaddr) as u64,
+            entry_delta: e_entry.wrapping_sub(target_vaddr + stub.cfg_offset) as i64,
+            page_size: page_align as u64,
+            ..StubConfig::default()
+        };
+        let encoded = cfg.encode();
+        out.extend_from_slice(stub.bytes);
+        let start = target_off + stub.cfg_offset;
+        out[start..start + encoded.len()].copy_from_slice(&encoded);
+        put_u64(&mut out, 24, target_vaddr as u64);
+    }
     out.extend_from_slice(&payload);
     out.resize(seg_end - delta, 0);
     out.extend_from_slice(&bytes[seg_end..]);
 
-    // Update ELF header.
-    put_u64(&mut out, 24, target_vaddr as u64);
+    // Libraries keep e_entry zero. The ordinary linked DT_INIT function
+    // and its decoder are already resident in the file-backed prefix.
+    if let Some(info) = library_init {
+        let offset = if info.marker_offset >= seg_end {
+            info.marker_offset - delta
+        } else if info.marker_offset + 48 <= target_off {
+            info.marker_offset
+        } else {
+            return Ok(None);
+        };
+        put_u64(
+            &mut out,
+            offset + 16,
+            target_vaddr.wrapping_sub(info.marker_address) as u64,
+        );
+        put_u64(&mut out, offset + 24, target_filesz as u64);
+        put_u64(&mut out, offset + 32, payload.len() as u64);
+        put_u64(&mut out, offset + 40, (map_end - target_vaddr) as u64);
+    }
     if e_shoff >= seg_end {
         put_u64(&mut out, 40, (e_shoff - delta) as u64);
     }

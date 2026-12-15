@@ -266,16 +266,20 @@ fn main() {
     for arch in ["x86_64", "aarch64"] {
         for os in ["linux", "windows"] {
             let triple = format!("{arch}-unknown-{os}-gnu");
-            for unit in ["init", "shared", "zstd", "misa77"] {
-                if unit == "shared" && os == "windows" {
+            for unit in ["init", "shared", "library", "zstd", "misa77"] {
+                let shared = matches!(unit, "shared" | "library");
+                if shared && os == "windows" {
                     continue;
                 }
                 let file = out.join(format!("{arch}-{os}-{unit}.o"));
                 let mut extra = Vec::new();
-                if unit == "shared" {
+                if shared {
                     extra.push("-DPACKLD_SHARED");
                 }
-                let src = if unit == "shared" { "init" } else { unit };
+                if unit == "library" {
+                    extra.push("-DPACKLD_AOT_LIBRARY");
+                }
+                let src = if shared { "init" } else { unit };
                 compile_unit(
                     &tc,
                     &triple,

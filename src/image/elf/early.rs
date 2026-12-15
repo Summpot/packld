@@ -1,38 +1,56 @@
-//! The only preinitializer with a known call graph is our own. Both complete
+//! Only the linked packld initializers have a known call graph. Both complete
 //! input .text sections must remain native, including private decoder helpers.
 use super::{Codec, Phdr, Target, u64_le};
+use crate::pack::Runtime;
 use object::{
     LittleEndian as LE, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget,
     SectionFlags, SectionKind, elf::*, read::elf::ElfFile64,
 };
 
-pub(super) fn native_end(
+pub(super) struct Early {
+    pub end: usize,
+    pub marker_offset: usize,
+    pub marker_address: usize,
+}
+
+pub(super) fn inspect(
     bytes: &[u8],
     segment: Phdr,
     target: Target,
     codec: Codec,
-    preinit: usize,
-) -> Option<usize> {
+    initializer: usize,
+    library: bool,
+) -> Option<Early> {
     let file = ElfFile64::<LE>::parse(bytes).ok()?;
     let marker = file.section_by_name(".packld.early")?;
     let data = marker.data().ok()?;
-    if data.len() != 16 || file.section_by_name("packld_assets").is_none() {
-        return None;
-    }
+    let (kind, name) = if library {
+        if data.len() != 48 || data[16..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        (Runtime::NativeAotLibrary, "packld_aot_init")
+    } else {
+        // All prepared assets may belong to unreferenced archive members.
+        // The weak start and stop symbols then describe an empty stream.
+        if data.len() != 16 {
+            return None;
+        }
+        (Runtime::Executable, "initialize")
+    };
     let address = |i| {
         marker
             .address()
             .wrapping_add(i as u64)
             .wrapping_add(u64_le(data, i)) as usize
     };
-    if address(0) != preinit {
+    if address(0) != initializer {
         return None;
     }
     let mut end = segment.vaddr;
     for (unit, (name, address)) in target
-        .runtime(codec, false)
+        .runtime(codec, kind)
         .into_iter()
-        .zip([("initialize", preinit), ("packld_decode_v1", address(8))])
+        .zip([(name, initializer), ("packld_decode_v1", address(8))])
     {
         let input = ElfFile64::<LE>::parse(unit).ok()?;
         let text = input.section_by_name(".text")?;
@@ -63,10 +81,13 @@ pub(super) fn native_end(
                 continue;
             }
             let name = symbol.name().ok()?;
-            if matches!(
-                name,
-                "__start_packld_assets" | "__stop_packld_assets" | "packld_decode_v1"
-            ) {
+            // The library initializer calls the CRT only after restoring code.
+            if (library && name == "_init")
+                || matches!(
+                    name,
+                    "__start_packld_assets" | "__stop_packld_assets" | "packld_decode_v1"
+                )
+            {
                 continue;
             }
             let RelocationFlags::Elf { r_type } = relocation.flags() else {
@@ -102,5 +123,9 @@ pub(super) fn native_end(
             end = end.max(section.address().checked_add(section.size())? as usize);
         }
     }
-    Some(end)
+    Some(Early {
+        end,
+        marker_offset: marker.file_range()?.0.try_into().ok()?,
+        marker_address: marker.address().try_into().ok()?,
+    })
 }

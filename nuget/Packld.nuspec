@@ -8,7 +8,7 @@
     <readme>README.md</readme>
     <projectUrl>https://github.com/Summpot/packld</projectUrl>
     <repository type="git" url="https://github.com/Summpot/packld" />
-    <description>Compress .NET Native AOT executables during linking. Includes the packld driver for Windows and Linux on x64 and Arm64.</description>
+    <description>Compress .NET Native AOT executables and shared libraries during linking. Includes the packld driver for Windows and Linux on x64 and Arm64.</description>
     <tags>NativeAOT linker compression MSBuild packld</tags>
   </metadata>
   <files>

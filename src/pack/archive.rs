@@ -340,6 +340,7 @@ mod tests {
             data: Data::Auto,
             debug: DebugFormat::Auto,
             shared: false,
+            native_aot: false,
             gnu: false,
             input_index: 0,
             member_offset: 0,

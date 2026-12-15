@@ -21,6 +21,13 @@ pub enum Target {
     WindowsArm64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Runtime {
+    Executable,
+    Shared,
+    NativeAotLibrary,
+}
+
 impl Target {
     pub fn detect(bytes: &[u8]) -> Option<Self> {
         if bytes.starts_with(b"\x7fELF\x02\x01") && bytes.get(16..18)? == [1, 0] {
@@ -42,7 +49,7 @@ impl Target {
         matches!(self, Self::LinuxArm64 | Self::WindowsArm64)
     }
 
-    pub fn runtime(self, codec: Codec, shared: bool) -> [&'static [u8]; 2] {
+    pub fn runtime(self, codec: Codec, runtime: Runtime) -> [&'static [u8]; 2] {
         let (init, zstd, misa77) = match self {
             Self::WindowsX64 => (
                 X86_64_WINDOWS_INIT,
@@ -55,19 +62,19 @@ impl Target {
                 AARCH64_WINDOWS_MISA77,
             ),
             Self::LinuxX64 => (
-                if shared {
-                    X86_64_LINUX_SHARED
-                } else {
-                    X86_64_LINUX_INIT
+                match runtime {
+                    Runtime::Executable => X86_64_LINUX_INIT,
+                    Runtime::Shared => X86_64_LINUX_SHARED,
+                    Runtime::NativeAotLibrary => X86_64_LINUX_LIBRARY,
                 },
                 X86_64_LINUX_ZSTD,
                 X86_64_LINUX_MISA77,
             ),
             Self::LinuxArm64 => (
-                if shared {
-                    AARCH64_LINUX_SHARED
-                } else {
-                    AARCH64_LINUX_INIT
+                match runtime {
+                    Runtime::Executable => AARCH64_LINUX_INIT,
+                    Runtime::Shared => AARCH64_LINUX_SHARED,
+                    Runtime::NativeAotLibrary => AARCH64_LINUX_LIBRARY,
                 },
                 AARCH64_LINUX_ZSTD,
                 AARCH64_LINUX_MISA77,
@@ -140,6 +147,7 @@ pub struct Policy {
     pub data: Data,
     pub debug: DebugFormat,
     pub shared: bool,
+    pub native_aot: bool,
     pub gnu: bool,
     pub input_index: usize,
     pub member_offset: usize,

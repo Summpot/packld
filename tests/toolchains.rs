@@ -685,6 +685,30 @@ fn only_packlds_own_preinitializer_allows_a_compressed_code_tail() {
             run(&mut program(root.join("both"), root));
         }
     }
+
+    // An unreferenced archive member contributes to the pre-link budget
+    // without contributing any records to the final image.
+    run(program("ar", root).args(["rcs", "unused.a", "table.o"]));
+    fs::write(root.join("empty.c"), "int main(void) { return 0; }\n").unwrap();
+    run(program("clang", root).args(["-c", "empty.c", "-o", "empty.o"]));
+    let log = run(program(PACKLD, root).env("PACKLD_TRACE", "1").args([
+        "-pie",
+        "-Wl,-s,-z,separate-code",
+        "space.o",
+        "empty.o",
+        "unused.a",
+        "-o",
+        "empty",
+    ]));
+    let trace = String::from_utf8_lossy(&log.stderr);
+    assert!(
+        trace.contains("assets=1 ") && trace.contains("code_raw="),
+        "{trace}"
+    );
+    let bytes = fs::read(root.join("empty")).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    assert!(file.section_by_name("packld_assets").is_none());
+    run(&mut program(root.join("empty"), root));
 }
 
 #[cfg(target_os = "linux")]

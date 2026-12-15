@@ -142,15 +142,25 @@ fn encode(
                 let Some(sym) = syms.symbols().get(r.r_sym(LE, false) as usize) else {
                     return Ok(None);
                 };
+                // Native AOT's dehydrated tables refer to Rhp functions in
+                // the static runtime. The native link resolves the PC-relative
+                // slots locally, including under the SDK's export script.
+                let aot_helper = policy.native_aot
+                    && field == Field::Relative32
+                    && sym.st_shndx.get(LE) == SHN_UNDEF
+                    && sym.st_bind() == STB_GLOBAL
+                    && syms.symbol_name(LE, sym)?.starts_with(b"Rhp");
                 if !matches!(
                     sym.st_type(),
                     STT_NOTYPE | STT_OBJECT | STT_FUNC | STT_SECTION
                 ) || !matches!(sym.st_bind(), STB_LOCAL | STB_GLOBAL)
                     || sym.st_shndx.get(LE) >= SHN_LORESERVE
                     || (sym.st_shndx.get(LE) == SHN_UNDEF
+                        && !aot_helper
                         && (sym.st_bind() == STB_LOCAL || field != Field::Address))
                     || (field != Field::Address
                         && policy.shared
+                        && !aot_helper
                         && sym.st_bind() != STB_LOCAL
                         && sym.st_visibility() != STV_HIDDEN)
                 {

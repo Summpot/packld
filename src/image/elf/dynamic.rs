@@ -39,6 +39,7 @@ fn at<'a>(bytes: &'a [u8], loads: &[Phdr], address: usize, size: usize) -> Optio
 #[derive(Default)]
 pub(super) struct Required {
     pub end: usize,
+    pub init: Option<usize>,
     pub preinit: Option<usize>,
 }
 
@@ -111,6 +112,7 @@ pub(super) fn scan(
                 terminated = true;
                 break;
             }
+            DT_INIT => required.init = Some(value),
             DT_PREINIT_ARRAY => preinit = value,
             DT_PREINIT_ARRAYSZ => preinit_size = value,
             DT_RELA => rela.address = value,

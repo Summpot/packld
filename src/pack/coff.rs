@@ -283,12 +283,16 @@ fn rewrite<H: EditableHeader>(
             let target_symbol = symbols.symbol(object::SymbolIndex(
                 fixup.symbol_table_index.get(LE) as usize,
             ))?;
+            // The Native AOT runtime supplies Rhp helpers through its static
+            // libraries. MSVC resolves these REL32 slots in the same image.
             let external = !policy.gnu
-                && field != Field::Relative32
                 && target_symbol.section_number() == 0
                 && target_symbol.storage_class() == IMAGE_SYM_CLASS_EXTERNAL
                 && target_symbol.value() == 0
-                && target_symbol.number_of_aux_symbols() == 0;
+                && target_symbol.number_of_aux_symbols() == 0
+                && (field != Field::Relative32
+                    || (policy.native_aot
+                        && target_symbol.name(symbols.strings())?.starts_with(b"Rhp")));
             if target_symbol.section_number() <= 0 && !external {
                 break;
             }
@@ -583,6 +587,7 @@ mod tests {
             data: Data::Auto,
             debug: DebugFormat::Off,
             shared: false,
+            native_aot: false,
             gnu: true,
             input_index: 3,
             member_offset: 0,
