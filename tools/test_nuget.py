@@ -120,9 +120,10 @@ public static class Program
     if musl:
         # A glibc runner's ICU is unavailable to a musl process.
         env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"
-    # The SDK selects the Zig toolset from the singular RuntimeIdentifier
-    # during restore, just as it does for an implicit dotnet publish -r.
-    check(["dotnet", "restore", f"-p:RuntimeIdentifier={rid}", "--disable-build-servers",
+    # AotAnywhere selects Zig from RuntimeIdentifier during restore. The
+    # standalone .NET 8 SDK needs restore -r to fetch the runtime pack.
+    target = [f"-p:RuntimeIdentifier={rid}"] if anywhere else ["-r", rid]
+    check(["dotnet", "restore", *target, "--disable-build-servers",
            "--configfile", "NuGet.Config"], root, env)
     name = f"Packld.{VERSION}.nupkg"
     restored = cache / "packld" / VERSION / name.lower()
