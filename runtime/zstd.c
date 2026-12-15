@@ -1,6 +1,6 @@
 // The one-shot decoder uses a static workspace, never a process allocator.
 #include "early.h"
-#ifdef PACKLD_FORCE_GOT
+#ifdef PACKLD_LOCAL_MEMOPS
 // Route Zstd's explicit builtins through the same early-call helpers.
 #include "common/zstd_deps.h"
 #undef ZSTD_memcpy

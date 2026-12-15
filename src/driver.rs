@@ -13,78 +13,16 @@ use std::{
     fs,
     io::{self, BufWriter, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::ExitStatus,
     sync::OnceLock,
     time::Instant,
 };
 use tempfile::TempDir;
 
+mod aot;
+mod backend;
 #[cfg(windows)]
 mod msvc;
-
-fn program_in_path(exe: &str) -> bool {
-    env::var_os("PATH")
-        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(exe).is_file()))
-}
-
-fn backend(plan: &Plan, config: &Config, bitcode: bool) -> Command {
-    if plan.flavor == Flavor::Msvc {
-        let arch = if plan.arm { "aarch64" } else { "x86_64" };
-        let tool = find_msvc_tools::find_tool(arch, "link.exe");
-        if config.real.is_none()
-            && !bitcode
-            && let Some(msvc) = &tool
-        {
-            return msvc.to_command();
-        }
-        let mut cmd = Command::new(
-            config
-                .real
-                .as_deref()
-                .unwrap_or_else(|| OsStr::new("lld-link")),
-        );
-        if let Some(msvc) = tool {
-            for (key, value) in msvc.env() {
-                if config.real.is_some() && key == "LIB" && env::var_os("LIB").is_some() {
-                    continue;
-                }
-                cmd.env(key, value);
-            }
-        }
-        return cmd;
-    }
-    if let Some(real) = &config.real {
-        if cfg!(windows) && real == "ld.lld" {
-            return Command::new("ld.lld.exe");
-        }
-        return Command::new(real);
-    }
-    match plan.flavor {
-        Flavor::Ld if plan.mingw || bitcode => {
-            Command::new(format!("ld.lld{}", env::consts::EXE_SUFFIX))
-        }
-        Flavor::Ld => Command::new("ld"),
-        Flavor::Cc if plan.mingw => {
-            let arch = if plan.arm { "aarch64" } else { "x86_64" };
-            let gcc = format!("{arch}-w64-mingw32-gcc{}", env::consts::EXE_SUFFIX);
-            if program_in_path(&gcc) {
-                Command::new(gcc)
-            } else if program_in_path(&format!("gcc{}", env::consts::EXE_SUFFIX)) {
-                Command::new("gcc")
-            } else {
-                let mut cmd = Command::new("clang");
-                cmd.arg(format!("--target={arch}-w64-windows-gnu"));
-                cmd
-            }
-        }
-        Flavor::Cc if bitcode => {
-            let mut cmd = Command::new("clang");
-            cmd.arg("-fuse-ld=lld");
-            cmd
-        }
-        _ => Command::new("cc"),
-    }
-}
 
 fn linker_arg(flavor: Flavor, option: &str) -> OsString {
     if flavor == Flavor::Cc {
@@ -94,26 +32,21 @@ fn linker_arg(flavor: Flavor, option: &str) -> OsString {
     }
 }
 
-fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats) {
-    let has = |option: &str| {
-        args.iter()
-            .filter_map(|s| s.to_str())
-            .filter_map(|s| s.strip_prefix(['/', '-']))
-            .any(|s| {
-                s.split(':')
-                    .next()
-                    .is_some_and(|key| key.eq_ignore_ascii_case(option))
-            })
-    };
+fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats, zig: bool) {
     let mut extra = Vec::new();
     for name in &stats.keep {
-        extra.push(linker_arg(plan.flavor, &format!("--undefined={name}")));
+        if zig {
+            extra.push(linker_arg(plan.flavor, &format!("-u,{name}")));
+        } else {
+            extra.push(linker_arg(plan.flavor, &format!("--undefined={name}")));
+        }
     }
     // AArch64 BFD can place read-only data after .text in a combined
     // executable load. The preinitializer needs that data before startup.
     if plan.policy.native_aot
         && plan.arm
         && !plan.mingw
+        && !zig
         && plan.flavor == Flavor::Cc
         && config.code != Code::Off
         && !args.iter().filter_map(|s| s.to_str()).any(|s| {
@@ -127,7 +60,18 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
     {
         extra.push(linker_arg(plan.flavor, "-z,separate-code"));
     }
-    if plan.mingw && plan.policy.shared && stats.assets > 0 {
+    if plan.mingw && plan.policy.shared && zig {
+        // cargo-zigbuild discards rustc's -Wl,.../list.def. Zig accepts
+        // the file as a positional input and honors the exact export list.
+        for arg in args.iter_mut() {
+            if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix("-Wl,"))
+                && Path::new(path).file_name() == Some(OsStr::new("list.def"))
+                && Path::new(path).is_file()
+            {
+                *arg = path.into();
+            }
+        }
+    } else if plan.mingw && plan.policy.shared && stats.assets > 0 {
         let mut hidden = vec!["packld_decode_v1"];
         if matches!(plan.policy.codec, Codec::Zstd(_)) {
             hidden.extend(
@@ -146,6 +90,16 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
     }
     if config.deterministic {
         if plan.flavor == Flavor::Msvc {
+            let has = |option: &str| {
+                args.iter()
+                    .filter_map(|s| s.to_str())
+                    .filter_map(|s| s.strip_prefix(['/', '-']))
+                    .any(|s| {
+                        s.split(':')
+                            .next()
+                            .is_some_and(|key| key.eq_ignore_ascii_case(option))
+                    })
+            };
             if !has("brepro") && !has("brepro-") && !has("timestamp") {
                 extra.push(OsString::from("/Brepro"));
             }
@@ -156,6 +110,7 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
                 extra.push(OsString::from("/PDBALTPATH:%_PDB%"));
             }
         } else if plan.mingw
+            && !zig
             && !args
                 .iter()
                 .any(|a| a.to_string_lossy().contains("insert-timestamp"))
@@ -456,15 +411,32 @@ fn runtime(
     Ok(out)
 }
 
-pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
+pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     let start = Instant::now();
-    let config = Config::read()?;
+    let mut config = Config::read()?;
     ensure!(
         env::var_os("_PACKLD_ACTIVE").is_none(),
         "recursive linker invocation. Set PACKLD_REAL_LINKER to a native linker or driver"
     );
+    let aot_zig = match aot::invocation(&argv0, &mut original)? {
+        aot::Invocation::Default => None,
+        aot::Invocation::Forward(mut cmd) => {
+            return cmd
+                .env("_PACKLD_ACTIVE", "1")
+                .status()
+                .context("running AotAnywhere's Zig driver");
+        }
+        aot::Invocation::Link(cmd, flavor) => {
+            config.flavor = Some(flavor);
+            Some(cmd)
+        }
+    };
     let guess = args::infer(&argv0, &original, &config);
-    let mut args = if config.disabled {
+    let mut args = if config.disabled
+        && !original.iter().any(|arg| {
+            arg.to_str()
+                .is_some_and(|s| s.starts_with('@') && s.ends_with("linker-arguments"))
+        }) {
         original.clone()
     } else {
         response::expand(&original, guess == Flavor::Msvc)?
@@ -473,7 +445,10 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
     if flavor == Flavor::Cc && !config.disabled {
         args = args::expand_linker_lists(args);
     }
-    let mut plan = Plan::parse(&args, flavor, &config);
+    let mut plan = Plan::parse_link(&args, flavor, &config, aot_zig.is_some());
+    let rust_linker = backend::rust_linker(&mut plan, &config, &mut args);
+    let converted = plan.flavor != flavor;
+    let flavor = plan.flavor;
     let mut stats = Stats::default();
     let mut bitcode = false;
     let staging = Staging {
@@ -524,11 +499,20 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
                 && config.code != Code::Off
                 && detected.is_some()
             {
-                pack::Runtime::NativeAotLibrary
+                if aot_zig.is_some() {
+                    pack::Runtime::ZigAotLibrary
+                } else {
+                    pack::Runtime::NativeAotLibrary
+                }
             } else {
                 pack::Runtime::Shared
             };
-            if stats.assets > 0 || kind == pack::Runtime::NativeAotLibrary {
+            if stats.assets > 0
+                || matches!(
+                    kind,
+                    pack::Runtime::NativeAotLibrary | pack::Runtime::ZigAotLibrary
+                )
+            {
                 let target = stats
                     .target
                     .or(detected)
@@ -542,10 +526,6 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
                 let index = plan.inputs[0].index + usize::from(flavor == Flavor::Msvc);
                 args.splice(index..index, runtime(dir, &plan, target, kind)?);
             }
-        }
-        options(&mut args, &config, &plan, &stats);
-        if config.deterministic && flavor == Flavor::Msvc {
-            pdb = DebugDatabase::prepare(&mut args, &plan)?;
         }
     } else {
         if config.disabled && !plan.query {
@@ -567,9 +547,26 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
                 }
             }
         }
-        args = original;
+        if !converted {
+            args = original;
+        }
     }
-    let mut cmd = backend(&plan, &config, bitcode);
+    let zig_cc = aot_zig.is_some() && flavor == Flavor::Cc;
+    let mut cmd = aot_zig
+        .or(rust_linker)
+        .unwrap_or_else(|| backend::command(&plan, &config, bitcode, &mut args));
+    let zigbuild = backend::is_zig(&cmd);
+    if !config.disabled && !plan.query {
+        let zig = zig_cc || zigbuild;
+        options(&mut args, &config, &plan, &stats, zig);
+        // Zig rejects --no-insert-timestamp but honors SOURCE_DATE_EPOCH.
+        if zig && plan.mingw && config.deterministic && env::var_os("SOURCE_DATE_EPOCH").is_none() {
+            cmd.env("SOURCE_DATE_EPOCH", "0");
+        }
+        if config.deterministic && flavor == Flavor::Msvc {
+            pdb = DebugDatabase::prepare(&mut args, &plan)?;
+        }
+    }
     let generic_lld = cmd
         .get_program()
         .to_str()
@@ -591,11 +588,12 @@ pub fn run(argv0: OsString, original: Vec<OsString>) -> Result<ExitStatus> {
         });
     }
     cmd.env("_PACKLD_ACTIVE", "1");
-    if response::needs_file(&args) {
+    if response::needs_file(&args, zigbuild) {
         response::attach(
             &mut cmd,
             &args,
             plan.flavor == Flavor::Msvc,
+            zigbuild,
             staging.path()?,
         )?;
     } else {

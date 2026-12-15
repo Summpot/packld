@@ -1,15 +1,22 @@
-// Native AOT shared objects have no process entry point. The linker calls
-// this initializer before the usual CRT _init and the .init_array callbacks.
+// Native AOT shared objects restore code before any application constructors.
 #include "icache.h"
 #include "bcj.c"
 
 extern void *malloc(size_t);
 extern void free(void *);
+#ifdef PACKLD_AOT_ZIG
+// Zig omits the CRT _init and rejects -Wl,-init. Use the first init_array
+// slot, which also works on musl targets that ignore DT_INIT.
+#define PACKLD_LIBRARY_MARKER ".packld.early.zig"
+extern void *mmap(void *, size_t, int, int, int, int64_t);
+#else
+#define PACKLD_LIBRARY_MARKER ".packld.early"
 extern void _init(void) __attribute__((visibility("hidden")));
+#endif
 
 // The first two words identify the linked input sections after stripping.
 // An uncompressed link leaves all four size and location words zero.
-__asm__(".pushsection .packld.early,\"aR\",%progbits\n"
+__asm__(".pushsection " PACKLD_LIBRARY_MARKER ",\"aR\",%progbits\n"
         ".balign 8\n"
         ".hidden packld_library_info\n"
         "packld_library_info:\n"
@@ -31,11 +38,25 @@ void packld_aot_init(void) {
         byte *copy = PACKLD_IMPORT(malloc)(stored);
         if (!copy) __builtin_trap();
         PACKLD_COPY(copy, text, stored);
+#ifdef PACKLD_AOT_ZIG
+        // musl can map the entire read-only load from the file. Its tail
+        // may extend beyond EOF after stripping. The image pass reserves
+        // whole, unshared pages for this range, so give them fresh backing.
+        enum { MAP_PRIVATE = 2, MAP_FIXED = 16, MAP_ANONYMOUS = 32 };
+        if (PACKLD_IMPORT(mmap)(text, mapped, 3 /* READ | WRITE */,
+                                MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) != text)
+            __builtin_trap();
+#else
         if (PACKLD_IMPORT(mprotect)(text, mapped, 3 /* READ | WRITE */)) __builtin_trap();
+#endif
         decode_blocks(text, raw, copy, stored, pk_unbcj);
         pk_flush_icache((uintptr_t)text, raw);
         if (PACKLD_IMPORT(mprotect)(text, mapped, 5 /* READ | EXEC */)) __builtin_trap();
         PACKLD_IMPORT(free)(copy);
     }
+#ifdef PACKLD_AOT_ZIG
+    initialize();
+#else
     _init();
+#endif
 }

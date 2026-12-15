@@ -1,29 +1,71 @@
 <Project TreatAsLocalProperty="CppLinker;StripSymbols">
   <PropertyGroup>
     <UsePackld Condition="'$(UsePackld)' == ''">true</UsePackld>
+    <!-- AotAnywhere's explicit UPX opt-in owns the published binary. -->
+    <_PackldEnabled Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true'
+                               and '$(NativeLib)' != 'Static' and '$(AotAnywhereUpxCompress)' != 'true'">true</_PackldEnabled>
+    <_PackldHost>$(NETCoreSdkPortableRuntimeIdentifier.Replace('linux-musl-', 'linux-'))</_PackldHost>
+    <_PackldTools>$(MSBuildThisFileDirectory)../tools/</_PackldTools>
+    <_PackldExe>$(_PackldTools)$(_PackldHost)/packld</_PackldExe>
+    <_PackldExe Condition="'$(OS)' == 'Windows_NT'">$(_PackldExe).exe</_PackldExe>
+    <_PackldTargetSupported>$([System.Text.RegularExpressions.Regex]::IsMatch('$(RuntimeIdentifier)', '^(win|linux|linux-musl)-(x64|arm64)$'))</_PackldTargetSupported>
   </PropertyGroup>
 
   <!-- LinkNative's incremental inputs do not include the choice of linker. -->
-  <PropertyGroup Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true'
+  <PropertyGroup Condition="'$(_PackldEnabled)' == 'true'
+                            and '$(_PackldTargetSupported)' == 'true' and Exists('$(_PackldExe)')
                             and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(OutputType)' == 'Library')
-                            and '$(NativeLib)' != 'Static' and '$(NativeOutputPath)' == ''">
+                            and '$(NativeOutputPath)' == ''">
     <NativeOutputPath>$(OutputPath)native/packld/</NativeOutputPath>
   </PropertyGroup>
 
+  <!-- AotAnywhere invokes Zig directly and satisfies LinkNative's outputs.
+       Its dependencies have already resolved the real Zig executable here.
+       Keep that choice local to this project's native intermediate directory. -->
+  <Target Name="PackldSelectAotAnywhereZig"
+          BeforeTargets="AotAnywhereDirectLinkNative;AotAnywhereDirectLinkWindows"
+          Condition="'$(_PackldEnabled)' == 'true' and '$(_PackldTargetSupported)' == 'true' and Exists('$(_PackldExe)')
+                     and ('$(_AotAnywhereDirectLinkActive)' == 'true' or '$(_AotAnywhereWinDirectLinkActive)' == 'true')">
+    <Error Condition="'$(_AotAnywhereZigExe)' == ''" Text="AotAnywhere did not resolve its Zig driver. Set UsePackld=false to use AotAnywhere directly." />
+    <PropertyGroup>
+      <_PackldSdkZig>$(_AotAnywhereZigExe)</_PackldSdkZig>
+      <_PackldZigDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(NativeIntermediateOutputPath)', 'packld'))</_PackldZigDir>
+      <_PackldZigDriver>$(_PackldZigDir)packld-zig</_PackldZigDriver>
+      <_PackldZigDriver Condition="'$(OS)' == 'Windows_NT'">$(_PackldZigDriver).exe</_PackldZigDriver>
+    </PropertyGroup>
+    <Copy SourceFiles="$(_PackldExe)" DestinationFiles="$(_PackldZigDriver)" SkipUnchangedFiles="true" />
+    <WriteLinesToFile File="$(_PackldZigDir)zig.path" Lines="$([MSBuild]::Escape('$(_PackldSdkZig)'))"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec Condition="'$(OS)' != 'Windows_NT'" Command="chmod u+x &quot;$(_PackldZigDriver)&quot;" />
+    <ItemGroup>
+      <FileWrites Include="$(_PackldZigDriver);$(_PackldZigDir)zig.path" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_AotAnywhereZigExe>$(_PackldZigDriver)</_AotAnywhereZigExe>
+    </PropertyGroup>
+  </Target>
+
+  <!-- MSBuild runs AfterTargets even for the inactive Linux link on Windows
+       targets. Restore Zig once both direct links have been considered. -->
+  <Target Name="PackldRestoreAotAnywhereZig" AfterTargets="LinkNative" Condition="'$(_PackldSdkZig)' != ''">
+    <PropertyGroup>
+      <_AotAnywhereZigExe>$(_PackldSdkZig)</_AotAnywhereZigExe>
+      <_PackldSdkZig />
+    </PropertyGroup>
+  </Target>
+
   <Target Name="PackldSelectLinker" BeforeTargets="LinkNative"
-          Condition="'$(UsePackld)' == 'true' and '$(PublishAot)' == 'true'
+          Condition="'$(_PackldEnabled)' == 'true'
+                     and '$(_AotAnywhereDirectLinkActive)' != 'true' and '$(_AotAnywhereWinDirectLinkActive)' != 'true'
+                     and '$(_AotAnywhereMacDirectLinkActive)' != 'true'
                      and ('$(IsNativeExecutable)' == 'true' or '$(NativeLib)' == 'Shared')">
     <PropertyGroup>
-      <_PackldHost>$(NETCoreSdkPortableRuntimeIdentifier.Replace('linux-musl-', 'linux-'))</_PackldHost>
-      <_PackldTools>$(MSBuildThisFileDirectory)../tools/</_PackldTools>
-      <_PackldExe>$(_PackldTools)$(_PackldHost)/packld</_PackldExe>
-      <_PackldExe Condition="'$(OS)' == 'Windows_NT'">$(_PackldExe).exe</_PackldExe>
       <_PackldSdkLinker>$(CppLinker)</_PackldSdkLinker>
       <_PackldStripSymbols>$(StripSymbols)</_PackldStripSymbols>
     </PropertyGroup>
     <Error Condition="!Exists('$(_PackldExe)')"
            Text="Packld supports Windows and Linux x64 and arm64 build hosts. No driver for $(_PackldHost). Set UsePackld=false to use the SDK linker." />
-    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RuntimeIdentifier)', '^(win|linux|linux-musl)-(x64|arm64)$'))"
+    <Error Condition="'$(_PackldTargetSupported)' != 'true'"
            Text="Packld does not support target $(RuntimeIdentifier). Set UsePackld=false for this target." />
 
     <!-- NuGet caches may be read-only and may not retain Unix execute permissions. -->

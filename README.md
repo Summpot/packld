@@ -34,34 +34,72 @@ dotnet publish -c Release -r linux-x64
 
 Use the command for your platform. Packld runs by default for Native AOT executables and shared libraries (`NativeLib=Shared`). Static libraries and managed builds are unaffected. Pass `-p:UsePackld=false` for a native baseline. On Linux the SDK's compiler driver links the image and the package runs the requested symbol processing before code compression. This preserves the separate `.dbg` file and its debug link. Avoid running `strip` or `objcopy` on the compressed image. See the [package guide](nuget/README.md) for details.
 
-## Cargo and C/C++ usage
+### AotAnywhere cross-publishing
 
-Add the target entries to `.cargo/config.toml`:
+In a project using [StuDev.AotAnywhere](https://github.com/StuDevLabs/AotAnywhere), add the Packld package and keep the existing publish command. Packld uses the Zig toolset selected by the upstream SDK. For example, a Windows x64 host can publish a Linux arm64 application with `dotnet publish -c Release -r linux-arm64`.
 
-```toml
-[target.x86_64-unknown-linux-gnu]
-linker = "packld"
-
-[target.aarch64-unknown-linux-gnu]
-linker = "packld"
-
-[target.x86_64-pc-windows-msvc]
-linker = "packld"
-
-[target.aarch64-pc-windows-msvc]
-linker = "packld"
-
-[target.x86_64-pc-windows-gnu]
-linker = "packld"
-
-[target.x86_64-pc-windows-gnullvm]
-linker = "packld"
-
-[target.aarch64-pc-windows-gnullvm]
-linker = "packld"
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <Sdk Name="StuDev.AotAnywhere" Version="1.2.1" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PublishAot>true</PublishAot>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Packld" Version="0.1.5" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
 ```
 
-Run `cargo build --release`, `cargo run`, and `cargo test --workspace` as normal. For C/C++, pass `-fuse-ld=packld` (or `PACKLD_FLAVOR=ld PACKLD_REAL_LINKER=ld.lld clang++ -fuse-ld="$(command -v packld)" ...` on Linux).
+Windows and Linux x64 and arm64 hosts can pack AotAnywhere's `linux-*`, `linux-musl-*` and `win-*` targets on x64 and arm64. Other direct links, including macOS targets, stay with AotAnywhere. AotAnywhere handles stripping and debug sidecars. Its explicit `AotAnywhereUpxCompress=true` setting takes precedence over Packld. See the [package guide](nuget/README.md#aotanywhere) for restore and linker details.
+
+## Cargo and C/C++ usage
+
+Put the **build host** version of packld on `PATH`. One driver handles Linux and Windows targets on x86-64 and ARM64. To try it without changing your project, pass the [Cargo configuration](cargo-packld.toml) from the release archive to either command.
+
+```sh
+cargo build --release --config /path/to/cargo-packld.toml
+cargo zigbuild --release --config /path/to/cargo-packld.toml --target aarch64-unknown-linux-gnu
+```
+
+For regular use, merge the output of `packld --packld-cargo-config` into your project's `.cargo/config.toml`. To enable just one target, use this entry instead.
+
+```toml
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-Clinker=packld"]
+```
+
+Ordinary Cargo builds also accept `linker = "packld"`. For [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), use the `rustflags` form above. It selects packld after cargo-zigbuild sets Cargo's linker environment variable. packld then calls the generated Zig driver for that target, preserving the selected glibc version and CPU settings. If you already set `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`, include `-Clinker=packld` in those flags or set the target's linker environment variable, for example `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=packld`.
+
+### Cross-compiling Rust applications
+
+Install the Rust standard library for each destination. With the full `cargo-packld.toml` configuration in your project, choose the command that matches your toolchain.
+
+```sh
+rustup target add aarch64-unknown-linux-gnu aarch64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-gnu
+cargo build --release --target aarch64-unknown-linux-musl
+cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28
+cargo zigbuild --release --target aarch64-unknown-linux-musl
+```
+
+| Rust destination | Toolchain used for the final link |
+| --- | --- |
+| Linux GNU | Native `cc` or a cross compiler such as `aarch64-linux-gnu-gcc` with its target libraries |
+| Linux musl | A target musl compiler, Clang with LLD, or Rust's bundled `rust-lld` for self-contained static executables |
+| Windows GNU and GNU LLVM | MinGW-w64 or LLVM-MinGW for the target architecture |
+| Windows MSVC | MSVC or `lld-link` with the target MSVC runtime and Windows SDK libraries |
+
+Zig and cargo-zigbuild can supply the Linux and MinGW toolchains. For an ordinary cross build without a matching compiler, packld can also call an installed `cargo-zigbuild` for the final link. Use `cargo zigbuild` when dependencies need Zig to compile C or C++ or when specifying a glibc version. Rust's self-contained musl executables keep data compression with their standard startup objects. Custom entry points and bare `-nostartfiles` still disable it.
+
+For pure Rust static musl executables, the default `cargo build` configuration can use the Rust toolchain alone. With no matching cross compiler or Clang/LLD pair, packld can pass rustc's standard self-contained link directly to `rust-lld`. In this mode, `PACKLD_DEBUG=auto` leaves DWARF uncompressed because some bundled linkers omit zlib. Custom compiler flags or native dependencies may require the target C toolchain.
+
+To select an executable explicitly, use `CC_aarch64_unknown_linux_gnu` (or `CC_aarch64-unknown-linux-gnu`) for a single target. The generated Zig linker takes priority during `cargo zigbuild`. `PACKLD_REAL_LINKER` overrides automatic selection for every invocation. Set `PACKLD_TRACE=1` and force a fresh link to check the chosen `backend`, compressed `assets` and optional `code_saved` diagnostics.
+
+### C and C++
+
+Pass `-fuse-ld=packld` (or `PACKLD_FLAVOR=ld PACKLD_REAL_LINKER=ld.lld clang++ -fuse-ld="$(command -v packld)" ...` on Linux).
 
 On Windows, packld filters the routine `link.exe` message about creating a matching `.lib` and `.exp` pair. Both files are still generated. MSVC warnings and errors remain visible. For non-UTF-8 diagnostics on standard output, packld tries the system OEM code page and forwards the original bytes if decoding fails. The console code page stays unchanged.
 
@@ -109,7 +147,7 @@ Identical code folding follows the native linker's settings. packld does not cha
 
 The ELF loader can run preinitializers before reaching the entry point. Data and code compression can run together when the sole dynamic preinitializer is packld's own. The driver uses the two link-time address differences in `.packld.early` to locate the initializer and decoder even in stripped executables, and keeps both input code sections native. Additional callbacks, unresolved code boundaries, defined dynamic IFUNCs, `IRELATIVE` relocations or unrecognized dynamic relocation formats disable image compression. Pre-link data and DWARF compression remain available.
 
-Shared library code compression requires the Native AOT SDK's library startup objects. On Windows the DLL uses the single-threaded PE startup path. On Linux the library retains a zero entry point. A linked `DT_INIT` function restores code before calling the CRT initializer and before the loader runs the constructor array. Libraries with a custom initializer or an unrecognized startup layout keep their native code.
+Shared library code compression requires the Native AOT SDK's library startup objects. On Windows the DLL uses the single-threaded PE startup path. On Linux the library retains a zero entry point. A linked `DT_INIT` function restores code before calling the CRT initializer. For AotAnywhere's Zig links without `DT_INIT`, packld verifies that its initializer is the first entry of `DT_INIT_ARRAY`. Libraries with a custom initializer or an unrecognized startup layout keep their native code.
 
 packld keeps the native image if it cannot save at least 4 KiB after stub and alignment costs. PE images with Control Flow Guard (`GUARD_CF`), Authenticode signatures, CLR/.NET headers or overlays also keep their native code.
 
@@ -144,7 +182,7 @@ Zstd now defaults to level 9. For faster links at the previous level, set `PACKL
 | `PACKLD_DATA` | `auto` | `auto`, `marked`, or `off` for pre-link data compression |
 | `PACKLD_MIN_BYTES` | Unset | Use the automatic 128 KiB budget, or set a per-section minimum of at least 4096 bytes |
 | `PACKLD_DEBUG` | `auto` | `auto`, `zlib`, `zstd`, or `off` for ELF DWARF compression |
-| `PACKLD_DETERMINISTIC` | `1` | Reproducible PE timestamps, non-incremental linking, and stable PDB staging |
+| `PACKLD_DETERMINISTIC` | `1` | Reproducible PE timestamps, non-incremental linking, and stable PDB staging. Zig MinGW links use the existing `SOURCE_DATE_EPOCH` or zero. |
 | `PACKLD_TRACE` | `0` | Print pre-link and image compression diagnostics to stderr |
 | `PACKLD_DISABLE` | `0` | Bypass all transformations |
 | `PACKLD_CLANG` | `clang` | Clang executable used when building packld from source |

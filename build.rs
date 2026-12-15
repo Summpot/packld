@@ -266,8 +266,8 @@ fn main() {
     for arch in ["x86_64", "aarch64"] {
         for os in ["linux", "windows"] {
             let triple = format!("{arch}-unknown-{os}-gnu");
-            for unit in ["init", "shared", "library", "zstd", "misa77"] {
-                let shared = matches!(unit, "shared" | "library");
+            for unit in ["init", "shared", "library", "zig_library", "zstd", "misa77"] {
+                let shared = matches!(unit, "shared" | "library" | "zig_library");
                 if shared && os == "windows" {
                     continue;
                 }
@@ -276,8 +276,11 @@ fn main() {
                 if shared {
                     extra.push("-DPACKLD_SHARED");
                 }
-                if unit == "library" {
+                if matches!(unit, "library" | "zig_library") {
                     extra.push("-DPACKLD_AOT_LIBRARY");
+                }
+                if unit == "zig_library" {
+                    extra.push("-DPACKLD_AOT_ZIG");
                 }
                 let src = if shared { "init" } else { unit };
                 compile_unit(

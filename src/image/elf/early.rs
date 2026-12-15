@@ -19,23 +19,28 @@ pub(super) fn inspect(
     target: Target,
     codec: Codec,
     initializer: usize,
-    library: bool,
+    kind: Runtime,
 ) -> Option<Early> {
     let file = ElfFile64::<LE>::parse(bytes).ok()?;
-    let marker = file.section_by_name(".packld.early")?;
+    let library = matches!(kind, Runtime::NativeAotLibrary | Runtime::ZigAotLibrary);
+    let marker = file.section_by_name(if kind == Runtime::ZigAotLibrary {
+        ".packld.early.zig"
+    } else {
+        ".packld.early"
+    })?;
     let data = marker.data().ok()?;
-    let (kind, name) = if library {
+    let name = if library {
         if data.len() != 48 || data[16..].iter().any(|&b| b != 0) {
             return None;
         }
-        (Runtime::NativeAotLibrary, "packld_aot_init")
+        "packld_aot_init"
     } else {
         // All prepared assets may belong to unreferenced archive members.
         // The weak start and stop symbols then describe an empty stream.
         if data.len() != 16 {
             return None;
         }
-        (Runtime::Executable, "initialize")
+        "initialize"
     };
     let address = |i| {
         marker

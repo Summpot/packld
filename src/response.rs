@@ -83,6 +83,9 @@ fn read(path: &Path, windows: bool, budget: &mut usize) -> Result<Vec<OsString>>
         split(&String::from_utf16(&words)?, true)
     } else {
         let utf8 = input.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&input);
+        // With just @linker-arguments on the command line the target is
+        // still unknown. rustc's MSVC file always has the UTF-16 BOM above.
+        let windows = windows && path.file_name() != Some(OsStr::new("linker-arguments"));
         split(std::str::from_utf8(utf8)?, windows)
     }
 }
@@ -150,16 +153,49 @@ fn quote(arg: &OsStr, windows: bool, dst: &mut String) -> Result<()> {
     Ok(())
 }
 
-pub fn needs_file(args: &[OsString]) -> bool {
+pub fn needs_file(args: &[OsString], zig: bool) -> bool {
     let size = args.iter().map(|arg| arg.len() + 3).sum::<usize>();
-    size > if cfg!(windows) { 24_000 } else { 512 * 1024 }
+    // The generated zigcc.bat runs through cmd.exe, with an 8191 character
+    // limit including the wrapper's own command and target arguments.
+    size > if !cfg!(windows) {
+        512 * 1024
+    } else if zig {
+        6000
+    } else {
+        24_000
+    }
 }
 
-pub fn attach(cmd: &mut Command, args: &[OsString], windows: bool, dir: &Path) -> Result<()> {
-    let file = dir.join("link.rsp");
+pub fn attach(
+    cmd: &mut Command,
+    args: &[OsString],
+    windows: bool,
+    zig: bool,
+    dir: &Path,
+) -> Result<()> {
+    // cargo-zigbuild applies its Rust argument translations only to this
+    // filename, with one backslash-escaped argument per line.
+    let file = dir.join(if zig { "linker-arguments" } else { "link.rsp" });
     let mut text = String::new();
     for arg in args {
-        quote(arg, windows, &mut text)?;
+        if zig && !windows {
+            let arg = arg
+                .to_str()
+                .context("non-Unicode argument to cargo-zigbuild")?;
+            ensure!(
+                !arg.contains(['\r', '\n']),
+                "newline in cargo-zigbuild argument"
+            );
+            for c in arg.chars() {
+                if matches!(c, '\\' | ' ') {
+                    text.push('\\');
+                }
+                text.push(c);
+            }
+            text.push('\n');
+        } else {
+            quote(arg, windows, &mut text)?;
+        }
     }
     let data = if windows {
         std::iter::once(0xfeffu16)
@@ -205,6 +241,34 @@ mod tests {
             split(r#"/out:"a b.exe" "C:\bin\a b.obj""#, true).unwrap(),
             ["/out:a b.exe", r"C:\bin\a b.obj"]
         );
+    }
+
+    #[test]
+    fn zigbuild_receives_rustc_response_syntax_even_on_a_windows_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("zigcc");
+        let args: Vec<OsString> = [
+            r"C:\Rust tools\lib\rustlib\aarch64-unknown-linux-gnu\lib\libstd.rlib",
+            "-lgcc_s",
+            "-Wl,--as-needed",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        attach(&mut cmd, &args, false, true, dir.path()).unwrap();
+        let path = dir.path().join("linker-arguments");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            r"C:\\Rust\ tools\\lib\\rustlib\\aarch64-unknown-linux-gnu\\lib\\libstd.rlib"
+        );
+        let file = cmd.get_args().next().unwrap().to_owned();
+        assert_eq!(expand(&[file], true).unwrap(), args);
+        if cfg!(windows) {
+            let long = [OsString::from("x".repeat(9000))];
+            assert!(needs_file(&long, true));
+            assert!(!needs_file(&long, false));
+        }
     }
 
     #[test]

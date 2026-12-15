@@ -6,7 +6,7 @@ mod tests;
 use super::{CodeStats, StubConfig, blocks};
 use crate::{
     config::{Bcj, Codec},
-    pack::Target,
+    pack::{Runtime, Target},
 };
 use anyhow::Result;
 use object::elf::*;
@@ -159,14 +159,16 @@ pub fn pack(
     }
     let mut library_init = None;
     if let Some(dynamic) = dynamic_ph {
-        let Some(required) = dynamic::scan(bytes, &loads, seg, dynamic, target) else {
+        let Some(required) = dynamic::scan(bytes, &loads, seg, dynamic, target, library) else {
             return Ok(None);
         };
         if library {
-            let Some(init) = required.init.filter(|_| required.preinit.is_none()) else {
-                return Ok(None);
+            let (init, kind) = match (required.preinit, required.init, required.first_init) {
+                (None, Some(init), _) => (init, Runtime::NativeAotLibrary),
+                (None, None, Some(init)) => (init, Runtime::ZigAotLibrary),
+                _ => return Ok(None),
             };
-            let Some(info) = early::inspect(bytes, seg, target, codec, init, true) else {
+            let Some(info) = early::inspect(bytes, seg, target, codec, init, kind) else {
                 return Ok(None);
             };
             keep_until = keep_until.max(info.end);
@@ -175,7 +177,9 @@ pub fn pack(
             if !has_runtime || !phdrs.iter().any(|p| p.typ == PT_INTERP) {
                 return Ok(None);
             }
-            let Some(info) = early::inspect(bytes, seg, target, codec, preinit, false) else {
+            let Some(info) =
+                early::inspect(bytes, seg, target, codec, preinit, Runtime::Executable)
+            else {
                 return Ok(None);
             };
             keep_until = keep_until.max(info.end);
@@ -254,8 +258,8 @@ pub fn pack(
     out.resize(seg_end - delta, 0);
     out.extend_from_slice(&bytes[seg_end..]);
 
-    // Libraries keep e_entry zero. The ordinary linked DT_INIT function
-    // and its decoder are already resident in the file-backed prefix.
+    // Libraries keep e_entry zero. The linked initializer and its decoder
+    // are already resident in the file-backed prefix.
     if let Some(info) = library_init {
         let offset = if info.marker_offset >= seg_end {
             info.marker_offset - delta

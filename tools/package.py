@@ -45,7 +45,7 @@ def executable(directory, target):
 
 def distribution_files():
     for name in ["README.md", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.txt",
-                 "Cargo.toml", "Cargo.lock", "build.rs", ".github/workflows/test.yml",
+                 "Cargo.toml", "Cargo.lock", "cargo-packld.toml", "build.rs", ".github/workflows/test.yml",
                  ".github/workflows/publish.yml", "tools/package.py", "tools/bootstrap.py",
                  "tools/nuget.py", "tools/test_nuget.py", "nuget/Packld.nuspec",
                  "nuget/Packld.targets", "nuget/packld-cc.sh", "nuget/README.md",

@@ -18,6 +18,8 @@ pub struct Plan {
     pub output: PathBuf,
     pub policy: Policy,
     pub flavor: Flavor,
+    pub triple: Option<&'static str>,
+    pub musl_crt: bool,
     pub mingw: bool,
     pub arm: bool,
     pub query: bool,
@@ -268,15 +270,44 @@ fn input_path(arg: &OsStr) -> bool {
         })
 }
 
-fn target_hints(args: &[OsString], msvc: bool) -> (bool, bool) {
+fn supported_triple(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "x86_64-unknown-linux-gnu" | "x86_64-linux-gnu" => "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu" | "aarch64-linux-gnu" => "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl" | "x86_64-linux-musl" => "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl" | "aarch64-linux-musl" => "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-gnu" | "x86_64-w64-mingw32" => "x86_64-pc-windows-gnu",
+        "x86_64-pc-windows-gnullvm" => "x86_64-pc-windows-gnullvm",
+        "aarch64-pc-windows-gnullvm" | "aarch64-w64-mingw32" => "aarch64-pc-windows-gnullvm",
+        "x86_64-pc-windows-msvc" => "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc" => "aarch64-pc-windows-msvc",
+        _ => return None,
+    })
+}
+
+fn rustlib_target(arg: &str) -> Option<&'static str> {
+    // Ignore host tools under rustlib/<host>/bin and unrelated output paths.
+    let (_, path) = arg.rsplit_once("rustlib")?;
+    let mut path = path.strip_prefix(['/', '\\'])?.split(['/', '\\']);
+    let triple = supported_triple(path.next()?)?;
+    (path.next()? == "lib").then_some(triple)
+}
+
+fn target_hints(args: &[OsString], msvc: bool) -> (bool, bool, Option<&'static str>) {
     // A rustup sysroot often contains both the host and the target triple.
     // Prefer the innermost triple, then let explicit machine settings win.
     let mut arm = cfg!(target_arch = "aarch64");
     let mut mingw = !msvc && cfg!(windows);
     let mut explicit_arm = None;
     let mut explicit_mingw = None;
+    let mut rustlib = None;
+    let mut explicit = None;
+    let mut target_operand = false;
     for arg in args {
         let s = arg.to_string_lossy().to_ascii_lowercase();
+        if rustlib.is_none() {
+            rustlib = rustlib_target(&s);
+        }
         let a = s.rfind("aarch64-").max(s.rfind("arm64-"));
         let x = s.rfind("x86_64-");
         if a.is_some() || x.is_some() {
@@ -287,6 +318,12 @@ fn target_hints(args: &[OsString], msvc: bool) -> (bool, bool) {
         if w.is_some() || l.is_some() {
             mingw = w > l;
         }
+        if target_operand || s.starts_with("--target=") {
+            explicit = Some(supported_triple(s.trim_start_matches("--target=")));
+            explicit_arm = Some(arm);
+            explicit_mingw = Some(mingw);
+        }
+        target_operand = matches!(s.as_str(), "-target" | "--target");
         match s.as_str() {
             "aarch64linux" | "elf_x86_64" | "arm64pe" | "i386pep" => {
                 explicit_arm = Some(matches!(s.as_str(), "aarch64linux" | "arm64pe"));
@@ -294,28 +331,60 @@ fn target_hints(args: &[OsString], msvc: bool) -> (bool, bool) {
             }
             "/machine:arm64" | "-machine:arm64" => explicit_arm = Some(true),
             "/machine:x64" | "-machine:x64" => explicit_arm = Some(false),
-            _ if s.starts_with("--target=") => {
-                explicit_arm = Some(arm);
-                explicit_mingw = Some(mingw);
-            }
             _ => {}
         }
+    }
+    let triple = explicit.unwrap_or(rustlib);
+    if let Some(triple) = triple {
+        arm = triple.starts_with("aarch64-");
+        mingw = triple.contains("-windows-");
     }
     (
         explicit_arm.unwrap_or(arm),
         !msvc && explicit_mingw.unwrap_or(mingw),
+        triple,
     )
+}
+
+// rustc passes -nostartfiles because it supplies musl's standard startup
+// objects itself. A bare -nostartfiles must still disable data restoration.
+fn musl_startup(inputs: &[Input], triple: &str) -> bool {
+    let suffix = Path::new("rustlib").join(triple).join("lib/self-contained");
+    inputs.iter().any(|input| {
+        let Some(dir) = input.path.parent().filter(|p| p.ends_with(&suffix)) else {
+            return false;
+        };
+        let (begin, end) = match input.path.file_name().and_then(OsStr::to_str) {
+            Some("crt1.o") => ("crtbegin.o", "crtend.o"),
+            Some("rcrt1.o" | "Scrt1.o") => ("crtbeginS.o", "crtendS.o"),
+            _ => return false,
+        };
+        ["crti.o", begin, end, "crtn.o"].iter().all(|name| {
+            let path = dir.join(name);
+            inputs.iter().any(|i| i.path == path)
+        })
+    })
 }
 
 impl Plan {
     pub fn parse(args: &[OsString], flavor: Flavor, config: &Config) -> Self {
+        Self::parse_link(args, flavor, config, false)
+    }
+
+    pub fn parse_link(
+        args: &[OsString],
+        flavor: Flavor,
+        config: &Config,
+        aot_anywhere: bool,
+    ) -> Self {
         let msvc = flavor == Flavor::Msvc;
         let mut data = config.data;
         let mut debug = if msvc { DebugFormat::Off } else { config.debug };
         let mut query = args.is_empty();
         let mut plugin = false;
         let mut shared = false;
-        let (arm, mingw) = target_hints(args, msvc);
+        let (arm, mingw, triple) = target_hints(args, msvc);
+        let mut no_startfiles = false;
         let mut output = PathBuf::from(if msvc { "" } else { "a.out" });
         let mut custom = false;
         let mut windows_gui = false;
@@ -494,6 +563,9 @@ impl Plan {
                             }
                         }
                         "-s" | "--strip-all" | "-S" | "--strip-debug" => debug = DebugFormat::Off,
+                        "-nostartfiles" if flavor == Flavor::Cc && !forwarded => {
+                            no_startfiles = true
+                        }
                         "-nostdlib" | "-nostartfiles" | "-e" | "--entry" | "-r"
                         | "--relocatable" | "-Ur" | "--script" | "--oformat" => custom = true,
                         _ if custom_init(opt)
@@ -537,6 +609,10 @@ impl Plan {
             }
             i += 1 + usize::from(separate_name);
         }
+        let musl_crt = no_startfiles
+            && !shared
+            && triple.is_some_and(|t| t.ends_with("-linux-musl") && musl_startup(&inputs, t));
+        custom |= no_startfiles && !musl_crt;
         let standard_startup = match crt_entry {
             None => true,
             Some("mainCRTStartup") => windows_gui && !shared,
@@ -548,28 +624,30 @@ impl Plan {
                 .iter()
                 .any(|input| input.path.file_name() == Some(OsStr::new(name)))
         };
+        // AotAnywhere's Windows task passes MSVC objects and archives to
+        // LLD even in its single-pass zig cc mode. GNU archive roots would
+        // force references to symbols in unselected library members.
+        let msvc_inputs = msvc || (aot_anywhere && mingw);
         let native_aot = !custom
             && standard_startup
-            && match flavor {
-                Flavor::Msvc => {
-                    // Older SDKs include DllMain in the runtime library.
-                    let runtime = has_object("Runtime.WorkstationGC.lib")
-                        || has_object("Runtime.ServerGC.lib");
-                    if shared {
-                        has_object("bootstrapperdll.obj") && (has_object("dllmain.obj") || runtime)
+            && if msvc_inputs {
+                // Older SDKs include DllMain in the runtime library.
+                let runtime =
+                    has_object("Runtime.WorkstationGC.lib") || has_object("Runtime.ServerGC.lib");
+                if shared {
+                    has_object("bootstrapperdll.obj") && (has_object("dllmain.obj") || runtime)
+                } else {
+                    has_object("bootstrapper.obj") && runtime
+                }
+            } else {
+                flavor == Flavor::Cc
+                    && !mingw
+                    && if shared {
+                        // AotAnywhere removes the SDK's null entry flag before zig cc.
+                        (zero_entry || aot_anywhere) && has_object("libbootstrapperdll.o")
                     } else {
-                        has_object("bootstrapper.obj") && runtime
+                        !zero_entry && has_object("libbootstrapper.o")
                     }
-                }
-                Flavor::Cc => {
-                    !mingw
-                        && if shared {
-                            zero_entry && has_object("libbootstrapperdll.o")
-                        } else {
-                            !zero_entry && has_object("libbootstrapper.o")
-                        }
-                }
-                Flavor::Ld => false,
             };
         if custom || !standard_startup || (zero_entry && !native_aot) {
             data = Data::Off;
@@ -597,7 +675,7 @@ impl Plan {
             local_cpu_features: native_aot && shared && !msvc && local_cpu_features(args),
             min_bytes: config.min_bytes.unwrap_or(128 * 1024),
             group_readonly: config.min_bytes.is_none() && data == Data::Auto,
-            gnu: !msvc,
+            gnu: !msvc_inputs,
             input_index: 0,
             member_offset: 0,
         };
@@ -606,6 +684,8 @@ impl Plan {
             output,
             policy,
             flavor,
+            triple,
+            musl_crt,
             mingw,
             arm,
             query,
@@ -649,14 +729,15 @@ mod tests {
     fn target_architecture_and_flavor_follow_the_destination() {
         let sysroot =
             r"C:\rustup\stable-x86_64-pc-windows-msvc\lib\rustlib\aarch64-pc-windows-msvc\lib";
-        assert_eq!(target_hints(&args(&[sysroot]), true), (true, false));
+        let msvc = Some("aarch64-pc-windows-msvc");
+        assert_eq!(target_hints(&args(&[sysroot]), true), (true, false, msvc));
         assert_eq!(
             target_hints(&args(&["/MACHINE:x64", sysroot]), true),
-            (false, false)
+            (false, false, msvc)
         );
         assert_eq!(
             target_hints(&args(&["-m", "arm64pe", "x86_64-pc-linux-gnu"]), false),
-            (true, true)
+            (true, true, None)
         );
         assert_eq!(
             target_hints(
@@ -666,7 +747,7 @@ mod tests {
                 ]),
                 false
             ),
-            (true, false)
+            (true, false, Some("aarch64-unknown-linux-gnu"))
         );
         for (list, expected) in [
             (&["-o", "app", "-Wl,--as-needed"][..], Flavor::Cc),
@@ -678,6 +759,70 @@ mod tests {
                 infer(OsStr::new("packld"), &args(list), &config()),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn target_sysroot_wins_over_host_tools_and_output_directories() {
+        let lib = r"C:\stable-x86_64-pc-windows-msvc\lib\rustlib\aarch64-unknown-linux-musl\lib\libstd.rlib";
+        let tools = "-B/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld";
+        assert_eq!(
+            target_hints(
+                &args(&[tools, lib, "-o", "x86_64-pc-windows-gnu/app"]),
+                false
+            ),
+            (true, false, Some("aarch64-unknown-linux-musl"))
+        );
+        for flag in ["-target", "--target"] {
+            assert_eq!(
+                target_hints(&args(&[flag, "x86_64-linux-gnu", lib]), false),
+                (false, false, Some("x86_64-unknown-linux-gnu"))
+            );
+        }
+        assert_eq!(rustlib_target(tools), None);
+        assert_eq!(rustlib_target("/rustlib/aarch64-linux-android/lib"), None);
+        assert_eq!(
+            rustlib_target("-L/foo/rustlib/aarch64-pc-windows-gnullvm/lib"),
+            Some("aarch64-pc-windows-gnullvm")
+        );
+    }
+
+    #[test]
+    fn self_contained_musl_requires_the_standard_crt_and_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root
+            .path()
+            .join("rustlib/aarch64-unknown-linux-musl/lib/self-contained");
+        fs::create_dir_all(&dir).unwrap();
+        let policy = |args: &[OsString]| Plan::parse(args, Flavor::Cc, &config()).policy.data;
+        for (start, begin, end) in [
+            ("crt1.o", "crtbegin.o", "crtend.o"),
+            ("rcrt1.o", "crtbeginS.o", "crtendS.o"),
+            ("Scrt1.o", "crtbeginS.o", "crtendS.o"),
+        ] {
+            let mut objects = args(&["-nostartfiles", "-nodefaultlibs", "-lc"]);
+            for name in [start, "crti.o", begin, end, "crtn.o"] {
+                let file = dir.join(name);
+                fs::write(&file, []).unwrap();
+                objects.push(file.into_os_string());
+            }
+            assert_eq!(policy(&objects), Data::Auto);
+            for opt in [
+                "-nostdlib",
+                "-shared",
+                "-Wl,--entry=custom",
+                "-Wl,-T,script.ld",
+                "--target=aarch64-unknown-linux-gnu",
+            ] {
+                objects.push(opt.into());
+                assert_eq!(policy(&objects), Data::Off, "{opt}");
+                objects.pop();
+            }
+            for i in 3..objects.len() {
+                let mut missing = objects.clone();
+                missing.remove(i);
+                assert_eq!(policy(&missing), Data::Off);
+            }
         }
     }
 
@@ -840,6 +985,26 @@ mod tests {
         let library = Plan::parse(&linux, Flavor::Cc, &config());
         assert!(library.policy.native_aot);
         assert_eq!(library.policy.data, Data::Auto);
+        let mut zig = args(&["--target=aarch64-linux-musl", "-shared"]);
+        zig.push(object("libbootstrapperdll.o"));
+        assert!(!Plan::parse(&zig, Flavor::Cc, &config()).policy.native_aot);
+        assert!(
+            Plan::parse_link(&zig, Flavor::Cc, &config(), true)
+                .policy
+                .native_aot
+        );
+        zig.push("-Wl,--init=custom".into());
+        let custom = Plan::parse_link(&zig, Flavor::Cc, &config(), true);
+        assert!(!custom.policy.native_aot);
+        assert_eq!(custom.policy.data, Data::Off);
+
+        let mut win = args(&["--target=x86_64-windows-gnu", "-shared"]);
+        win.push(object("bootstrapperdll.obj"));
+        win.push(object("Runtime.WorkstationGC.lib"));
+        let single = Plan::parse_link(&win, Flavor::Cc, &config(), true);
+        assert!(single.policy.native_aot && !single.policy.gnu);
+        let mingw = Plan::parse(&win, Flavor::Cc, &config());
+        assert!(!mingw.policy.native_aot && mingw.policy.gnu);
         let mut legacy = linux.clone();
         legacy[2] = "-Wl,-e0x0".into();
         assert!(

@@ -13,9 +13,15 @@ fn main() {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
     let args: Vec<_> = args.collect();
+    if args.len() == 1 && args[0] == "--packld-cargo-config" {
+        print!("{}", include_str!("../cargo-packld.toml"));
+        return;
+    }
     if args.len() == 1 && args[0] == "--packld-help" {
         println!(
             "packld {}\nUsage: packld [native linker arguments]\n\
+            packld --packld-cargo-config  Print Cargo and cargo-zigbuild configuration\n\
+            Target compiler drivers can be selected with CC_<target_triple>.\n\
             PACKLD_REAL_LINKER=program   PACKLD_FLAVOR=auto|cc|ld|msvc\n\
             PACKLD_ALGORITHM=zstd|misa77 PACKLD_LEVEL=number PACKLD_JOBS=number\n\
             Default levels are {} for Zstd and 1 for misa77 Light.\n\

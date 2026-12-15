@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "memory.h"
 
 #define PACKLD_STUB_MAGIC UINT64_C(0x504B4C4453545542)
 
@@ -61,44 +62,15 @@ int packld_decode_ws(
 );
 
 void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    // Copy full words for large payloads, including the compressed ELF
-    // segment that must be staged before its original mapping is replaced.
-    while (n >= 32) {
-        __builtin_memcpy_inline(d, s, 32);
-        d += 32;
-        s += 32;
-        n -= 32;
-    }
-    for (size_t i = 0; i < n; i++) {
-        d[i] = s[i];
-    }
-    return dst;
+    return pk_memcpy(dst, src, n);
 }
 
 void *memmove(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) {
-            d[i] = s[i];
-        }
-    } else if (d > s) {
-        for (size_t i = n; i != 0; i--) {
-            d[i - 1] = s[i - 1];
-        }
-    }
-    return dst;
+    return pk_memmove(dst, src, n);
 }
 
 void *memset(void *dst, int c, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    uint8_t v = (uint8_t)c;
-    for (size_t i = 0; i < n; i++) {
-        d[i] = v;
-    }
-    return dst;
+    return pk_memset(dst, c, n);
 }
 
 int memcmp(const void *a, const void *b, size_t n) {

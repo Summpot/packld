@@ -178,9 +178,13 @@ __asm__(".pushsection .packld.early,\"aR\",%progbits\n"
         ".quad packld_decode_v1 - .\n"
         ".popsection\n");
 #endif
-__attribute__((section(".init_array.00000"), used))
-static void (*const init_hook)(void) = initialize;
 #ifdef PACKLD_AOT_LIBRARY
 #include "library.h"
+#endif
+__attribute__((section(".init_array.00000"), used))
+#ifdef PACKLD_AOT_ZIG
+static void (*const init_hook)(void) = packld_aot_init;
+#else
+static void (*const init_hook)(void) = initialize;
 #endif
 #endif

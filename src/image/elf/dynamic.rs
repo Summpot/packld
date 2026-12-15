@@ -40,6 +40,7 @@ fn at<'a>(bytes: &'a [u8], loads: &[Phdr], address: usize, size: usize) -> Optio
 pub(super) struct Required {
     pub end: usize,
     pub init: Option<usize>,
+    pub first_init: Option<usize>,
     pub preinit: Option<usize>,
 }
 
@@ -87,6 +88,7 @@ pub(super) fn scan(
     segment: Phdr,
     dynamic: Phdr,
     target: Target,
+    library: bool,
 ) -> Option<Required> {
     let mut required = Required::default();
     let mut rela = Table::default();
@@ -95,6 +97,8 @@ pub(super) fn scan(
     let mut plt = Table::default();
     let mut preinit = 0;
     let mut preinit_size = 0;
+    let mut init_array = 0;
+    let mut init_size = 0;
     let mut metadata = Vec::new();
     let mut symtab = false;
     let mut seen = 0u64;
@@ -113,6 +117,8 @@ pub(super) fn scan(
                 break;
             }
             DT_INIT => required.init = Some(value),
+            DT_INIT_ARRAY if library => init_array = value,
+            DT_INIT_ARRAYSZ if library => init_size = value,
             DT_PREINIT_ARRAY => preinit = value,
             DT_PREINIT_ARRAYSZ => preinit_size = value,
             DT_RELA => rela.address = value,
@@ -194,6 +200,17 @@ pub(super) fn scan(
         required.preinit = Some(u64_le(at(bytes, loads, preinit, 8)?, 0) as usize);
         required.keep(segment, preinit, 8)?;
     }
+    // Without DT_INIT the first constructor must be our own. Resolve its
+    // actual pointer, including LLD's zero slot with an explicit RELA addend.
+    if required.init.is_some() {
+        init_array = 0;
+    } else if init_array != 0 || init_size != 0 {
+        if init_array == 0 || init_size == 0 || !init_size.is_multiple_of(8) {
+            return None;
+        }
+        at(bytes, loads, init_array, init_size)?;
+        required.keep(segment, init_array, init_size)?;
+    }
     let (relative, irelative, copy, tlsdesc) = if target.arm() {
         (
             R_AARCH64_RELATIVE,
@@ -240,12 +257,30 @@ pub(super) fn scan(
                     required.preinit = Some(u64_le(r, 16) as usize);
                 }
             }
+            if init_array != 0 && site == init_array {
+                if kind != relative || required.first_init.is_some() {
+                    return None;
+                }
+                required.first_init = Some(if width == 24 {
+                    u64_le(r, 16)
+                } else {
+                    u64_le(at(bytes, loads, site, 8)?, 0)
+                } as usize);
+            }
             required.keep(segment, site, if kind == tlsdesc { 16 } else { 8 })?;
         }
     }
     let data = packed.contents(bytes, loads, 8)?;
     required.keep(segment, packed.address, packed.length)?;
-    relr(data, |site| required.keep(segment, site, 8))?;
+    relr(data, |site| {
+        if init_array != 0 && site == init_array {
+            if required.first_init.is_some() {
+                return None;
+            }
+            required.first_init = Some(u64_le(at(bytes, loads, site, 8)?, 0) as usize);
+        }
+        required.keep(segment, site, 8)
+    })?;
     Some(required)
 }
 
@@ -280,7 +315,47 @@ mod tests {
             filesz: (tags.len() + 1) * 16,
             ..segment
         };
-        scan(&bytes, &[segment], segment, dynamic, Target::LinuxX64)
+        scan(&bytes, &[segment], segment, dynamic, Target::LinuxX64, true)
+    }
+
+    #[test]
+    fn only_the_first_library_constructor_can_restore_code_without_dt_init() {
+        let mut tags = vec![
+            (DT_INIT_ARRAY, TABLE + 24),
+            (DT_INIT_ARRAYSZ, 16),
+            (DT_RELA, TABLE),
+            (DT_RELASZ, 24),
+            (DT_RELAENT, 24),
+        ];
+        let mut words = [
+            (TABLE + 24) as u64,
+            u64::from(R_X86_64_RELATIVE),
+            0x5670,
+            0,
+            0,
+        ];
+        assert_eq!(inspect(&tags, &words).unwrap().first_init, Some(0x5670));
+        words[0] += 8;
+        assert_eq!(inspect(&tags, &words).unwrap().first_init, None);
+        words[0] -= 8;
+        words[1] = u64::from(R_X86_64_GLOB_DAT);
+        assert!(inspect(&tags, &words).is_none());
+        tags.push((DT_INIT, 0x5100));
+        let req = inspect(&tags, &words).unwrap();
+        assert_eq!((req.init, req.first_init), (Some(0x5100), None));
+        let packed = [
+            (DT_INIT_ARRAY, TABLE + 8),
+            (DT_INIT_ARRAYSZ, 8),
+            (DT_RELR, TABLE),
+            (DT_RELRSZ, 8),
+            (DT_RELRENT, 8),
+        ];
+        assert_eq!(
+            inspect(&packed, &[(TABLE + 8) as u64, 0x5220])
+                .unwrap()
+                .first_init,
+            Some(0x5220)
+        );
     }
 
     #[test]
@@ -322,6 +397,8 @@ mod tests {
             ],
             vec![(DT_JMPREL, TABLE), (DT_PLTRELSZ, 24)],
             vec![(DT_PREINIT_ARRAY, TABLE), (DT_PREINIT_ARRAYSZ, 16)],
+            vec![(DT_INIT_ARRAY, TABLE), (DT_INIT_ARRAYSZ, 1)],
+            vec![(DT_INIT_ARRAYSZ, 8)],
             vec![(0x6000_0011, TABLE)],
         ] {
             assert!(inspect(&bad, &[0x6000]).is_none(), "{bad:?}");

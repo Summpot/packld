@@ -22,21 +22,49 @@ def check(command, directory, env):
     return result.stdout
 
 
-def smoke(root, feed, source, framework, sdk):
-    windows = os.name == "nt"
+def verify_library(binary, root, env, musl):
+    # Use a fresh host for every load. Native AOT libraries cannot be unloaded.
+    if musl:
+        loader = root / "load-musl"
+        if not loader.exists():
+            (root / "load.c").write_text("""#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *lib = dlopen(argv[1], RTLD_NOW);
+    if (!lib) { puts(dlerror()); return 1; }
+    int (*verify)(void) = dlsym(lib, "verify_asset");
+    if (!verify) { puts(dlerror()); return 1; }
+    int first = verify();
+    printf("%d %d\\n", first, verify());
+    return 0;
+}
+""", encoding="utf-8")
+            check(["musl-gcc", "load.c", "-o", str(loader)], root, env)
+        command = [str(loader), str(binary)]
+    else:
+        command = [sys.executable, "-c", "import ctypes, sys; "
+                   "verify = ctypes.CDLL(sys.argv[1]).verify_asset; print(verify(), verify())",
+                   str(binary)]
+    result = check(command, binary.parent, env)
+    if result.strip() != "42 42":
+        raise RuntimeError(f"Shared library data mismatch: {result}")
+
+
+def smoke(root, feed, source, framework, sdk, anywhere=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PACKLD_")}
     # The Unix SDK passes native library paths from the cache to clang unquoted.
     cache = root / "packages"
-    root = root / "sample app"
-    root.mkdir()
+    root = root / (anywhere or "native") / "sample app"
+    root.mkdir(parents=True)
     if sdk:
         (root / "global.json").write_text(json.dumps({
             "sdk": {"version": f"{sdk}.100", "rollForward": "latestFeature"}
         }), encoding="utf-8")
     env.update(NUGET_PACKAGES=str(cache), PACKLD_TRACE="1", MSBUILDDISABLENODEREUSE="1",
                DOTNET_NOLOGO="1")
+    extension = '  <Sdk Name="StuDev.AotAnywhere" Version="1.2.1" />\n' if anywhere else ""
     (root / "App.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
+{extension}  <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>{framework}</TargetFramework>
     <PublishAot>true</PublishAot>
@@ -82,9 +110,19 @@ public static class Program
   </packageSourceMapping>
 </configuration>
 """, encoding="utf-8")
-    rid = check(["dotnet", "msbuild", "-nologo", "-getProperty:NETCoreSdkPortableRuntimeIdentifier"],
-                root, env).strip()
-    check(["dotnet", "restore", "-r", rid, "--disable-build-servers",
+    host = check(["dotnet", "msbuild", "-nologo", "-getProperty:NETCoreSdkPortableRuntimeIdentifier"],
+                 root, env).strip().splitlines()[-1]
+    rid = anywhere or host
+    windows = rid.startswith("win-")
+    direct = anywhere is not None and not (windows and host.startswith("win-"))
+    musl = rid.startswith("linux-musl-") and host == rid.replace("-musl-", "-")
+    runnable = rid == host or musl
+    if musl:
+        # A glibc runner's ICU is unavailable to a musl process.
+        env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"
+    # The SDK selects the Zig toolset from the singular RuntimeIdentifier
+    # during restore, just as it does for an implicit dotnet publish -r.
+    check(["dotnet", "restore", f"-p:RuntimeIdentifier={rid}", "--disable-build-servers",
            "--configfile", "NuGet.Config"], root, env)
     name = f"Packld.{VERSION}.nupkg"
     restored = cache / "packld" / VERSION / name.lower()
@@ -101,16 +139,15 @@ public static class Program
                      "-v:n", "-o", str(folder), *args], root, env)
         if library:
             binary = folder / "App.dll" if windows else next(folder.glob("*App.so"))
-            # Native AOT libraries live for the lifetime of their host process.
-            result = check([sys.executable, "-c", "import ctypes, sys; "
-                            "verify = ctypes.CDLL(sys.argv[1]).verify_asset; print(verify(), verify())",
-                            str(binary)], folder, env)
-            if result.strip() != "42 42":
-                raise RuntimeError(f"Shared library data mismatch: {result}")
         else:
             binary = folder / ("App.exe" if windows else "App")
+        if library and runnable:
+            verify_library(binary, root, env, musl)
+        elif runnable:
             if check([str(binary)], folder, env).strip() != "42":
                 raise RuntimeError("Executable data mismatch")
+        if windows and direct and not (folder / "App.pdb").stat().st_size:
+            raise RuntimeError(f"Missing debug symbols for {binary}")
         if not windows:
             symbols = folder / (binary.name + ".dbg")
             if not symbols.is_file() or not symbols.stat().st_size:
@@ -121,7 +158,7 @@ public static class Program
             link += bytes(-len(link) % 4) + crc32(symbols.read_bytes()).to_bytes(4, "little")
             if link not in binary.read_bytes():
                 raise RuntimeError(f"Missing or mismatched debug link for {binary}")
-        if any(p.name.lower().startswith("packld") for p in folder.iterdir()):
+        if any(p.name.lower().startswith("packld") or p.name == "zig.path" for p in folder.rglob("*")):
             raise RuntimeError("Build tools must not be published with the application")
         return binary.read_bytes(), log
 
@@ -132,12 +169,23 @@ public static class Program
         packed, log = publish(library)
         trace = [line.strip() for line in log.splitlines() if "packld: " in line]
         print(f"{framework} {rid} {kind}: native={len(native)}, packed={len(packed)}", *trace, sep="\n")
-        if not re.search(r"code_saved=[1-9]", log) or len(packed) >= len(native):
+        if direct:
+            backend = "Msvc" if windows else "Cc"
+            if ("AotAnywhere: linking" not in log or log.count("packld: backend=") != 1
+                    or f"flavor={backend}" not in log):
+                raise RuntimeError(f"Expected one packed AotAnywhere {backend} link\n{log[-4000:]}")
+        # Some COFF protection flags intentionally keep executable sections native.
+        if (not (direct and windows) and not re.search(r"code_saved=[1-9]", log)) or len(packed) >= len(native):
             raise RuntimeError(f"Expected code compression in {kind}\n{log[-4000:]}")
         if asset not in native or asset in packed:
             raise RuntimeError(f"Native AOT resource was not compressed in {kind}")
         if len(publish(library, "-p:UsePackld=false")[0]) != len(native):
             raise RuntimeError(f"Disabling packld reused the packed {kind}")
+        if direct and windows:
+            single, log = publish(library, "-p:AotAnywhereWindowsLinkOptimize=false",
+                                  "-p:NativeOutputPath=bin/single-pass/")
+            if asset in single or log.count("packld: backend=") != 1 or "flavor=Cc" not in log:
+                raise RuntimeError(f"Expected one packed zig cc link in {kind}\n{log[-4000:]}")
 
 
 if __name__ == "__main__":
@@ -145,8 +193,13 @@ if __name__ == "__main__":
     parser.add_argument("--feed", type=Path, default=ROOT / "target" / "nuget")
     parser.add_argument("--framework", default="net10.0", help="Target framework of the sample application")
     parser.add_argument("--sdk", help="Select an installed SDK by major and minor version, e.g. 10.0")
+    parser.add_argument("--aot-anywhere", nargs="+", metavar="RID",
+                        choices=[f"{system}-{cpu}" for system in ("linux", "linux-musl", "win")
+                                 for cpu in ("x64", "arm64")],
+                        help="Publish these targets with the upstream StuDev.AotAnywhere SDK")
     parser.add_argument("--source", default="https://api.nuget.org/v3/index.json",
                         help="NuGet source containing the .NET SDK's Native AOT packs")
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="packld-") as tmp:
-        smoke(Path(tmp), opts.feed.resolve(), opts.source, opts.framework, opts.sdk)
+        for target in opts.aot_anywhere or [None]:
+            smoke(Path(tmp), opts.feed.resolve(), opts.source, opts.framework, opts.sdk, target)

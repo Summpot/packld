@@ -26,6 +26,7 @@ pub enum Runtime {
     Executable,
     Shared,
     NativeAotLibrary,
+    ZigAotLibrary,
 }
 
 impl Target {
@@ -66,6 +67,7 @@ impl Target {
                     Runtime::Executable => X86_64_LINUX_INIT,
                     Runtime::Shared => X86_64_LINUX_SHARED,
                     Runtime::NativeAotLibrary => X86_64_LINUX_LIBRARY,
+                    Runtime::ZigAotLibrary => X86_64_LINUX_ZIG_LIBRARY,
                 },
                 X86_64_LINUX_ZSTD,
                 X86_64_LINUX_MISA77,
@@ -75,6 +77,7 @@ impl Target {
                     Runtime::Executable => AARCH64_LINUX_INIT,
                     Runtime::Shared => AARCH64_LINUX_SHARED,
                     Runtime::NativeAotLibrary => AARCH64_LINUX_LIBRARY,
+                    Runtime::ZigAotLibrary => AARCH64_LINUX_ZIG_LIBRARY,
                 },
                 AARCH64_LINUX_ZSTD,
                 AARCH64_LINUX_MISA77,
