@@ -148,12 +148,40 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: cargo-zigbuild==0.25.0 ziglang==0.17.1
           if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+            sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
             rustup target add aarch64-unknown-linux-gnu aarch64-unknown-linux-musl
+            export PACKLD_TEST_ARM64_DIR="$RUNNER_TEMP/cross-arm64"
           else
             rustup target add x86_64-pc-windows-gnu x86_64-pc-windows-gnullvm aarch64-unknown-linux-musl
           fi
           cargo test --locked --offline --test cargo cross_linkers -- --ignored
+      - uses: actions/upload-artifact@v7
+        if: matrix.host == 'x86_64-unknown-linux-gnu'
+        with:
+          name: rust-cross-arm64
+          path: ${{ runner.temp }}/cross-arm64/
+          if-no-files-found: error
+          retention-days: 7
+
+  cross-arm64:
+    name: Run the x64 cross-builds on Linux Arm64
+    needs: native
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: rust-cross-arm64
+          path: cross-arm64
+      - shell: bash
+        working-directory: cross-arm64
+        run: |
+          chmod +x rust-lld-musl {build,zigbuild}-aarch64-unknown-linux-{gnu,musl}
+          ./rust-lld-musl | grep -Fx '524289 123'
+          for app in {build,zigbuild}-aarch64-unknown-linux-{gnu,musl}; do
+            echo "$app"
+            "./$app" | grep -Ex 'verified [0-9]+'
+          done
 
   nuget:
     name: Pack the Native AOT drivers

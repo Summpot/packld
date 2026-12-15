@@ -154,6 +154,18 @@ fn misa77_workspace() {
     test_workspace("misa77", &[]);
 }
 
+// CI runs the cross-linked binaries on an Arm64 host. Local tests can
+// use qemu-aarch64 when its loader supports non-writable zero-fill segments.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn stage_arm64(binary: &Path, name: &str) -> bool {
+    let Some(dir) = env::var_os("PACKLD_TEST_ARM64_DIR") else {
+        return false;
+    };
+    fs::create_dir_all(&dir).unwrap();
+    fs::copy(binary, Path::new(&dir).join(name)).unwrap();
+    true
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 #[ignore = "requires the aarch64-unknown-linux-musl target"]
@@ -184,10 +196,12 @@ fn cross_linkers_rust_only() {
         "{trace}"
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        run(Command::new("qemu-aarch64").arg(output)).stdout,
-        b"524289 123\n"
-    );
+    if !stage_arm64(&output, "rust-lld-musl") {
+        assert_eq!(
+            run(Command::new("qemu-aarch64").arg(output)).stdout,
+            b"524289 123\n"
+        );
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -268,9 +282,15 @@ fn cross_linkers() {
         );
         let output = root.join("target").join(triple).join("release");
         #[cfg(target_os = "linux")]
-        let app = run(Command::new("qemu-aarch64")
-            .args(["-L", "/usr/aarch64-linux-gnu"])
-            .arg(output.join("fixture_app")));
+        let app = {
+            let binary = output.join("fixture_app");
+            if stage_arm64(&binary, &format!("{method}-{triple}")) {
+                continue;
+            }
+            run(Command::new("qemu-aarch64")
+                .args(["-L", "/usr/aarch64-linux-gnu"])
+                .arg(binary))
+        };
         #[cfg(windows)]
         let app = run(&mut Command::new(output.join("fixture_app.exe")));
         let answer = String::from_utf8(app.stdout).unwrap();
