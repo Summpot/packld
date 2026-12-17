@@ -1,19 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, ffi::OsString, str::FromStr};
 
-pub const DEFAULT_ZSTD_LEVEL: i32 = 9;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flavor {
     Cc,
     Ld,
     Msvc,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Codec {
-    Zstd(i32),
-    Misa77(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +21,24 @@ pub enum Code {
     Off,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LazyCode {
+    #[default]
+    Off,
+    On,
+    Prefetch,
+}
+
+impl LazyCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Prefetch => "prefetch",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bcj {
     Auto,
@@ -40,7 +50,6 @@ pub enum Bcj {
 pub enum DebugFormat {
     Auto,
     Zlib,
-    Zstd,
     Off,
 }
 
@@ -48,8 +57,8 @@ pub enum DebugFormat {
 pub struct Config {
     pub real: Option<OsString>,
     pub flavor: Option<Flavor>,
-    pub codec: Codec,
     pub code: Code,
+    pub lazy_code: LazyCode,
     pub bcj: Bcj,
     pub shuffle: bool,
     pub data: Data,
@@ -93,28 +102,6 @@ fn flag(key: &str, default: bool) -> Result<bool> {
     }
 }
 
-impl Codec {
-    pub fn new(name: &str, level: i32) -> Result<Self> {
-        match name {
-            "zstd" => {
-                ensure!(
-                    (-7..=22).contains(&level),
-                    "PACKLD_LEVEL for zstd must be -7..=22"
-                );
-                Ok(Self::Zstd(level))
-            }
-            "misa77" => {
-                ensure!(
-                    (1..=5).contains(&level),
-                    "PACKLD_LEVEL for misa77 Light must be 1..=5"
-                );
-                Ok(Self::Misa77(level as u8))
-            }
-            _ => bail!("PACKLD_ALGORITHM expects zstd or misa77, got {name:?}"),
-        }
-    }
-}
-
 impl Config {
     pub fn read() -> Result<Self> {
         let flavor = match value("PACKLD_FLAVOR", "auto")?.as_str() {
@@ -133,8 +120,8 @@ impl Config {
                 flavor,
                 disabled,
                 trace,
-                codec: Codec::Zstd(DEFAULT_ZSTD_LEVEL),
                 code: Code::Off,
+                lazy_code: LazyCode::Off,
                 bcj: Bcj::Off,
                 shuffle: false,
                 data: Data::Off,
@@ -146,17 +133,21 @@ impl Config {
                 deterministic: false,
             });
         }
-        let algorithm = value("PACKLD_ALGORITHM", "zstd")?;
-        let level = if algorithm == "zstd" {
-            DEFAULT_ZSTD_LEVEL
-        } else {
-            1
-        };
-        let codec = Codec::new(&algorithm, number("PACKLD_LEVEL", level)?)?;
+        let algorithm = value("PACKLD_ALGORITHM", "plz")?;
+        ensure!(
+            algorithm == "plz",
+            "PACKLD_ALGORITHM expects plz, got {algorithm:?}"
+        );
         let code = match value("PACKLD_CODE", "auto")?.as_str() {
             "auto" => Code::Auto,
             "off" => Code::Off,
             _ => bail!("PACKLD_CODE expects auto or off"),
+        };
+        let lazy_code = match value("PACKLD_LAZY_CODE", "off")?.as_str() {
+            "off" => LazyCode::Off,
+            "on" => LazyCode::On,
+            "prefetch" => LazyCode::Prefetch,
+            _ => bail!("PACKLD_LAZY_CODE expects off, on or prefetch"),
         };
         let bcj = match value("PACKLD_BCJ", "auto")?.as_str() {
             "auto" => Bcj::Auto,
@@ -173,9 +164,8 @@ impl Config {
         let debug = match value("PACKLD_DEBUG", "auto")?.as_str() {
             "auto" => DebugFormat::Auto,
             "zlib" => DebugFormat::Zlib,
-            "zstd" => DebugFormat::Zstd,
             "off" => DebugFormat::Off,
-            _ => bail!("PACKLD_DEBUG expects auto, zlib, zstd or off"),
+            _ => bail!("PACKLD_DEBUG expects auto, zlib or off"),
         };
         let jobs = number(
             "PACKLD_JOBS",
@@ -203,8 +193,8 @@ impl Config {
         Ok(Self {
             real,
             flavor,
-            codec,
             code,
+            lazy_code,
             bcj,
             shuffle: flag("PACKLD_SHUFFLE", true)?,
             data,
@@ -217,21 +207,5 @@ impl Config {
             trace,
             disabled,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_unknown_codecs_and_unsupported_levels() {
-        assert!(Codec::new("other", 1).is_err());
-        for (name, lo, hi) in [("misa77", 1, 5), ("zstd", -7, 22)] {
-            assert!(Codec::new(name, lo - 1).is_err());
-            assert!(Codec::new(name, hi + 1).is_err());
-            assert!(Codec::new(name, lo).is_ok());
-            assert!(Codec::new(name, hi).is_ok());
-        }
     }
 }

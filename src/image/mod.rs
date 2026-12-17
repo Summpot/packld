@@ -3,7 +3,7 @@ mod elf;
 mod pe;
 
 use crate::{
-    config::{Codec, Config, Flavor},
+    config::{Config, Flavor, LazyCode},
     pack::{Stats, Target},
 };
 use anyhow::{Context, Result};
@@ -22,23 +22,16 @@ pub struct StubConfig {
     pub target_raw_size: u64,
     pub target_map_size: u64,
     pub entry_delta: i64,
-    pub meta_delta: i64,
-    pub reloc_delta: i64,
-    pub reloc_count: u64,
-    pub image_base_delta: i64,
-    pub preferred_base: u64,
     pub page_size: u64,
-    pub decode_jobs: u32,
-    pub native_prefix: u32,
-    pub assets_rva: u32,
-    pub assets_len: u32,
-    pub assets_output_rva: u32,
-    pub assets_output_len: u32,
+    pub ro_delta: i64,
+    pub ro_raw_size: u64,
+    pub ro_map_size: u64,
+    pub ro_payload_size: u64,
 }
 
 impl StubConfig {
-    pub fn encode(self) -> [u8; 136] {
-        let fields: [u64; 17] = [
+    pub fn encode(self) -> [u8; 104] {
+        let fields: [u64; 13] = [
             STUB_MAGIC,
             self.stub_size,
             self.payload_delta as u64,
@@ -47,17 +40,13 @@ impl StubConfig {
             self.target_raw_size,
             self.target_map_size,
             self.entry_delta as u64,
-            self.meta_delta as u64,
-            self.reloc_delta as u64,
-            self.reloc_count,
-            self.image_base_delta as u64,
-            self.preferred_base,
             self.page_size,
-            u64::from(self.decode_jobs) | (u64::from(self.native_prefix) << 32),
-            u64::from(self.assets_rva) | (u64::from(self.assets_len) << 32),
-            u64::from(self.assets_output_rva) | (u64::from(self.assets_output_len) << 32),
+            self.ro_delta as u64,
+            self.ro_raw_size,
+            self.ro_map_size,
+            self.ro_payload_size,
         ];
-        let mut buf = [0u8; 136];
+        let mut buf = [0u8; 104];
         for (i, v) in fields.into_iter().enumerate() {
             buf[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
         }
@@ -65,8 +54,40 @@ impl StubConfig {
     }
 }
 
+// PE offsets are relative to .pkdata. The descriptors immediately follow
+// the block streams. raw_size excludes the file-backed prefix.
+struct RestoreSection {
+    target_rva: u32,
+    native_prefix: u32,
+    raw_size: u32,
+    map_size: u32,
+    payload_off: u32,
+    payload_size: u32,
+    final_protect: u32,
+    filter_kind: u32,
+}
+
+impl RestoreSection {
+    fn append_to(&self, bytes: &mut Vec<u8>) {
+        for word in [
+            self.target_rva,
+            self.native_prefix,
+            self.raw_size,
+            self.map_size,
+            self.payload_off,
+            self.payload_size,
+            self.final_protect,
+            self.filter_kind,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CodeStats {
+    pub lazy: blocks::LazyLayout,
+    pub plz_direct: bool,
     pub raw: u64,
     pub packed: u64,
     pub saved: u64,
@@ -80,7 +101,6 @@ pub struct CodeStats {
 
 pub fn pack_image(
     path: &Path,
-    codec: Codec,
     config: &Config,
     stats: &Stats,
     flavor: Flavor,
@@ -92,20 +112,33 @@ pub fn pack_image(
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(config.jobs)
         .build()?;
-    let packed = pool.install(|| {
+    let try_pack = |config: &Config| {
         if bytes.starts_with(b"MZ") {
             let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;
-            pe::pack(&bytes, codec, config, plain_assets)
+            pe::pack(&bytes, config, plain_assets)
         } else if bytes.starts_with(b"\x7fELF") {
             elf::pack(
                 &bytes,
-                codec,
                 stats.assets > 0,
                 config.code_prefix,
                 config.bcj,
+                config.lazy_code,
             )
         } else {
             Ok(None)
+        }
+    };
+    let packed = pool.install(|| {
+        let packed = try_pack(config)?;
+        if packed.is_none() && config.lazy_code != LazyCode::Off {
+            // A crossing fixup or the extra pages of the lazy stub can
+            // disqualify an otherwise profitable eager image.
+            try_pack(&Config {
+                lazy_code: LazyCode::Off,
+                ..config.clone()
+            })
+        } else {
+            Ok(packed)
         }
     })?;
     let Some((out, stats)) = packed else {

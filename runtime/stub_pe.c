@@ -8,8 +8,6 @@
 #endif
 
 typedef int(PK_MS_ABI *fn_VirtualProtect)(void *, size_t, uint32_t, uint32_t *);
-typedef void *(PK_MS_ABI *fn_VirtualAlloc)(void *, size_t, uint32_t, uint32_t);
-typedef int(PK_MS_ABI *fn_VirtualFree)(void *, size_t, uint32_t);
 typedef int(PK_MS_ABI *fn_FlushInstructionCache)(void *, const void *, size_t);
 
 typedef uint32_t(PK_MS_ABI *fn_ThreadProc)(void *);
@@ -18,22 +16,44 @@ typedef uint32_t(PK_MS_ABI *fn_WaitForSingleObject)(void *, uint32_t);
 typedef int(PK_MS_ABI *fn_CloseHandle)(void *);
 typedef int(PK_MS_ABI *fn_GetProcessAffinityMask)(void *, uintptr_t *, uintptr_t *);
 
+#ifdef PACKLD_PLZ_LAZY
+typedef struct {
+    uint32_t code, flags;
+    void *nested, *address;
+    uint32_t count, padding;
+    uintptr_t info[15];
+} PkException;
+typedef int32_t(PK_MS_ABI *PkHandler)(PkException **);
+#endif
+
 typedef struct {
     volatile uint32_t state;
     uint32_t pad;
     fn_VirtualProtect virtual_protect;
-    fn_VirtualAlloc virtual_alloc;
-    fn_VirtualFree virtual_free;
     fn_FlushInstructionCache flush_icache;
     fn_CreateThread create_thread;
     fn_WaitForSingleObject wait;
     fn_CloseHandle close_handle;
     fn_GetProcessAffinityMask affinity;
+#ifdef PACKLD_PLZ_LAZY
+    void *(PK_MS_ABI *virtual_alloc)(void *, size_t, uint32_t, uint32_t);
+    int(PK_MS_ABI *virtual_free)(void *, size_t, uint32_t);
+    void *(PK_MS_ABI *add_handler)(uint32_t, PkHandler);
+    uint32_t(PK_MS_ABI *remove_handler)(void *);
+    int(PK_MS_ABI *debugger_present)(void);
+#endif
     void *iat_end;
+#ifdef PACKLD_PLZ_LAZY
+    void *handler;
+    PkHistory *history;
+    uint32_t restored, faults;
+    uint8_t states[];
+#endif
 } PkMeta;
 
 #define MEM_COMMIT_RESERVE 0x3000u
 #define MEM_RELEASE 0x8000u
+#define PAGE_NOACCESS 0x01u
 #define PAGE_READONLY 0x02u
 #define PAGE_READWRITE 0x04u
 #define PAGE_EXECUTE_READ 0x20u
@@ -49,21 +69,15 @@ typedef struct {
     uint8_t *out;
     size_t src_len;
     size_t out_size;
-    size_t ws_len;
     const uint8_t *assets;
     uint32_t asset_len;
     uint32_t asset_pos;
 } PkQueue;
 
-typedef struct {
-    PkQueue *queue;
-    void *ws;
-} PkJob;
-
 // Run the independent read-only records first so that the smaller code
 // blocks can balance out different record sizes. Addresses in the stream
 // have already been relocated by the native loader.
-static void pk_assets(PkQueue *q, void *ws) {
+static void pk_assets(PkQueue *q) {
     for (;;) {
         uint32_t pos = __atomic_load_n(&q->asset_pos, __ATOMIC_RELAXED);
         if (pos == q->asset_len) return;
@@ -78,15 +92,14 @@ static void pk_assets(PkQueue *q, void *ws) {
             if ((info >> 62) != 2) __builtin_trap();
             size_t size = info & ((UINT64_C(1) << 62) - 1);
             uint8_t *out = (uint8_t *)(uintptr_t)pk_u64(record);
-            pk_unpack_blocks(out, size, record + 24, len, ws, q->ws_len, pk_unshuffle);
+            pk_unpack_blocks(out, size, record + 24, len, pk_unshuffle);
         }
     }
 }
 
 static uint32_t PK_MS_ABI pk_worker(void *arg) {
-    PkJob *job = (PkJob *)arg;
-    PkQueue *q = job->queue;
-    if (q->asset_len) pk_assets(q, job->ws);
+    PkQueue *q = arg;
+    pk_assets(q);
     for (;;) {
         uint64_t cur = __atomic_load_n(&q->cursor, __ATOMIC_RELAXED);
         size_t pos = (uint32_t)cur, written = cur >> 32;
@@ -100,7 +113,7 @@ static uint32_t PK_MS_ABI pk_worker(void *arg) {
         uint64_t next = ((written + block.raw) << 32) | (pos + block.span);
         if (__atomic_compare_exchange_n(
                 &q->cursor, &cur, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            pk_unpack_block(q->out + written, q->src + pos, block, job->ws, q->ws_len, pk_unbcj);
+            pk_unpack_block(q->out + written, q->src + pos, block, pk_unbcj);
         }
     }
 }
@@ -119,45 +132,40 @@ static unsigned pk_jobs(PkMeta *meta, uint32_t cap) {
     return n;
 }
 
-static void pk_decode(
-    const PackldStubConfig *cfg, PkMeta *meta, uint8_t *target, const uint8_t *payload
-) {
+#ifdef PACKLD_PLZ_LAZY
+#include "lazy_pe.h"
+#endif
+
+static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
+    uint8_t *base = pk_base(cfg);
+    const uint8_t *payload = base + cfg->payload_rva;
+    const PkRestoreSection *sections = (const PkRestoreSection *)(payload + cfg->payload_size);
+    const PkRestoreSection *code = sections;
+    uint32_t old;
+#ifdef PACKLD_PLZ_LAZY
+    const uint32_t first = 1;
+#elif defined(PACKLD_STUB_SINGLE)
+    const uint32_t first = 0;
+#else
+    const uint32_t first = 1;
     unsigned n = pk_jobs(meta, cfg->decode_jobs);
-    size_t ws_len = pk_workspace_size();
-    uint8_t *ws = NULL;
-    if (ws_len) {
-        ws = meta->virtual_alloc(NULL, n * ws_len, MEM_COMMIT_RESERVE, PAGE_READWRITE);
-        if (!ws && n > 1) {
-            n = 1;
-            ws = meta->virtual_alloc(NULL, ws_len, MEM_COMMIT_RESERVE, PAGE_READWRITE);
-        }
-        if (!ws) {
-            __builtin_trap();
-        }
-    }
     // A parallel image can still start on one CPU. The entry thread must
     // drain both queues even if no helper can be started.
-    if (cfg->payload_size > UINT32_MAX || cfg->target_raw_size > UINT32_MAX) {
-        __builtin_trap();
-    }
     PkQueue q = {
-        .src = payload, .out = target,
-        .src_len = cfg->payload_size, .out_size = cfg->target_raw_size,
-        .ws_len = ws_len,
-        .assets = (const uint8_t *)cfg + cfg->image_base_delta + cfg->assets_rva,
+        .src = payload + code->payload_off,
+        .out = base + code->target_rva + code->native_prefix,
+        .src_len = code->payload_size, .out_size = code->raw_size,
+        .assets = base + cfg->assets_rva,
         .asset_len = cfg->assets_len,
     };
-    PkJob jobs[PK_MAX_JOBS];
     void *handles[PK_MAX_JOBS - 1];
     unsigned count = 0;
     for (unsigned i = 1; i < n; ++i) {
-        jobs[i] = (PkJob){ &q, ws ? ws + i * ws_len : NULL };
-        void *h = meta->create_thread(NULL, 0, pk_worker, &jobs[i], 0, NULL);
+        void *h = meta->create_thread(NULL, 0, pk_worker, &q, 0, NULL);
         if (!h) break;
         handles[count++] = h;
     }
-    jobs[0] = (PkJob){ &q, ws };
-    pk_worker(&jobs[0]);
+    pk_worker(&q);
     for (unsigned i = 0; i < count; ++i) {
         if (meta->wait(handles[i], UINT32_MAX) != 0) __builtin_trap();
         meta->close_handle(handles[i]);
@@ -166,58 +174,87 @@ static void pk_decode(
     // range of private pages. Seal it once, after the last writer has joined.
     if (q.asset_len) {
         uint32_t old;
-        uint8_t *out = (uint8_t *)cfg + cfg->image_base_delta + cfg->assets_output_rva;
+        uint8_t *out = base + cfg->assets_output_rva;
         if (!meta->virtual_protect(out, cfg->assets_output_len, PAGE_READONLY, &old))
             __builtin_trap();
     }
-    if (ws) {
-        meta->virtual_free(ws, 0, MEM_RELEASE);
+#endif
+    for (uint32_t i = first; i < cfg->section_count; ++i) {
+        const PkRestoreSection *s = &sections[i];
+        uint8_t *out = base + s->target_rva + s->native_prefix;
+        if (s->final_protect == PAGE_READONLY &&
+            !meta->virtual_protect(out, s->map_size - s->native_prefix, PAGE_READWRITE, &old))
+            __builtin_trap();
+        pk_unpack_blocks(out, s->raw_size, payload + s->payload_off, s->payload_size, pk_unbcj);
+        if (s->filter_kind == PDATA_DELTA) {
+            uint32_t begin = 0, unwind = 0;
+            uint32_t *row = (uint32_t *)out;
+            for (size_t n = s->raw_size / 12; n; --n, row += 3) {
+                row[0] = begin += row[0];
+                row[1] += begin;
+                row[2] = unwind += row[2];
+            }
+        }
     }
+
+    uint64_t slide = (uintptr_t)base - cfg->preferred_base;
+    if (slide) {
+        const uint8_t *gaps = pk_base(cfg) + cfg->reloc_rva;
+        uint32_t rva = 0;
+        for (size_t i = 0; i < cfg->reloc_count; ++i) {
+            unsigned shift = 0, b;
+            do {
+                b = *gaps++;
+                rva += (b & 127u) << shift;
+                shift += 7;
+            } while (b >= 128);
+            uint64_t value = pk_u64(base + rva) + slide;
+            __builtin_memcpy_inline(base + rva, &value, sizeof(value));
+        }
+    }
+    // Publish code only after its data and exception table are read-only.
+    for (uint32_t i = cfg->section_count; i; --i) {
+        const PkRestoreSection *s = &sections[i-1];
+#ifdef PACKLD_PLZ_LAZY
+        if (s == code) break;
+#endif
+        if (s->final_protect == PAGE_READWRITE) continue;
+        size_t start = s->final_protect == PAGE_EXECUTE_READ ? 0 : s->native_prefix;
+        if (!meta->virtual_protect(base + s->target_rva + start, s->map_size - start,
+                                   s->final_protect, &old))
+            __builtin_trap();
+    }
+#ifdef PACKLD_PLZ_LAZY
+    pk_start_paging(cfg, meta);
+#else
+    meta->flush_icache(CURRENT_PROCESS, base + code->target_rva, code->map_size);
+#endif
 }
 
-PK_MS_ABI uintptr_t packld_pe_unpack_once(void) {
+// TLS callbacks pass a module handle. The entry shim passes NULL after
+// saving the original arguments, outside the loader's callback phase.
+PK_MS_ABI uintptr_t packld_pe_tls(void *module) {
     const PackldStubConfig *cfg = pk_cfg();
-    const uint8_t *cfg_addr = (const uint8_t *)cfg;
-    PkMeta *meta = (PkMeta *)(uintptr_t)(cfg_addr + cfg->meta_delta);
+    PkMeta *meta = (PkMeta *)(pk_base(cfg) + cfg->meta_rva);
 
     if (__atomic_load_n(&meta->state, __ATOMIC_ACQUIRE) != 2u) {
         uint32_t expected = 0u;
         if (__atomic_compare_exchange_n(
                 &meta->state, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            uint8_t *target = (uint8_t *)(uintptr_t)(cfg_addr + cfg->target_delta);
-            const uint8_t *payload = cfg_addr + cfg->payload_delta;
-            pk_decode(cfg, meta, target + cfg->native_prefix, payload);
-            if (cfg->reloc_count != 0) {
-                uint64_t actual_base = (uint64_t)(uintptr_t)(cfg_addr + cfg->image_base_delta);
-                uint64_t slide = actual_base - cfg->preferred_base;
-                if (slide != 0) {
-                    const uint32_t *rvas = (const uint32_t *)(uintptr_t)(cfg_addr + cfg->reloc_delta);
-                    for (uint64_t i = 0; i < cfg->reloc_count; i++) {
-                        uint8_t *slot = (uint8_t *)(uintptr_t)(actual_base + rvas[i]);
-                        uint64_t val = pk_u64(slot) + slide;
-                        __builtin_memcpy_inline(slot, &val, sizeof(val));
-                    }
-                }
-            }
-            uint32_t old = 0;
-            if (!meta->virtual_protect(target, (size_t)cfg->target_map_size, PAGE_EXECUTE_READ, &old)) {
-                __builtin_trap();
-            }
-            meta->flush_icache(CURRENT_PROCESS, target, cfg->native_prefix + cfg->target_raw_size);
+            pk_restore(cfg, meta);
             __atomic_store_n(&meta->state, 2u, __ATOMIC_RELEASE);
         } else {
             while (__atomic_load_n(&meta->state, __ATOMIC_ACQUIRE) != 2u) {
             }
         }
     }
-    return (uintptr_t)(cfg_addr + cfg->entry_delta);
-}
-
-PK_MS_ABI void packld_pe_tls(void *dll, uint32_t reason, void *reserved) {
-    (void)dll;
-    (void)reason;
-    (void)reserved;
-    (void)packld_pe_unpack_once();
+#ifdef PACKLD_PLZ_LAZY
+    if (!module && meta->handler && pk_chunks(cfg)->prefetch) {
+        void *thread = meta->create_thread(NULL, 0, pk_prefetch, meta, 0, NULL);
+        if (thread) meta->close_handle(thread);
+    }
+#endif
+    return (uintptr_t)(pk_base(cfg) + cfg->entry_rva);
 }
 
 __attribute__((section(".text.entry"), naked))
@@ -228,9 +265,9 @@ void packld_pe_entry(void) {
         "push %rdx\n"
         "push %r8\n"
         "push %r9\n"
-        // packld_pe_unpack_once already preserves Microsoft nonvolatile registers.
         "sub $40, %rsp\n"
-        "call packld_pe_unpack_once\n"
+        "xor %ecx, %ecx\n"
+        "call packld_pe_tls\n"
         "add $40, %rsp\n"
         "pop %r9\n"
         "pop %r8\n"
@@ -244,7 +281,8 @@ void packld_pe_entry(void) {
         "stp x2, x3, [sp, #32]\n"
         "stp x4, x5, [sp, #48]\n"
         "stp x6, x7, [sp, #64]\n"
-        "bl packld_pe_unpack_once\n"
+        "mov x0, xzr\n"
+        "bl packld_pe_tls\n"
         "mov x16, x0\n"
         "ldp x6, x7, [sp, #64]\n"
         "ldp x4, x5, [sp, #48]\n"

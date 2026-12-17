@@ -79,6 +79,12 @@ static inline void pk_munmap(void *addr, size_t len) {
     (void)pk_syscall6(nr, (uintptr_t)addr, len, 0, 0, 0, 0);
 }
 
+void packld_elf_entry(void);
+
+#ifdef PACKLD_PLZ_LAZY
+#include "lazy_elf.h"
+#endif
+
 __attribute__((noinline, noreturn))
 void packld_elf_stage2(
     uintptr_t orig_sp,
@@ -101,28 +107,32 @@ void packld_elf_stage2(
         __builtin_trap();
     }
 
-    void *ws = NULL;
-    size_t ws_len = pk_workspace_size();
-    if (ws_len) {
-        ws = pk_mmap(NULL, ws_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
-    }
-
+#ifndef PACKLD_PLZ_LAZY
     pk_unpack_blocks(
         (uint8_t *)target_va,
         (size_t)cfg->target_raw_size,
         tmp + stub_pages,
         (size_t)cfg->payload_size,
-        ws,
-        ws_len,
         pk_unbcj);
+#endif
 
-    if (ws) {
-        pk_munmap(ws, ws_len);
+    if (cfg->ro_payload_size) {
+        uint8_t *ro = (uint8_t *)(orig_cfg_va + cfg->ro_delta);
+        if (pk_mmap(ro, cfg->ro_map_size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != ro)
+            __builtin_trap();
+        pk_unpack_blocks(ro, cfg->ro_raw_size, tmp + stub_pages + cfg->payload_size,
+                         cfg->ro_payload_size, pk_unbcj);
+        pk_mprotect(ro, cfg->ro_map_size, PROT_READ);
     }
 
+#ifdef PACKLD_PLZ_LAZY
+    pk_start_paging((uintptr_t *)orig_sp, (uint8_t *)target_va, tmp + stub_pages, payload_pages);
+#else
     pk_flush_icache(target_va, (size_t)cfg->target_raw_size);
     pk_mprotect((void *)target_va, (size_t)cfg->target_map_size, PROT_READ | PROT_EXEC);
     pk_munmap(tmp + stub_pages, payload_pages);
+#endif
 
 #ifdef __x86_64__
     __asm__ volatile(
@@ -147,8 +157,6 @@ void packld_elf_stage2(
     __builtin_unreachable();
 }
 
-void packld_elf_entry(void);
-
 typedef void (*stage2_fn)(uintptr_t, uintptr_t, uintptr_t, uint8_t *, size_t, size_t);
 
 __attribute__((noreturn))
@@ -158,15 +166,21 @@ void packld_elf_stage1(uintptr_t orig_sp, uintptr_t orig_fini) {
     const uint8_t *stub_start = (const uint8_t *)&packld_elf_entry;
     size_t page = (size_t)cfg->page_size;
     size_t stub_pages = ((size_t)cfg->stub_size + page - 1u) & ~(page - 1u);
-    size_t payload_pages = ((size_t)cfg->payload_size + page - 1u) & ~(page - 1u);
+    size_t payload_pages = (cfg->payload_size + cfg->ro_payload_size + page - 1u) & ~(page - 1u);
+    size_t allocation = stub_pages + payload_pages;
+#ifdef PACKLD_PLZ_LAZY
+    allocation += sizeof(PkElfPages) + (cfg->target_raw_size + PK_CHUNK - 1) / PK_CHUNK;
+#endif
 
     uint8_t *tmp = (uint8_t *)pk_mmap(
         NULL,
-        stub_pages + payload_pages,
+        allocation,
         PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS);
     memcpy(tmp, stub_start, (size_t)cfg->stub_size);
     memcpy(tmp + stub_pages, cfg_addr + cfg->payload_delta, (size_t)cfg->payload_size);
+    if (cfg->ro_payload_size)
+        memcpy(tmp + stub_pages + cfg->payload_size, cfg_addr + cfg->ro_delta, cfg->ro_payload_size);
     pk_flush_icache((uintptr_t)tmp, (size_t)cfg->stub_size);
     pk_mprotect(tmp, stub_pages, PROT_READ | PROT_EXEC);
 

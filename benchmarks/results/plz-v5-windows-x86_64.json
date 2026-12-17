@@ -1,0 +1,1320 @@
+{
+  "format": "PLZ v5",
+  "host": {
+    "os": "Windows 11 x86-64 10.0.26300",
+    "cpu": "Intel Core Ultra 9 285H",
+    "rustc": "1.100.1",
+    "msvc": "14.52.37025",
+    "clang": "23.1.3"
+  },
+  "measurement": {
+    "corpus": "Identical inputs from target/phase2. Sizes include the block prefix, context map, dictionary, quantized frequencies, extra bits, refill words and final 16 bytes of states. They exclude the enclosing 8-byte record header and file padding.",
+    "parser": "Release optimization, lazy seed and up to two backward pricing passes per variant. Each run compares complete encoded candidates, including staged modes.",
+    "contexts": "High bits use the preceding output byte shifted right by five (8 rows) or four (16 rows). Adaptive also compares entropy-clustered assignments of all 256 predecessor bytes. Each primary row has 256 slots. One shared 512-slot table codes escaped symbols.",
+    "staged_only": "Order-1 disabled. The staged modes use four rANS lanes.",
+    "decoder": "Windows x86-64, QueryPerformanceCounter, 21 rounds per input. Cyclic order of v5 full, v5 single and Milestone A v4 full. One untimed byte comparison per variant. Timings include model construction and exclude inverse BCJ. Rates use uncompressed MiB divided by median decode time.",
+    "startup": "Warm launches of benchmarks/probe.rs, 6 warmups and 30 balanced rounds. Microseconds to first flushed output line. Exit status and complete output checked against native."
+  },
+  "blocks": {
+    "driver.text.bcj": {
+      "input": {
+        "bytes": 1048576,
+        "sha256": "57bc9ecaa5071acd1298f25cb4bc480277ff9228f7220eabb8c4f2079a456a2f"
+      },
+      "v4": {
+        "bytes": 390821,
+        "sha256": "484f8f0843f393e39353f41db9d1ba762cb4049847a6e7f4ca90e5b8d29d31eb"
+      },
+      "v5": {
+        "bytes": 370888,
+        "sha256": "30f2aba6000c7f2094fb61a7031d3c40d646caed78a2bf5dd7a54ccff29c8b7c",
+        "mode": "order1",
+        "literal_count": 173042,
+        "token_count": 103190
+      },
+      "variants": {
+        "staged_only": {
+          "bytes": 383149,
+          "mode": "direct",
+          "grouping": "staged",
+          "header_bytes": 506,
+          "context_map_bytes": 0,
+          "sequence_table_bytes": 238,
+          "literal_table_bytes": 256,
+          "extra_bytes": 72845,
+          "refill_bytes": 309782,
+          "state_bytes": 16
+        },
+        "high_bits_8": {
+          "bytes": 377620,
+          "mode": "order1",
+          "grouping": "high_bits",
+          "header_bytes": 1847,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 295,
+          "literal_table_bytes": 1284,
+          "extra_bytes": 67861,
+          "refill_bytes": 307896,
+          "state_bytes": 16
+        },
+        "high_bits_16": {
+          "bytes": 377079,
+          "mode": "order1",
+          "grouping": "high_bits",
+          "header_bytes": 2773,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 294,
+          "literal_table_bytes": 2211,
+          "extra_bytes": 66356,
+          "refill_bytes": 307934,
+          "state_bytes": 16
+        },
+        "adaptive_8": {
+          "bytes": 371745,
+          "mode": "order1",
+          "grouping": "learned",
+          "header_bytes": 1710,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 290,
+          "literal_table_bytes": 1152,
+          "extra_bytes": 62767,
+          "refill_bytes": 307252,
+          "state_bytes": 16
+        },
+        "adaptive_16": {
+          "bytes": 370888,
+          "mode": "order1",
+          "grouping": "learned",
+          "header_bytes": 2443,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 298,
+          "literal_table_bytes": 1877,
+          "extra_bytes": 60083,
+          "refill_bytes": 308346,
+          "state_bytes": 16
+        }
+      },
+      "decodes_per_batch": 11,
+      "decode": {
+        "v5_full": {
+          "p50_us": 2369.4091,
+          "mib_per_s": 422.05,
+          "samples_us": [
+            2199.6364,
+            2559.8364,
+            2170.6455,
+            2282.8909,
+            2181.7636,
+            2468.2091,
+            2136.7818,
+            2369.4091,
+            2708.9091,
+            2509.0818,
+            2147.6909,
+            2621.6182,
+            2637.9091,
+            2684.4727,
+            3475.7545,
+            2191.1,
+            2244.4909,
+            2273.5455,
+            3358.0818,
+            2371.9364,
+            2154.1091
+          ]
+        },
+        "v5_single": {
+          "p50_us": 2703.2818,
+          "mib_per_s": 369.92,
+          "samples_us": [
+            2703.2818,
+            2391.1182,
+            2404.8727,
+            2379.1182,
+            2412.4,
+            2450.1364,
+            2920.4364,
+            2639.5091,
+            2574.8091,
+            2584.8182,
+            2849.0545,
+            3069.6091,
+            3004.2,
+            2349.0364,
+            2903.9455,
+            2965.2,
+            3113.0636,
+            2768.7091,
+            3031.1727,
+            2292.1273,
+            3251.0273
+          ]
+        },
+        "v4_full": {
+          "p50_us": 1571.5364,
+          "mib_per_s": 636.32,
+          "samples_us": [
+            1365.9455,
+            1420.7545,
+            1571.5364,
+            1391.9727,
+            1394.0091,
+            1355.3364,
+            1403.4545,
+            1386.2182,
+            1759.1364,
+            1795.8182,
+            1713.1273,
+            1660.9182,
+            1979.8182,
+            1924.1727,
+            1572.9727,
+            1465.3545,
+            2120.1636,
+            1353.6273,
+            1425.0091,
+            1780.4364,
+            1575.5727
+          ]
+        }
+      }
+    },
+    "plain.text.bcj": {
+      "input": {
+        "bytes": 81510,
+        "sha256": "f332befb42d28c7a8e28042d79806a23173cd1cbcf16dd0af2edba59c9ce7900"
+      },
+      "v4": {
+        "bytes": 40521,
+        "sha256": "2430fc8987ba3fbe40f0eaf671024a983673184ec2d118785b71e4d77a35f8d5"
+      },
+      "v5": {
+        "bytes": 38703,
+        "sha256": "3b3ff4b5970389b7650de31a368a07152f51652f00e09ed98d74db10269f6c3d",
+        "mode": "order1",
+        "literal_count": 24115,
+        "token_count": 9062
+      },
+      "variants": {
+        "staged_only": {
+          "bytes": 39938,
+          "mode": "direct",
+          "grouping": "staged",
+          "header_bytes": 469,
+          "context_map_bytes": 0,
+          "sequence_table_bytes": 201,
+          "literal_table_bytes": 256,
+          "extra_bytes": 4735,
+          "refill_bytes": 34718,
+          "state_bytes": 16
+        },
+        "high_bits_8": {
+          "bytes": 39592,
+          "mode": "order1",
+          "grouping": "high_bits",
+          "header_bytes": 1149,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 253,
+          "literal_table_bytes": 628,
+          "extra_bytes": 4335,
+          "refill_bytes": 34092,
+          "state_bytes": 16
+        },
+        "high_bits_16": {
+          "bytes": 39551,
+          "mode": "order1",
+          "grouping": "high_bits",
+          "header_bytes": 1327,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 245,
+          "literal_table_bytes": 814,
+          "extra_bytes": 4262,
+          "refill_bytes": 33946,
+          "state_bytes": 16
+        },
+        "adaptive_8": {
+          "bytes": 38896,
+          "mode": "order1",
+          "grouping": "learned",
+          "header_bytes": 1135,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 253,
+          "literal_table_bytes": 614,
+          "extra_bytes": 3997,
+          "refill_bytes": 33748,
+          "state_bytes": 16
+        },
+        "adaptive_16": {
+          "bytes": 38703,
+          "mode": "order1",
+          "grouping": "learned",
+          "header_bytes": 1419,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 248,
+          "literal_table_bytes": 903,
+          "extra_bytes": 3782,
+          "refill_bytes": 33486,
+          "state_bytes": 16
+        }
+      },
+      "decodes_per_batch": 129,
+      "decode": {
+        "v5_full": {
+          "p50_us": 250.9783,
+          "mib_per_s": 309.72,
+          "samples_us": [
+            289.0194,
+            252.624,
+            283.4333,
+            248.8101,
+            248.9349,
+            252.924,
+            248.5419,
+            251.276,
+            255.6473,
+            244.7481,
+            250.9783,
+            251.2605,
+            253.855,
+            246.2093,
+            247.5806,
+            250.8791,
+            277.2434,
+            244.0589,
+            247.6721,
+            246.9481,
+            261.1388
+          ]
+        },
+        "v5_single": {
+          "p50_us": 275.4302,
+          "mib_per_s": 282.23,
+          "samples_us": [
+            315.8907,
+            335.8194,
+            275.4302,
+            283.1721,
+            262.3899,
+            265.7922,
+            268.6868,
+            306.9473,
+            262.938,
+            260.4496,
+            262.9969,
+            273.4008,
+            305.338,
+            265.545,
+            284.9023,
+            289.7,
+            263.4884,
+            281.3899,
+            282.1155,
+            294.0085,
+            267.9341
+          ]
+        },
+        "v4_full": {
+          "p50_us": 128.7775,
+          "mib_per_s": 603.63,
+          "samples_us": [
+            124.1876,
+            174.1054,
+            148.0031,
+            128.0566,
+            155.4721,
+            128.7775,
+            164.9581,
+            128.9752,
+            131.7364,
+            126.6512,
+            127.407,
+            139.0729,
+            127.7194,
+            125.5907,
+            128.4752,
+            154.076,
+            126.493,
+            150.8434,
+            128.2752,
+            131.5496,
+            125.4543
+          ]
+        }
+      }
+    },
+    "driver.rdata": {
+      "input": {
+        "bytes": 669254,
+        "sha256": "b198dd918365f41c53797bacb832f2c2fd5911efe401e68084ab7f0948687fa0"
+      },
+      "v4": {
+        "bytes": 190587,
+        "sha256": "b853d5dda44575088088ad09cb4c045f263a5c7bafcbfe7475fe548acfcb6fb6"
+      },
+      "v5": {
+        "bytes": 184083,
+        "sha256": "876aaf76a063fe12468721be35192f6e872b2599426bbb52f4e9f45eff498897",
+        "mode": "direct",
+        "literal_count": 82533,
+        "token_count": 58826
+      },
+      "variants": {
+        "staged_only": {
+          "bytes": 184083,
+          "mode": "direct",
+          "grouping": "staged",
+          "header_bytes": 507,
+          "context_map_bytes": 0,
+          "sequence_table_bytes": 239,
+          "literal_table_bytes": 256,
+          "extra_bytes": 19270,
+          "refill_bytes": 164290,
+          "state_bytes": 16
+        },
+        "high_bits_8": {
+          "bytes": 184083,
+          "mode": "direct",
+          "grouping": "staged",
+          "header_bytes": 507,
+          "context_map_bytes": 0,
+          "sequence_table_bytes": 239,
+          "literal_table_bytes": 256,
+          "extra_bytes": 19270,
+          "refill_bytes": 164290,
+          "state_bytes": 16
+        },
+        "high_bits_16": {
+          "bytes": 184083,
+          "mode": "direct",
+          "grouping": "staged",
+          "header_bytes": 507,
+          "context_map_bytes": 0,
+          "sequence_table_bytes": 239,
+          "literal_table_bytes": 256,
+          "extra_bytes": 19270,
+          "refill_bytes": 164290,
+          "state_bytes": 16
+        },
+        "adaptive_8": {
+          "bytes": 184489,
+          "mode": "order1",
+          "grouping": "learned",
+          "header_bytes": 2009,
+          "context_map_bytes": 256,
+          "sequence_table_bytes": 297,
+          "literal_table_bytes": 1444,
+          "extra_bytes": 18178,
+          "refill_bytes": 164286,
+          "state_bytes": 16
+        },
+        "adaptive_16": {
+          "bytes": 184083,
+          "mode": "direct",
+          "grouping": "staged",
+          "header_bytes": 507,
+          "context_map_bytes": 0,
+          "sequence_table_bytes": 239,
+          "literal_table_bytes": 256,
+          "extra_bytes": 19270,
+          "refill_bytes": 164290,
+          "state_bytes": 16
+        }
+      },
+      "decodes_per_batch": 16,
+      "decode": {
+        "v5_full": {
+          "p50_us": 855.55,
+          "mib_per_s": 746.01,
+          "samples_us": [
+            844.7,
+            861.1125,
+            855.55,
+            879.875,
+            871.3438,
+            851.575,
+            891.6688,
+            939.8813,
+            857.9937,
+            910.2875,
+            841.1938,
+            838.2938,
+            831.5938,
+            829.4312,
+            829.8,
+            872.325,
+            920.4,
+            829.7812,
+            835.4438,
+            1058.675,
+            830.2563
+          ]
+        },
+        "v5_single": {
+          "p50_us": 973.2875,
+          "mib_per_s": 655.77,
+          "samples_us": [
+            967.0063,
+            1021.0187,
+            946.5812,
+            976.3,
+            1002.775,
+            955.6375,
+            960.3312,
+            923.275,
+            1284.8937,
+            925.4813,
+            1127.4313,
+            935.0875,
+            1083.5125,
+            926.3563,
+            973.2875,
+            1108.3063,
+            922.5438,
+            1169.4813,
+            931.8312,
+            1120.0312,
+            1011.8438
+          ]
+        },
+        "v4_full": {
+          "p50_us": 757.4438,
+          "mib_per_s": 842.64,
+          "samples_us": [
+            850.2062,
+            749.675,
+            743.9937,
+            758.375,
+            757.4438,
+            807.5312,
+            934.0938,
+            808.8875,
+            744.4688,
+            737.5562,
+            740.5187,
+            1047.8187,
+            739.775,
+            745.8875,
+            736.5063,
+            740.4688,
+            767.4562,
+            895.2812,
+            799.5063,
+            756.75,
+            914.6812
+          ]
+        }
+      }
+    }
+  },
+  "context_selection": {
+    "total_bytes": {
+      "staged_only": 607170,
+      "high_bits_8": 601295,
+      "high_bits_16": 600713,
+      "adaptive_8": 595130,
+      "adaptive_16": 593674
+    },
+    "selected_contexts": 16
+  },
+  "runtime": {
+    "runtime_bytes": 95126,
+    "packld": {
+      "x86_64-windows-plz": {
+        "text": 3021,
+        "rodata": 0,
+        "decoder": 3021,
+        "stub": 4972
+      },
+      "x86_64-windows-plz_lazy": {
+        "text": 3021,
+        "rodata": 0,
+        "decoder": 3021,
+        "stub": 5756
+      },
+      "x86_64-windows-plz_single": {
+        "text": 1952,
+        "rodata": 0,
+        "decoder": 1952,
+        "stub": 2688
+      },
+      "x86_64-linux-plz": {
+        "text": 2928,
+        "rodata": 0,
+        "decoder": 2928,
+        "stub": 3912
+      },
+      "x86_64-linux-plz_lazy": {
+        "text": 2967,
+        "rodata": 0,
+        "decoder": 2967,
+        "stub": 6093
+      },
+      "aarch64-windows-plz": {
+        "text": 3424,
+        "rodata": 0,
+        "decoder": 3424,
+        "stub": 5540
+      },
+      "aarch64-windows-plz_lazy": {
+        "text": 3424,
+        "rodata": 0,
+        "decoder": 3424,
+        "stub": 6420
+      },
+      "aarch64-windows-plz_single": {
+        "text": 3128,
+        "rodata": 0,
+        "decoder": 3128,
+        "stub": 4284
+      },
+      "aarch64-linux-plz": {
+        "text": 3396,
+        "rodata": 0,
+        "decoder": 3396,
+        "stub": 4672
+      },
+      "aarch64-linux-plz_lazy": {
+        "text": 3340,
+        "rodata": 0,
+        "decoder": 3340,
+        "stub": 7093
+      }
+    }
+  },
+  "plain_exe": {
+    "common_flags": "--edition=2024 -Ccodegen-units=1 -Cstrip=symbols -Cpanic=unwind",
+    "msvc": {
+      "linker": "link.exe",
+      "flags": "-Copt-level=2",
+      "orders": [
+        [
+          "native",
+          "v5",
+          "phase2"
+        ],
+        [
+          "v5",
+          "phase2",
+          "native"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "phase2",
+          "native"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "native",
+          "v5",
+          "phase2"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "native",
+          "v5",
+          "phase2"
+        ],
+        [
+          "v5",
+          "phase2",
+          "native"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "native",
+          "v5",
+          "phase2"
+        ],
+        [
+          "v5",
+          "phase2",
+          "native"
+        ]
+      ],
+      "variants": {
+        "native": {
+          "bytes": 134656,
+          "sha256": "5854291102873c54cdbc836b197e0c43921a60f5ac783d27669ef3cdfdfa6866",
+          "p50_us": 5452.0,
+          "start_us": [
+            4874,
+            5488,
+            5079,
+            5409,
+            5658,
+            5320,
+            4665,
+            5541,
+            4926,
+            5342,
+            5524,
+            5474,
+            4326,
+            5604,
+            5731,
+            4667,
+            4988,
+            5430,
+            5912,
+            5656,
+            4753,
+            5587,
+            5648,
+            5582,
+            5780,
+            5591,
+            4714,
+            10285,
+            5221,
+            4687
+          ],
+          "rwx_sections": 0
+        },
+        "phase2": {
+          "bytes": 76288,
+          "sha256": "e485383f28be0fbeaaa89a85832484a2703b525f0f8c41dca3438be5210162e7",
+          "p50_us": 6393.0,
+          "start_us": [
+            6394,
+            7337,
+            7214,
+            5279,
+            8035,
+            6895,
+            6392,
+            5249,
+            5694,
+            6127,
+            7098,
+            8354,
+            7492,
+            5553,
+            6786,
+            5592,
+            5182,
+            5267,
+            6734,
+            7089,
+            6413,
+            6044,
+            5130,
+            6755,
+            6149,
+            5098,
+            4955,
+            4458,
+            8258,
+            8521
+          ],
+          "rwx_sections": 0
+        },
+        "v5": {
+          "bytes": 74240,
+          "sha256": "d3a74f7f131779aa43e6ee44b84b751cc4d8b13f9ca257b04ce06c1bd404cdb8",
+          "p50_us": 6186.0,
+          "start_us": [
+            5490,
+            6230,
+            7305,
+            6217,
+            6533,
+            6787,
+            8516,
+            5530,
+            5082,
+            5467,
+            6898,
+            7079,
+            4771,
+            5975,
+            6155,
+            5590,
+            5753,
+            6895,
+            8036,
+            6546,
+            6238,
+            7723,
+            6078,
+            6728,
+            5844,
+            6637,
+            5198,
+            5842,
+            5415,
+            6114
+          ],
+          "rwx_sections": 0
+        }
+      }
+    },
+    "lld": {
+      "linker": "lld-link.exe",
+      "flags": "-Copt-level=s -Clto=fat -Cllvm-args=-inline-threshold=40 -Clink-arg=/merge:.tls=.data -Clink-arg=/debug:none",
+      "orders": [
+        [
+          "v5",
+          "phase2",
+          "native"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "native",
+          "v5",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "native",
+          "v5",
+          "phase2"
+        ],
+        [
+          "v5",
+          "phase2",
+          "native"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "native",
+          "phase2",
+          "v5"
+        ],
+        [
+          "phase2",
+          "v5",
+          "native"
+        ],
+        [
+          "v5",
+          "native",
+          "phase2"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "native",
+          "v5",
+          "phase2"
+        ],
+        [
+          "v5",
+          "phase2",
+          "native"
+        ],
+        [
+          "v5",
+          "phase2",
+          "native"
+        ],
+        [
+          "phase2",
+          "native",
+          "v5"
+        ],
+        [
+          "native",
+          "v5",
+          "phase2"
+        ]
+      ],
+      "variants": {
+        "native": {
+          "bytes": 114688,
+          "sha256": "2850eb1bd5dc1f9aecd266942ac2c99909e005c6b7abbfe432615325d4a2b349",
+          "p50_us": 5554.5,
+          "start_us": [
+            6278,
+            5642,
+            5394,
+            4233,
+            6082,
+            5586,
+            4931,
+            5736,
+            5716,
+            6545,
+            5270,
+            5442,
+            6090,
+            5042,
+            5752,
+            4555,
+            4433,
+            4554,
+            4872,
+            6849,
+            4971,
+            7343,
+            5523,
+            5982,
+            6001,
+            5211,
+            5952,
+            5629,
+            5510,
+            4711
+          ],
+          "rwx_sections": 0
+        },
+        "phase2": {
+          "bytes": 64000,
+          "sha256": "e1f97f7ed6dc4a039b380f47e1db10a9dcaec9ae4ff745368f1c81ce36048ebc",
+          "p50_us": 5676.5,
+          "start_us": [
+            6477,
+            6728,
+            5573,
+            4799,
+            5937,
+            5728,
+            5729,
+            5960,
+            6168,
+            6081,
+            6211,
+            5525,
+            5367,
+            5747,
+            4518,
+            5215,
+            5807,
+            5073,
+            5069,
+            5162,
+            4908,
+            4634,
+            5820,
+            5625,
+            6178,
+            6198,
+            6171,
+            5479,
+            5277,
+            5157
+          ],
+          "rwx_sections": 0
+        },
+        "v5": {
+          "bytes": 62464,
+          "sha256": "98d48cad22545937f1d7ae45c1ebe9eea0c0d3eb03767c14414d9ef0242a4c3d",
+          "p50_us": 5953.0,
+          "start_us": [
+            6329,
+            6688,
+            5404,
+            6319,
+            5983,
+            5923,
+            6095,
+            6042,
+            5777,
+            6013,
+            5499,
+            5660,
+            5312,
+            5491,
+            5080,
+            5706,
+            6429,
+            5219,
+            5167,
+            5143,
+            5421,
+            6202,
+            6278,
+            5632,
+            6286,
+            6134,
+            5853,
+            6140,
+            6012,
+            9730
+          ],
+          "rwx_sections": 0
+        }
+      }
+    }
+  },
+  "self_link": {
+    "profile": "release",
+    "RUSTFLAGS": "-Ctarget-feature=+crt-static",
+    "PACKLD_ALGORITHM": "plz",
+    "stage_jobs": [
+      1,
+      8
+    ],
+    "native": {
+      "bytes": 1503232,
+      "sha256": "a83581565dc17a95f150fb8c3fb5aa0b8a35b24faff95c28e82ec1b9b7cc3740",
+      "rwx_sections": 0
+    },
+    "fixture": "tests/fixtures/plain.rs",
+    "off": {
+      "stage1": {
+        "bytes": 531968,
+        "sha256": "171b182215589eaed4c99e6441afc31f512e62c67d70d2f8f106efba08750f01",
+        "rwx_sections": 0
+      },
+      "stage2": {
+        "bytes": 531968,
+        "sha256": "171b182215589eaed4c99e6441afc31f512e62c67d70d2f8f106efba08750f01",
+        "rwx_sections": 0
+      },
+      "fixture_all_drivers": {
+        "bytes": 77824,
+        "sha256": "3937fb6410c4e2a1e2bf2bd911cf8313be2585e9f5bb0ad790a0f229e8ded074",
+        "rwx_sections": 0
+      }
+    },
+    "on": {
+      "stage1": {
+        "bytes": 605184,
+        "sha256": "895cebaacdb68e08f985cca8f11a0bbaeb7de4a75760057db9baf7c4665a0584",
+        "rwx_sections": 0
+      },
+      "stage2": {
+        "bytes": 605184,
+        "sha256": "895cebaacdb68e08f985cca8f11a0bbaeb7de4a75760057db9baf7c4665a0584",
+        "rwx_sections": 0
+      },
+      "fixture_all_drivers": {
+        "bytes": 83456,
+        "sha256": "6c58a0f5f1c487f65a541a1f9a5ab3d391d48734bdb1155d16ff155beb1711ab",
+        "rwx_sections": 0
+      }
+    }
+  },
+  "verification": {
+    "oracle": "Rust cumulative-frequency decoder with raw and empty block handling. Every output was compared byte-for-byte with the source. Pair case names give the distance of a two-byte match.",
+    "targets": [
+      "Windows x86-64 native",
+      "AArch64 Unicorn 2.1.4"
+    ],
+    "passed_per_target": {
+      "portable_c": 18,
+      "full_asm": 18,
+      "compact_asm": 16
+    },
+    "cases": {
+      "driver.rdata": {
+        "raw_bytes": 669254,
+        "stored_bytes": 184083,
+        "mode": "direct",
+        "compact": true,
+        "decoded_sha256": "b198dd918365f41c53797bacb832f2c2fd5911efe401e68084ab7f0948687fa0"
+      },
+      "driver.text.bcj": {
+        "raw_bytes": 1048576,
+        "stored_bytes": 370888,
+        "mode": "order1",
+        "compact": true,
+        "decoded_sha256": "57bc9ecaa5071acd1298f25cb4bc480277ff9228f7220eabb8c4f2079a456a2f"
+      },
+      "empty": {
+        "raw_bytes": 0,
+        "stored_bytes": 0,
+        "mode": "empty",
+        "compact": true,
+        "decoded_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "incompressible": {
+        "raw_bytes": 131072,
+        "stored_bytes": 131072,
+        "mode": "raw",
+        "compact": true,
+        "decoded_sha256": "5dbd47714bb443a6bf6789395743886e4fbb4ebe18e0a554082e78e36dfa1780"
+      },
+      "pair-1048574": {
+        "raw_bytes": 1048576,
+        "stored_bytes": 65,
+        "mode": "direct",
+        "compact": true,
+        "decoded_sha256": "7e31e5962974900441e745f400f9dc5060c7a21acfd97f197b4cbece12fed3d8"
+      },
+      "pair-16": {
+        "raw_bytes": 258,
+        "stored_bytes": 60,
+        "mode": "direct",
+        "compact": true,
+        "decoded_sha256": "79936db607523a9cbef6a02289ef8a04a724f52d7c1715fcfe8c272d35f9dfe5"
+      },
+      "pair-263": {
+        "raw_bytes": 265,
+        "stored_bytes": 62,
+        "mode": "direct",
+        "compact": true,
+        "decoded_sha256": "d079a8d62e1459e66c30d946f09369f863f4e5e016cc490f1116971eafd87f28"
+      },
+      "plain.text.bcj": {
+        "raw_bytes": 81510,
+        "stored_bytes": 38703,
+        "mode": "order1",
+        "compact": true,
+        "decoded_sha256": "f332befb42d28c7a8e28042d79806a23173cd1cbcf16dd0af2edba59c9ce7900"
+      },
+      "position": {
+        "raw_bytes": 65536,
+        "stored_bytes": 49447,
+        "mode": "position",
+        "compact": true,
+        "decoded_sha256": "abb31de4eac1a9d0727fdc21733fd7e18f0320817208690a8ddcec364b490a84"
+      },
+      "previous": {
+        "raw_bytes": 65536,
+        "stored_bytes": 49481,
+        "mode": "previous",
+        "compact": true,
+        "decoded_sha256": "d032099ae8c928f0545003b81e342ff255c7f68d5bf0ac8cd3d6bcc7aaecd00a"
+      },
+      "records": {
+        "raw_bytes": 130504,
+        "stored_bytes": 3948,
+        "mode": "delta",
+        "compact": false,
+        "decoded_sha256": "1c0544aa8afd48d5fef2afe28e1d2abe707b386586abe57e61b0ddff6d7e9bf5"
+      },
+      "repeat": {
+        "raw_bytes": 1048576,
+        "stored_bytes": 2,
+        "mode": "repeat",
+        "compact": true,
+        "decoded_sha256": "01af75f29fcdafd0156ec8442b56b71f14110d2eef55464f5d27561af28d31e1"
+      },
+      "tiny-1": {
+        "raw_bytes": 1,
+        "stored_bytes": 1,
+        "mode": "raw",
+        "compact": true,
+        "decoded_sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+      },
+      "tiny-15": {
+        "raw_bytes": 15,
+        "stored_bytes": 15,
+        "mode": "raw",
+        "compact": true,
+        "decoded_sha256": "7071fc3188fde7e7e500d4768f1784bede1a22e991648dcab9dc3219acff1d4c"
+      },
+      "tiny-2": {
+        "raw_bytes": 2,
+        "stored_bytes": 2,
+        "mode": "raw",
+        "compact": true,
+        "decoded_sha256": "b413f47d13ee2fe6c845b2ee141af81de858df4ec549a58b7970bb96645bc8d2"
+      },
+      "tiny-3": {
+        "raw_bytes": 3,
+        "stored_bytes": 3,
+        "mode": "raw",
+        "compact": true,
+        "decoded_sha256": "ae4b3280e56e2faf83f414a6e3dabe9d5fbe18976544c05fed121accb85b53fc"
+      },
+      "tiny-31": {
+        "raw_bytes": 31,
+        "stored_bytes": 31,
+        "mode": "raw",
+        "compact": true,
+        "decoded_sha256": "4f23c2ca8c5c962e50cd31e221bfb6d0adca19111dca8e0c62598ff146dd19c4"
+      },
+      "walk3": {
+        "raw_bytes": 131072,
+        "stored_bytes": 26021,
+        "mode": "delta",
+        "compact": false,
+        "decoded_sha256": "3f51a27c8725a4a483f4c44babf35d545b38832808b97516a3bb0b22ec74399c"
+      }
+    }
+  }
+}

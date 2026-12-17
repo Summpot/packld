@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn sparse_reads_batch_short_members_and_detect_embedded_bitcode() {
-        use crate::config::{Codec, Data, DebugFormat};
+        use crate::config::{Data, DebugFormat};
         use std::io::Cursor;
 
         struct Meter<'a> {
@@ -334,7 +334,6 @@ mod tests {
 
         let policy = Policy {
             shuffle: true,
-            codec: Codec::Zstd(3),
             min_bytes: 128 * 1024,
             group_readonly: true,
             data: Data::Auto,

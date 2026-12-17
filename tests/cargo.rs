@@ -67,7 +67,8 @@ fn workspace_cargo(root: &Path, target: &str) -> Command {
     cmd
 }
 
-fn test_workspace(codec: &str, profiles: &[&str]) {
+#[test]
+fn plz_workspace_proc_macro_cdylib_tests_and_lto() {
     let dir = tempfile::Builder::new()
         .prefix("packld workspace ")
         .tempdir()
@@ -93,9 +94,7 @@ fn test_workspace(codec: &str, profiles: &[&str]) {
     .unwrap();
     let cargo = |args: &[&str]| {
         let mut cmd = workspace_cargo(root, &target);
-        cmd.arg("--offline")
-            .args(args)
-            .env("PACKLD_ALGORITHM", codec);
+        cmd.arg("--offline").args(args);
         if target != host {
             cmd.arg("--target").arg(&target);
         }
@@ -131,9 +130,9 @@ fn test_workspace(codec: &str, profiles: &[&str]) {
     cargo(&["test", "--workspace", "--all-targets"]);
     #[cfg(windows)]
     if target.ends_with("-windows-gnu") || target.ends_with("-windows-gnullvm") {
-        mingw::exercise(root, &target, codec);
+        mingw::exercise(root, &target);
     }
-    for profile in profiles {
+    for profile in ["thin", "fat"] {
         let out = cargo(&["run", "-p", "fixture_app", "--profile", profile]);
         assert_eq!(out.stdout, answer.as_bytes());
         let messages = String::from_utf8_lossy(&out.stderr);
@@ -142,16 +141,6 @@ fn test_workspace(codec: &str, profiles: &[&str]) {
             "missing packed {profile} data\n{messages}"
         );
     }
-}
-
-#[test]
-fn workspace_proc_macro_cdylib_tests_and_lto() {
-    test_workspace("zstd", &["thin", "fat"]);
-}
-
-#[test]
-fn misa77_workspace() {
-    test_workspace("misa77", &[]);
 }
 
 // CI runs the cross-linked binaries on an Arm64 host. Local tests can

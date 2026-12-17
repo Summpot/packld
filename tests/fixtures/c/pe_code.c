@@ -26,7 +26,7 @@ struct Row {
     uint8_t bytes[32760];
 };
 extern const struct Row rows[256];
-extern const uint8_t noise[524295];
+extern const uint8_t noise[NOISE_LEN];
 extern const uint8_t first_table[131071], second_table[131089];
 
 static int check_table(const uint8_t *p, size_t size, uint8_t value) {

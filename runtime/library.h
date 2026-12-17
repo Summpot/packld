@@ -49,7 +49,7 @@ void packld_aot_init(void) {
 #else
         if (PACKLD_IMPORT(mprotect)(text, mapped, 3 /* READ | WRITE */)) __builtin_trap();
 #endif
-        decode_blocks(text, raw, copy, stored, pk_unbcj);
+        pk_unpack_blocks(text, raw, copy, stored, pk_unbcj);
         pk_flush_icache((uintptr_t)text, raw);
         if (PACKLD_IMPORT(mprotect)(text, mapped, 5 /* READ | EXEC */)) __builtin_trap();
         PACKLD_IMPORT(free)(copy);

@@ -2,7 +2,7 @@ use super::{PACKLD, run};
 use std::{env, path::Path, process::Command};
 
 /// Runs on a Windows host of the same architecture as the selected GNU target.
-pub fn exercise(root: &Path, target: &str, codec: &str) {
+pub fn exercise(root: &Path, target: &str) {
     let arch = target.split('-').next().unwrap();
     let compiler = format!("{arch}-w64-mingw32-gcc");
     let cxx = format!("{arch}-w64-mingw32-g++");
@@ -15,7 +15,7 @@ pub fn exercise(root: &Path, target: &str, codec: &str) {
                 cmd.env_remove(key);
             }
         }
-        cmd.env("PACKLD_ALGORITHM", codec)
+        cmd.env("PACKLD_ALGORITHM", "plz")
             .env("PACKLD_TRACE", "1")
             .env("PACKLD_DATA", "marked");
         cmd

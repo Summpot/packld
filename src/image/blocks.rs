@@ -2,33 +2,255 @@
 //! bytes. The high bit of the stored size marks a filtered compressed block.
 use super::CODE_BLOCK_SIZE;
 use crate::{
-    codec::Filter,
-    config::{Bcj, Codec},
+    codec::{self, Block, Filter, shared},
+    config::{Bcj, LazyCode},
     pack::Target,
 };
 use anyhow::Result;
 use rayon::prelude::*;
 
+pub(crate) const CHUNK: usize = 32 * 1024;
+const DICTIONARY: usize = 64 * 1024;
+const CHUNKS_HEADER: usize = 24;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LazyLayout {
+    pub mode: LazyCode,
+    pub count: usize,
+    pub entry: usize,
+}
+
+impl LazyLayout {
+    pub fn index_size(self) -> usize {
+        if self.count == 0 {
+            0
+        } else {
+            CHUNKS_HEADER + 8 * (self.count + 1)
+        }
+    }
+
+    // Swap the entry chunk with physical chunk zero. This permutation is
+    // its own inverse and also covers an entry in the short final chunk.
+    pub fn swap(self, index: usize) -> usize {
+        if index == 0 {
+            self.entry
+        } else if index == self.entry {
+            0
+        } else {
+            index
+        }
+    }
+
+    pub fn set_relocations(
+        self,
+        payload: &mut [u8],
+        offsets: &mut [(usize, u16)],
+    ) -> Result<Vec<u8>> {
+        offsets.sort_unstable();
+        let mut words = Vec::with_capacity(2 * offsets.len());
+        let mut slots = offsets.iter().peekable();
+        for i in 0..=self.count {
+            let field = CHUNKS_HEADER + i * 8 + 4;
+            payload[field..field + 4]
+                .copy_from_slice(&u32::try_from(words.len() / 2)?.to_le_bytes());
+            while let Some(&(_, offset)) = slots.next_if(|slot| slot.0 == i) {
+                words.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
+        Ok(words)
+    }
+}
+
 pub(super) struct Payload {
+    pub lazy: LazyLayout,
     pub bytes: Vec<u8>,
+    pub plz_direct: bool,
     pub bcj_blocks: usize,
     pub bcj_saved: usize,
 }
 
-pub(super) fn compress(
-    codec: Codec,
+struct Records<'a> {
+    header: Vec<u8>,
+    dictionary: Vec<u8>,
+    parts: Vec<(Block<'a>, bool)>,
+}
+
+impl Records<'_> {
+    fn span(&self) -> usize {
+        self.header.len().next_multiple_of(8)
+            + self.dictionary.len()
+            + self.parts.iter().map(|(b, _)| b.span()).sum::<usize>()
+    }
+}
+
+fn records<'a>(raw: &[&'a [u8]], streams: &[&[u8]], dictionary: &[u8]) -> Records<'a> {
+    let history = [raw[0], dictionary].concat();
+    let mut inputs = streams
+        .iter()
+        .enumerate()
+        .map(|(i, &bytes)| shared::Input {
+            prefix: if i == 0 { &[] } else { &history },
+            bytes,
+        })
+        .collect::<Vec<_>>();
+    if !dictionary.is_empty() {
+        inputs.push(shared::Input {
+            prefix: raw[0],
+            bytes: dictionary,
+        });
+    }
+    let mut model = shared::encode(&inputs);
+    let mut dict = Vec::new();
+    if !dictionary.is_empty() {
+        let mut block = Block::literal(dictionary);
+        block.select(model.blocks.pop().unwrap(), false);
+        block.append_to(&mut dict);
+    }
+    let mut parts = raw
+        .par_iter()
+        .zip(&inputs)
+        .map(|(&b, input)| {
+            let mut block = Block::local(b, input.prefix);
+            if input.bytes != b && block.span() > 16 {
+                block.try_filtered(input.bytes, input.prefix);
+            }
+            (block, true)
+        })
+        .collect::<Vec<_>>();
+    // Pay for a shared model only when the selected blocks recover its
+    // full cost. A trained dictionary is compared as a whole below.
+    let saved: usize = parts
+        .iter()
+        .zip(&model.blocks)
+        .filter(|(_, v)| !v.is_empty())
+        .map(|((b, _), v)| b.span().saturating_sub(8 + v.len().next_multiple_of(8)))
+        .sum();
+    if dictionary.is_empty() && saved <= model.header.len().next_multiple_of(8) {
+        model.header.clear();
+    } else {
+        for (i, ((part, local), encoded)) in parts.iter_mut().zip(model.blocks).enumerate() {
+            *local = !part.select(encoded, streams[i] != raw[i]);
+        }
+    }
+    Records {
+        header: model.header,
+        dictionary: dict,
+        parts,
+    }
+}
+
+pub(super) fn lazy(
     input: &[u8],
     target: Target,
     bcj: Bcj,
-    jobs: usize,
+    mode: LazyCode,
+    entry: usize,
 ) -> Result<Payload> {
-    let try_bcj = bcj == Bcj::On || (bcj == Bcj::Auto && jobs > 1);
+    let layout = LazyLayout {
+        mode,
+        count: input.len().div_ceil(CHUNK),
+        entry: if entry < input.len() {
+            entry / CHUNK
+        } else {
+            0
+        },
+    };
+    let chunk = |i| {
+        let off = layout.swap(i) * CHUNK;
+        &input[off..(off + CHUNK).min(input.len())]
+    };
+    let raw = (0..layout.count).map(chunk).collect::<Vec<_>>();
+    // Resolve references in a common coordinate system. The scan and
+    // inverse remain bounded by the individual chunk, including its tail.
+    let filtered = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            if bcj == Bcj::Off {
+                return None;
+            }
+            let mut buf = b.to_vec();
+            let at = layout.swap(i) * CHUNK;
+            let changed = if target.arm() {
+                arm_bl_at(&mut buf, at)
+            } else {
+                x86_call_at(&mut buf, at)
+            };
+            changed.then_some(buf)
+        })
+        .collect::<Vec<_>>();
+    let streams = raw
+        .iter()
+        .zip(&filtered)
+        .map(|(&b, f)| f.as_deref().unwrap_or(b))
+        .collect::<Vec<_>>();
+    let dictionary = shared::train(&streams[1..], DICTIONARY);
+    let mut plan = records(&raw, &streams, &[]);
+    let mut dictionary_size = 0;
+    if !dictionary.is_empty() {
+        let trained = records(&raw, &streams, &dictionary);
+        if trained.span() < plan.span() {
+            plan = trained;
+            dictionary_size = dictionary.len();
+        }
+    }
+    let mut bytes = Vec::with_capacity(layout.index_size() + plan.span());
+    let mut offset =
+        layout.index_size() + plan.header.len().next_multiple_of(8) + plan.dictionary.len();
+    // The low bit of an aligned record offset selects local tables.
+    // Relocation ranges are filled after all loader fixups are known.
+    for n in [
+        input.len(),
+        layout.entry,
+        layout.count,
+        usize::from(mode == LazyCode::Prefetch),
+        plan.header.len(),
+        dictionary_size,
+    ] {
+        bytes.extend_from_slice(&u32::try_from(n)?.to_le_bytes());
+    }
+    for (span, local) in plan
+        .parts
+        .iter()
+        .map(|(b, local)| (b.span(), *local))
+        .chain([(0, false)])
+    {
+        let word = offset | usize::from(local);
+        bytes.extend_from_slice(&u32::try_from(word)?.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        offset += span;
+    }
+    bytes.extend_from_slice(&plan.header);
+    bytes.resize(bytes.len().next_multiple_of(8), 0);
+    bytes.extend_from_slice(&plan.dictionary);
+    let mut bcj_blocks = 0;
+    let mut bcj_saved = 0;
+    for (part, _) in plan.parts {
+        bcj_blocks += usize::from(part.saved != 0);
+        bcj_saved += part.saved;
+        part.append_to(&mut bytes);
+    }
+    Ok(Payload {
+        bytes,
+        plz_direct: false,
+        lazy: layout,
+        bcj_blocks,
+        bcj_saved,
+    })
+}
+
+pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> Payload {
+    let try_bcj = bcj != Bcj::Off;
     let transform: Filter = if target.arm() { arm_bl } else { x86_call };
+    // A single decoder can use a longer history without reducing the
+    // number of work items available to parallel startup.
+    let block_size = if jobs == 1 { 1 << 20 } else { CODE_BLOCK_SIZE };
     let parts = input
-        .par_chunks(CODE_BLOCK_SIZE)
-        .map(|block| codec.encode_block(block, try_bcj.then_some(transform)))
-        .collect::<Result<Vec<_>>>()?;
+        .par_chunks(block_size)
+        .map(|block| codec::encode_with_history(block, try_bcj.then_some(transform), &[]))
+        .collect::<Vec<_>>();
     let total = parts.iter().map(|b| b.span()).sum();
+    let plz_direct = parts.iter().all(|b| b.plz_direct());
     let mut bytes = Vec::with_capacity(total);
     let mut bcj_blocks = 0;
     let mut bcj_saved = 0;
@@ -39,29 +261,47 @@ pub(super) fn compress(
         }
         block.append_to(&mut bytes);
     }
-    Ok(Payload {
+    Payload {
+        lazy: LazyLayout::default(),
         bytes,
+        plz_direct,
         bcj_blocks,
         bcj_saved,
-    })
+    }
 }
 
-// The inverse in runtime/bcj.c makes exactly the same decisions on arbitrary
-// byte strings. Always consume five bytes for E8, even for unconverted words.
-// Sign-extending 25 bits preserves the set of high bytes {00, ff}.
+// Consume the complete operand even outside the signed 25-bit window.
+// Neither scan can then mistake a rewritten byte for a nested opcode.
 fn x86_call(bytes: &mut [u8]) -> bool {
+    x86_call_at(bytes, 0)
+}
+
+fn x86_call_at(bytes: &mut [u8], bias: usize) -> bool {
     let mut changed = false;
     let mut pos = 0;
     while pos + 5 <= bytes.len() {
-        if bytes[pos] != 0xe8 {
-            pos += 1;
-            continue;
-        }
-        pos += 5;
+        pos += match &bytes[pos..] {
+            [0xe8, ..] => 5,
+            [0xff, 0x15 | 0x25, _, _, _, _, ..] => 6,
+            [
+                0x40..=0x4f,
+                0x8d | 0x8b | 0x89 | 0x3b | 0x39,
+                m,
+                _,
+                _,
+                _,
+                _,
+                ..,
+            ] if m & 0xc7 == 5 => 7,
+            _ => {
+                pos += 1;
+                continue;
+            }
+        };
         let field = &mut bytes[pos - 4..pos];
         let v = u32::from_le_bytes(field[..].try_into().unwrap());
         if v.wrapping_add(1 << 24) < 1 << 25 {
-            let target = v.wrapping_add(pos as u32);
+            let target = v.wrapping_add((pos + bias) as u32);
             let signed = ((target << 7) as i32) >> 7;
             field.copy_from_slice(&signed.to_le_bytes());
             changed = true;
@@ -70,14 +310,28 @@ fn x86_call(bytes: &mut [u8]) -> bool {
     changed
 }
 
-// AArch64 BL has a signed 26-bit displacement in instruction units. The
-// upper six bits stay unchanged, so no side table or opcode recovery is needed.
+// B/BL use instruction units. ADRP splits its page displacement between
+// immlo (30:29) and immhi (23:5). Block starts are 4 KiB aligned.
 fn arm_bl(bytes: &mut [u8]) -> bool {
+    arm_bl_at(bytes, 0)
+}
+
+fn arm_bl_at(bytes: &mut [u8], bias: usize) -> bool {
     let mut changed = false;
     for (index, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let index = index + bias / 4;
         let v = u32::from_le_bytes(*word);
-        if v >> 26 == 0b100101 && index != 0 {
-            *word = (0x9400_0000 | (v.wrapping_add(index as u32) & 0x03ff_ffff)).to_le_bytes();
+        let encoded = if matches!(v >> 26, 0x25 | 0x05) {
+            (v & 0xfc00_0000) | (v.wrapping_add(index as u32) & 0x03ff_ffff)
+        } else if v & 0x9f00_0000 == 0x9000_0000 {
+            let imm = ((v >> 29) & 3) | ((v >> 3) & 0x1f_fffc);
+            let page = imm.wrapping_add((index >> 10) as u32);
+            (v & 0x9f00_001f) | ((page & 3) << 29) | ((page & 0x1f_fffc) << 3)
+        } else {
+            continue;
+        };
+        if encoded != v {
+            *word = encoded.to_le_bytes();
             changed = true;
         }
     }
@@ -87,6 +341,184 @@ fn arm_bl(bytes: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plz_lazy_entry_and_relocation_ranges_are_random_access() {
+        let input = vec![0xab; 2 * CHUNK + 37];
+        let mut code = lazy(
+            &input,
+            Target::WindowsX64,
+            Bcj::Off,
+            LazyCode::On,
+            2 * CHUNK + 5,
+        )
+        .unwrap();
+        let layout = code.lazy;
+        assert_eq!(layout.count, 3);
+        assert_eq!([0, 1, 2].map(|i| layout.swap(i)), [2, 1, 0]);
+        let slots = layout
+            .set_relocations(&mut code.bytes, &mut [(2, 123), (0, 3), (2, 16)])
+            .unwrap();
+        assert_eq!(slots, [3, 0, 16, 0, 123, 0]);
+        let word =
+            |pos: usize| u32::from_le_bytes(code.bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let index = |i| word(CHUNKS_HEADER + 8 * i) & !1;
+        assert_eq!(
+            [0usize, 1, 2, 3].map(|i| word(CHUNKS_HEADER + 4 + 8 * i)),
+            [0, 1, 1, 3]
+        );
+        assert_eq!(word(16), 0);
+        assert_eq!(word(20), 0);
+        assert!((0..3).all(|i| word(CHUNKS_HEADER + 8 * i) & 1 == 1));
+        assert_eq!(index(0), layout.index_size());
+        assert_eq!(index(3), code.bytes.len());
+        assert_eq!(
+            [0usize, 1, 2].map(|i| word(index(i) + 4)),
+            [37, CHUNK, CHUNK]
+        );
+    }
+
+    #[test]
+    fn plz_lazy_mixes_shared_and_local_models() {
+        let mut seed = 417u32;
+        let mut bytes = vec![0u8];
+        for i in 1..65536 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            bytes.push((bytes[i - 1].wrapping_add(0x30) & 0xf0) | (seed as u8 & 15));
+        }
+        let mut chunks: Vec<_> = bytes
+            .as_chunks::<8192>()
+            .0
+            .iter()
+            .map(|b| b.as_slice())
+            .collect();
+        let repeated = [0x5a; 8192];
+        chunks.push(&repeated);
+        let plan = records(&chunks, &chunks, &[]);
+        assert!(plan.header.len() >= 256);
+        assert!(plan.parts.iter().any(|(_, local)| !*local));
+        let (tail, local) = plan.parts.last().unwrap();
+        assert!(*local);
+        assert_eq!(tail.span(), 16);
+    }
+
+    #[test]
+    fn random_blocks_round_trip_through_runtime_inverses() {
+        use std::{fs, process::Command};
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("bcj.exe");
+        let input = tmp.path().join("input");
+        let output = tmp.path().join("output");
+        let mut seed = 0x87cdb62bu32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        for (arm, asm) in [(false, false), (true, false), (false, true)] {
+            if asm && !cfg!(target_arch = "x86_64") {
+                continue;
+            }
+            let mut cc = Command::new(std::env::var_os("PACKLD_CLANG").unwrap_or("clang".into()));
+            if cfg!(target_env = "msvc") {
+                let arch = std::env::consts::ARCH;
+                cc.arg(format!("--target={arch}-pc-windows-msvc"));
+                if let Some(tool) = find_msvc_tools::find_tool(arch, "cl.exe") {
+                    for (key, value) in tool.env() {
+                        cc.env(key, value);
+                    }
+                }
+            }
+            cc.arg(if asm {
+                "-DPACKLD_TEST_ASM_BCJ"
+            } else if arm {
+                "-DPACKLD_TEST_ARM_BCJ"
+            } else {
+                "-DPACKLD_TEST_X86_BCJ"
+            });
+            assert!(
+                cc.args([
+                    "-O2",
+                    "-D_CRT_SECURE_NO_WARNINGS",
+                    if asm {
+                        "runtime/bcj_x86_64.S"
+                    } else {
+                        "runtime/bcj.c"
+                    },
+                    "tests/fixtures/c/bcj.c",
+                    "-o"
+                ])
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+            );
+            let mut encoded = Vec::new();
+            let mut original = Vec::new();
+            for len in (0..160).chain([4095, 4096, 4099, 4100, 65537, 1 << 20]) {
+                let mut bytes = (0..len).map(|_| random()).collect::<Vec<_>>();
+                for (i, chunk) in bytes.as_chunks_mut::<31>().0.iter_mut().enumerate() {
+                    if arm {
+                        continue;
+                    }
+                    let start = (random() % 16) as usize;
+                    let op: &[u8] = match i % 4 {
+                        0 => &[0xe8],
+                        1 => &[0xff, 0x15],
+                        2 => &[0xff, 0x25],
+                        _ => &[
+                            0x40 | (random() & 15),
+                            [0x8d, 0x8b, 0x89, 0x3b, 0x39][i % 5],
+                            5 | (random() & 0x38),
+                        ],
+                    };
+                    chunk[start..start + op.len()].copy_from_slice(op);
+                    chunk[start + op.len() + 3] = if random() & 1 == 0 { 0 } else { 255 };
+                }
+                original.extend_from_slice(&bytes);
+                if arm {
+                    arm_bl(&mut bytes);
+                } else {
+                    x86_call(&mut bytes);
+                }
+                encoded.extend_from_slice(&(len as u32).to_le_bytes());
+                encoded.extend_from_slice(&bytes);
+            }
+            fs::write(&input, encoded).unwrap();
+            assert!(
+                Command::new(&exe)
+                    .arg(&input)
+                    .arg(&output)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let restored = fs::read(&output).unwrap();
+            assert_eq!(restored.len(), original.len());
+            assert_eq!(
+                restored.iter().zip(original).position(|(&a, b)| a != b),
+                None,
+                "arm={arm} asm={asm}"
+            );
+        }
+    }
+
+    #[test]
+    fn rip_relative_and_adrp_wrap_at_operand_boundaries() {
+        let mut x86 = [
+            0x4f, 0x89, 0x3d, 0xff, 0xff, 0xff, 0, 0xff, 0x25, 0xf3, 0xff, 0xff, 0xff,
+        ];
+        assert!(x86_call(&mut x86));
+        assert_eq!(&x86[3..7], &0xff00_0006u32.to_le_bytes());
+        assert_eq!(&x86[9..], &[0; 4]);
+        let mut arm = vec![0; 4096];
+        arm.extend_from_slice(&0xf0ff_ffffu32.to_le_bytes());
+        assert!(arm_bl(&mut arm));
+        assert_eq!(&arm[4096..], &0x9000_001fu32.to_le_bytes());
+    }
 
     #[test]
     fn x86_skips_nested_opcodes_and_leaves_partial_operands_untouched() {
@@ -115,9 +547,35 @@ mod tests {
         let decoded: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
         assert_eq!(
             decoded,
-            [0x9400_0000, 0x9400_0000, 0x17ff_ffff, 0x9400_0003]
+            [0x9400_0000, 0x9400_0000, 0x1400_0001, 0x9400_0003]
         );
         assert_eq!(tail, [1, 2, 3]);
+    }
+
+    #[test]
+    fn plz_direct_requires_every_block_to_fit_the_subset() {
+        let encode = |bytes: &[u8]| compress(bytes, Target::WindowsX64, Bcj::Off, 2);
+        let mut seed = 17u32;
+        let mut input = (0..CODE_BLOCK_SIZE)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect::<Vec<_>>();
+        input.resize(CODE_BLOCK_SIZE * 2, 0);
+        let direct = encode(&input);
+        assert!(direct.plz_direct);
+        assert_eq!(direct.bytes.len(), 8 + CODE_BLOCK_SIZE + 16);
+        for n in 0..4096 {
+            input.extend_from_slice(
+                format!("key={n:05} parent={} value={n:05}\n", n % 73).as_bytes(),
+            );
+        }
+        let full = encode(&input);
+        assert!(!full.plz_direct);
+        assert!(full.bytes.starts_with(&direct.bytes));
     }
 
     #[test]
@@ -128,26 +586,33 @@ mod tests {
             raw.extend_from_slice(&(-5 * (i + 1)).to_le_bytes());
         }
         raw.extend_from_slice(&[0xe8; 3]);
-        for codec in [Codec::Zstd(3), Codec::Misa77(1)] {
-            let pack = |bcj, jobs| compress(codec, &raw, Target::WindowsX64, bcj, jobs).unwrap();
-            let plain = pack(Bcj::Off, 8);
-            assert_eq!(plain.bytes, pack(Bcj::Auto, 1).bytes);
-            let filtered = pack(Bcj::Auto, 8);
-            assert_eq!(filtered.bcj_blocks, 1);
-            assert_eq!(plain.bytes.len() - filtered.bytes.len(), filtered.bcj_saved);
-            assert_eq!(filtered.bytes, pack(Bcj::On, 1).bytes);
-            // Repeated E8 00 00 00 00 occupies more space after conversion.
-            let calls = [0xe8, 0, 0, 0, 0].repeat(8192);
-            let b = codec.encode_block(&calls, Some(x86_call)).unwrap();
-            assert_eq!(b.saved, 0);
-            let mut bytes = Vec::new();
-            b.append_to(&mut bytes);
-            assert_eq!(
-                bytes,
-                compress(codec, &calls, Target::LinuxX64, Bcj::Off, 1)
-                    .unwrap()
-                    .bytes
-            );
-        }
+        let pack = |bcj, jobs| compress(&raw, Target::WindowsX64, bcj, jobs);
+        let plain = pack(Bcj::Off, 8);
+        let single = pack(Bcj::Auto, 1);
+        assert_eq!(single.bcj_blocks, 1);
+        assert_eq!(single.bytes, pack(Bcj::On, 1).bytes);
+        assert_eq!(
+            pack(Bcj::Off, 1).bytes.len() - single.bytes.len(),
+            single.bcj_saved
+        );
+        assert_eq!(
+            u32::from_le_bytes(single.bytes[4..8].try_into().unwrap()) as usize,
+            raw.len()
+        );
+        assert_eq!(
+            u32::from_le_bytes(plain.bytes[4..8].try_into().unwrap()) as usize,
+            CODE_BLOCK_SIZE
+        );
+        let filtered = pack(Bcj::Auto, 8);
+        assert_eq!(filtered.bcj_blocks, 1);
+        assert_eq!(plain.bytes.len() - filtered.bytes.len(), filtered.bcj_saved);
+        assert_eq!(filtered.bytes, pack(Bcj::On, 8).bytes);
+        // Repeated E8 00 00 00 00 occupies more space after conversion.
+        let calls = [0xe8, 0, 0, 0, 0].repeat(8192);
+        let b = codec::encode_block(&calls, Some(x86_call));
+        assert_eq!(b.saved, 0);
+        let mut bytes = Vec::new();
+        b.append_to(&mut bytes);
+        assert_eq!(bytes, compress(&calls, Target::LinuxX64, Bcj::Off, 1).bytes);
     }
 }

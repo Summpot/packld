@@ -1,7 +1,7 @@
 //! Preserve the symbol table, auxiliary records, CodeView, unwind records and
 //! relocations in place relative to their section indices. Add one record section.
 use super::{Changed, Policy, Stats, Target};
-use crate::codec::{Field, SlotStorage};
+use crate::codec::{self, Field, SlotStorage};
 use anyhow::{Context, Result, ensure};
 use object::{
     LittleEndian as LE,
@@ -303,7 +303,7 @@ fn rewrite<H: EditableHeader>(
         }
         sorted.sort_unstable_by_key(|r| r.0);
         let minimum = policy.section_min(target, readonly);
-        let saving = policy.min_saving(readonly);
+        let saving = codec::DECODER_COST;
         // Sparse pointers can stay as literals. Small or numerous gaps are
         // cheaper as one stream with a separate array of native fields.
         let tables = if sorted.iter().all(|r| r.1 == Field::Address) {
@@ -314,7 +314,7 @@ fn rewrite<H: EditableHeader>(
         };
         let mut positions = Vec::with_capacity(sorted.len());
         let record = if let Some(tables) = tables {
-            let Some(record) = policy.codec.record_with_literals(
+            let Some(record) = codec::record_with_literals(
                 raw,
                 readonly,
                 &tables,
@@ -331,7 +331,7 @@ fn rewrite<H: EditableHeader>(
             record.bytes
         } else {
             let fields: Vec<_> = sorted.iter().map(|r| (r.0, r.1)).collect();
-            let Some(mut record) = policy.codec.relocated_record(
+            let Some(mut record) = codec::relocated_record(
                 raw,
                 readonly,
                 &fields,
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn bigobj_keeps_wide_sections_and_symbol_indexes_in_objects_and_archives() {
         use crate::{
-            config::{Codec, Data, DebugFormat},
+            config::{Data, DebugFormat},
             pack,
         };
         use std::io::Write;
@@ -581,7 +581,6 @@ mod tests {
 
         let policy = Policy {
             shuffle: true,
-            codec: Codec::Zstd(3),
             min_bytes: 128 * 1024,
             group_readonly: true,
             data: Data::Auto,

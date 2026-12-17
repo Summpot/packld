@@ -666,7 +666,6 @@ impl Plan {
             output = Path::new(base).with_extension(if shared { "dll" } else { "exe" });
         }
         let policy = Policy {
-            codec: config.codec,
             shuffle: config.shuffle,
             data,
             debug,
@@ -698,17 +697,17 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Code, Codec};
+    use crate::config::Code;
     use std::fs;
 
     fn config() -> Config {
         Config {
             real: None,
             flavor: None,
-            codec: Codec::Zstd(3),
             bcj: crate::config::Bcj::Auto,
             shuffle: true,
             code: Code::Auto,
+            lazy_code: crate::config::LazyCode::Off,
             data: Data::Auto,
             debug: DebugFormat::Auto,
             jobs: 1,

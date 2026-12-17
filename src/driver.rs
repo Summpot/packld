@@ -1,6 +1,6 @@
 use crate::{
     args::{self, Input, Plan},
-    config::{Code, Codec, Config, Data, DebugFormat, Flavor},
+    config::{Code, Config, Data, DebugFormat, Flavor},
     image,
     pack::{self, Stats},
     response,
@@ -72,14 +72,17 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
             }
         }
     } else if plan.mingw && plan.policy.shared && stats.assets > 0 {
-        let mut hidden = vec!["packld_decode_v1"];
-        if matches!(plan.policy.codec, Codec::Zstd(_)) {
-            hidden.extend(
-                include_str!("../runtime/zstd_namespace.h")
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("#define ")?.split_whitespace().nth(1)),
-            );
-        }
+        let mut hidden = vec![
+            "packld_decode_v1",
+            "pk_plz_decode",
+            "pk_plz_history",
+            "pk_plz_literals",
+            if plan.arm {
+                "pk_plz_sequences"
+            } else {
+                "pk_plz_run"
+            },
+        ];
         hidden.extend(stats.keep.iter().map(String::as_str));
         for name in hidden {
             extra.push(linker_arg(
@@ -123,15 +126,7 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
         && plan.policy.debug != DebugFormat::Off
         && (stats.dwarf > 0 || plan.policy.debug != DebugFormat::Auto)
     {
-        let format = if plan.policy.debug == DebugFormat::Zstd {
-            "zstd"
-        } else {
-            "zlib"
-        };
-        extra.push(linker_arg(
-            plan.flavor,
-            &format!("--compress-debug-sections={format}"),
-        ));
+        extra.push(linker_arg(plan.flavor, "--compress-debug-sections=zlib"));
     }
     args.extend(extra);
 }
@@ -398,7 +393,7 @@ fn runtime(
         target.windows() == (plan.mingw || plan.flavor == Flavor::Msvc),
         "linker and input formats disagree. Check PACKLD_FLAVOR and the target toolchain"
     );
-    let units = target.runtime(plan.policy.codec, kind);
+    let units = target.runtime(kind);
     let mut out = vec![];
     if kind == pack::Runtime::NativeAotLibrary {
         out.push(linker_arg(plan.flavor, "-init=packld_aot_init"));
@@ -601,10 +596,9 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     }
     if config.trace {
         eprintln!(
-            "packld: backend={:?} flavor={:?} codec={:?} jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} shuffle_saved={} bitcode={} prelink_ms={:.3}",
+            "packld: backend={:?} flavor={:?} codec=Plz jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} shuffle_saved={} bitcode={} prelink_ms={:.3}",
             cmd.get_program(),
             plan.flavor,
-            plan.policy.codec,
             config.jobs,
             plan.inputs.len(),
             stats.members,
@@ -638,12 +632,11 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
             && config.code != Code::Off
         {
             let img_start = Instant::now();
-            if let Some(code_stats) =
-                image::pack_image(&plan.output, plan.policy.codec, &config, &stats, flavor)?
+            if let Some(code_stats) = image::pack_image(&plan.output, &config, &stats, flavor)?
                 && config.trace
             {
                 eprintln!(
-                    "packld: code_raw={} code_packed={} code_saved={} target={:?} code_prefix={} decode_jobs={} bcj_blocks={} bcj_saved={} parallel_assets={} image_ms={:.3}",
+                    "packld: code_raw={} code_packed={} code_saved={} target={:?} code_prefix={} decode_jobs={} bcj_blocks={} bcj_saved={} parallel_assets={} plz_direct={} lazy_code={} lazy_chunks={} lazy_entry_chunk={} lazy_index_bytes={} image_ms={:.3}",
                     code_stats.raw,
                     code_stats.packed,
                     code_stats.saved,
@@ -653,6 +646,11 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
                     code_stats.bcj_blocks,
                     code_stats.bcj_saved,
                     code_stats.parallel_assets,
+                    u8::from(code_stats.plz_direct),
+                    code_stats.lazy.mode.as_str(),
+                    code_stats.lazy.count,
+                    code_stats.lazy.entry,
+                    code_stats.lazy.index_size(),
                     img_start.elapsed().as_secs_f64() * 1000.0
                 );
             }

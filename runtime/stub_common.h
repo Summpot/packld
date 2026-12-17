@@ -3,8 +3,22 @@
 #include <stdint.h>
 #include "memory.h"
 
-#define PACKLD_STUB_MAGIC UINT64_C(0x504B4C4453545542)
+#ifdef PACKLD_PLZ_PE
+// All PE stubs share the first 36 bytes. The compact x64 image ends
+// here, with relocation gaps immediately after the section descriptors.
+typedef struct __attribute__((packed)) {
+    uint32_t self_rva, entry_rva, meta_rva, payload_rva;
+    uint32_t payload_size, section_count, reloc_count;
+    uint64_t preferred_base;
+    uint32_t reloc_rva, decode_jobs;
+    uint32_t assets_rva, assets_len, assets_output_rva, assets_output_len;
+} PackldStubConfig;
+_Static_assert(sizeof(PackldStubConfig) == 60, "PE stub configuration");
 
+static inline uint8_t *pk_base(const PackldStubConfig *cfg) {
+    return (uint8_t *)cfg - cfg->self_rva;
+}
+#else
 typedef struct {
     uint64_t magic;
     uint64_t stub_size;
@@ -14,26 +28,26 @@ typedef struct {
     uint64_t target_raw_size;
     uint64_t target_map_size;
     int64_t entry_delta;
-    int64_t meta_delta;
-    int64_t reloc_delta;
-    uint64_t reloc_count;
-    int64_t image_base_delta;
-    uint64_t preferred_base;
     uint64_t page_size;
-    uint32_t decode_jobs;
-    uint32_t native_prefix;
-    uint32_t assets_rva;
-    uint32_t assets_len;
-    uint32_t assets_output_rva;
-    uint32_t assets_output_len;
+    int64_t ro_delta;
+    uint64_t ro_raw_size;
+    uint64_t ro_map_size;
+    uint64_t ro_payload_size;
 } PackldStubConfig;
 
-_Static_assert(sizeof(PackldStubConfig) == 136, "keep in sync with StubConfig::encode");
+_Static_assert(sizeof(PackldStubConfig) == 104, "ELF stub configuration");
+#endif
+
+typedef struct {
+    uint32_t target_rva, native_prefix, raw_size, map_size;
+    uint32_t payload_off, payload_size, final_protect, filter_kind;
+} PkRestoreSection;
+
+_Static_assert(sizeof(PkRestoreSection) == 32, "keep in sync with RestoreSection");
+#define PDATA_DELTA 1u
 
 __attribute__((section(".rodata.pkcfg"), used, aligned(8)))
-const PackldStubConfig packld_stub_cfg = {
-    .magic = PACKLD_STUB_MAGIC,
-};
+const PackldStubConfig packld_stub_cfg = {0};
 
 static inline const PackldStubConfig *pk_cfg(void) {
     const PackldStubConfig *p = &packld_stub_cfg;
@@ -41,28 +55,14 @@ static inline const PackldStubConfig *pk_cfg(void) {
     return p;
 }
 
-// Each stub links exactly one decoder. Keep private workspaces on separate
-// pages and avoid allocating any scratch memory for misa77.
-static inline size_t pk_workspace_size(void) {
-#ifdef PACKLD_STUB_ZSTD
-    extern size_t packld_zstd_ws_size(void);
-    return (packld_zstd_ws_size() + 4095u) & ~(size_t)4095u;
-#else
-    return 0;
-#endif
-}
-
-int packld_decode_ws(
-    unsigned char *out,
-    size_t size,
-    const unsigned char *src,
-    size_t len,
-    void *ws,
-    size_t ws_len
-);
-
 void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+#ifdef __x86_64__
+    void *p = dst;
+    __asm__ volatile("rep movsb" : "+D"(p), "+S"(src), "+c"(n) :: "memory");
+    return dst;
+#else
     return pk_memcpy(dst, src, n);
+#endif
 }
 
 void *memmove(void *dst, const void *src, size_t n) {
@@ -70,7 +70,13 @@ void *memmove(void *dst, const void *src, size_t n) {
 }
 
 void *memset(void *dst, int c, size_t n) {
+#ifdef __x86_64__
+    void *p = dst;
+    __asm__ volatile("rep stosb" : "+D"(p), "+c"(n) : "a"(c) : "memory");
+    return dst;
+#else
     return pk_memset(dst, c, n);
+#endif
 }
 
 int memcmp(const void *a, const void *b, size_t n) {
@@ -84,69 +90,9 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
-static inline uint64_t pk_u64(const uint8_t *p) {
-    uint64_t v;
-    __builtin_memcpy_inline(&v, p, sizeof(v));
-    return v;
-}
+#include "blocks.h"
+__attribute__((visibility("hidden"))) void pk_unbcj(uint8_t *p, size_t len);
 
-typedef struct {
-    size_t stored;
-    size_t raw;
-    size_t span;
-    unsigned filtered;
-} PkBlock;
-
-void pk_unbcj(uint8_t *p, size_t len);
-typedef void (*PkInverse)(uint8_t *, size_t);
-
-static inline PkBlock pk_read_block(const uint8_t *src, size_t src_left, size_t out_left) {
-    if (src_left < 8) {
-        __builtin_trap();
-    }
-    uint64_t hdr = pk_u64(src);
-    unsigned filtered = (uint32_t)hdr >> 31;
-    size_t stored = (uint32_t)hdr & 0x7fffffffu;
-    size_t raw = (size_t)(hdr >> 32);
-    size_t span = 8 + ((stored + 7) & ~(size_t)7);
-    if (!stored || span > src_left || stored > raw || raw > out_left || (filtered && stored == raw)) {
-        __builtin_trap();
-    }
-    return (PkBlock){ stored, raw, span, filtered };
-}
-
-// Specialize for each stream. Taking the address of an out-of-line
-// inverse would introduce a GOT reference into the freestanding image.
-static inline __attribute__((always_inline)) void pk_unpack_block(
-    uint8_t *out, const uint8_t *src, PkBlock block, void *ws, size_t ws_len, PkInverse inverse
-) {
-    if (block.stored == block.raw) {
-        memcpy(out, src + 8, block.raw);
-    } else if (!packld_decode_ws(out, block.raw, src + 8, block.stored, ws, ws_len)) {
-        __builtin_trap();
-    } else if (block.filtered) {
-        inverse(out, block.raw);
-    }
-}
-
-static inline __attribute__((always_inline)) void pk_unpack_blocks(
-    uint8_t *out,
-    size_t out_size,
-    const uint8_t *src,
-    size_t src_len,
-    void *ws,
-    size_t ws_len,
-    PkInverse inverse
-) {
-    size_t pos = 0;
-    size_t written = 0;
-    while (pos < src_len) {
-        PkBlock block = pk_read_block(src + pos, src_len - pos, out_size - written);
-        pk_unpack_block(out + written, src + pos, block, ws, ws_len, inverse);
-        pos += block.span;
-        written += block.raw;
-    }
-    if (written != out_size) {
-        __builtin_trap();
-    }
-}
+#ifdef PACKLD_PLZ_LAZY
+#include "lazy.h"
+#endif

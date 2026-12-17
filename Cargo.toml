@@ -1,6 +1,6 @@
 [package]
 name = "packld"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.89"
 description = "A Rust linker driver for static data, DWARF and executable code compression on Linux and Windows"
@@ -21,12 +21,9 @@ anyhow = "1"
 blake3 = "1"
 find-msvc-tools = "0.1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-misa77 = { version = "=0.1.2", default-features = false, features = ["std", "compress", "forbid-unsafe"] }
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "pe", "archive", "std", "unaligned"] }
 rayon = "1.11"
 tempfile = "3"
-zstd = { version = "0.13", default-features = false }
-zstd-sys = { version = "=2.1.2", default-features = false, features = ["vendored"] }
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
@@ -39,5 +36,6 @@ libloading = "0.8.9"
 object = { version = "0.38.1", default-features = false, features = ["pe"] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = "debuginfo"

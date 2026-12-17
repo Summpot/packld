@@ -98,16 +98,13 @@ fn encode(
     let table = file.elf_section_table();
     let syms = file.elf_symbol_table();
     let raw = table.section(SectionIndex(c.index))?.data(LE, bytes)?;
-    let saving = policy.min_saving(c.readonly);
+    let saving = codec::DECODER_COST;
     let mut fixups = Vec::new();
     let mut shuffle_saved = 0;
     let record = match relocations {
         Relocations::Unsupported => return Ok(None),
         Relocations::None => {
-            let Some(data) = policy
-                .codec
-                .record(raw, c.readonly, saving, policy.shuffle)?
-            else {
+            let Some(data) = codec::record(raw, c.readonly, saving, policy.shuffle)? else {
                 return Ok(None);
             };
             shuffle_saved = data.shuffle_saved;
@@ -168,7 +165,7 @@ fn encode(
                 }
                 fields.push((r.r_offset.get(LE) as usize, field));
             }
-            let Some(record) = policy.codec.relocated_record(
+            let Some(record) = codec::relocated_record(
                 raw,
                 true,
                 &fields,
@@ -378,9 +375,7 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     for i in debug {
         let sh = &mut headers[i];
         let raw = sh.data(LE, bytes)?;
-        if let Some(compressed) =
-            codec::dwarf(raw, sh.sh_addralign.get(LE), policy.debug, policy.codec)?
-        {
+        if let Some(compressed) = codec::dwarf(raw, sh.sh_addralign.get(LE))? {
             stats.section(target, raw.len(), compressed.len(), false);
             sh.sh_flags
                 .set(LE, sh.sh_flags.get(LE) | u64::from(SHF_COMPRESSED));

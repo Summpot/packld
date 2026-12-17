@@ -1,8 +1,6 @@
 //! Shared 8-byte block header and size comparison for data and code.
 //! Bit 31 of the stored length selects the stream's inverse transform.
 //! Literal blocks are always unfiltered.
-use crate::config::Codec;
-use anyhow::Result;
 use std::borrow::Cow;
 
 const FILTERED: u32 = 1 << 31;
@@ -14,7 +12,57 @@ pub(crate) struct Block<'a> {
     pub saved: usize,
 }
 
-impl Block<'_> {
+impl<'a> Block<'a> {
+    pub fn local(input: &'a [u8], history: &[u8]) -> Self {
+        let raw = input.len();
+        debug_assert!(raw < FILTERED as usize);
+        let plain = super::plz::compress_with_history(input, raw, history);
+        let data = if plain.len().next_multiple_of(8) < raw.next_multiple_of(8) {
+            Cow::Owned(plain)
+        } else {
+            Cow::Borrowed(input)
+        };
+        Self {
+            data,
+            raw,
+            saved: 0,
+        }
+    }
+
+    pub fn try_filtered(&mut self, input: &[u8], history: &[u8]) {
+        let limit = self.span() - 8;
+        let encoded = super::plz::compress_with_history(input, limit, history);
+        self.select(encoded, true);
+    }
+
+    // The filtered bit is meaningful only for a compressed record.
+    pub fn select(&mut self, encoded: Vec<u8>, filtered: bool) -> bool {
+        let size = encoded.len().next_multiple_of(8);
+        let current = self.span() - 8;
+        if encoded.is_empty() || size >= current {
+            return false;
+        }
+        self.saved = if filtered {
+            self.saved + current - size
+        } else {
+            0
+        };
+        self.data = Cow::Owned(encoded);
+        true
+    }
+
+    pub fn literal(input: &'a [u8]) -> Self {
+        Self {
+            data: Cow::Borrowed(input),
+            raw: input.len(),
+            saved: 0,
+        }
+    }
+
+    pub fn plz_direct(&self) -> bool {
+        self.data.len() == self.raw || super::plz::direct(&self.data)
+    }
+
     pub fn span(&self) -> usize {
         8 + self.data.len().next_multiple_of(8)
     }
@@ -32,39 +80,25 @@ impl Block<'_> {
     }
 }
 
-impl Codec {
-    pub(crate) fn encode_block(self, input: &[u8], filter: Option<Filter>) -> Result<Block<'_>> {
-        let raw = input.len();
-        debug_assert!(raw < FILTERED as usize);
-        let plain = self.compress(input)?;
-        let size = plain.len().min(raw).next_multiple_of(8);
-        if let Some(transform) = filter
-            && size > 8
-        {
-            let mut buf = input.to_vec();
-            if transform(&mut buf) {
-                let filtered = self.compress(&buf)?;
-                let span = filtered.len().next_multiple_of(8);
-                if span < size {
-                    return Ok(Block {
-                        data: Cow::Owned(filtered),
-                        raw,
-                        saved: size - span,
-                    });
-                }
-            }
+pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
+    encode_with_history(input, filter, &[])
+}
+
+pub(crate) fn encode_with_history<'a>(
+    input: &'a [u8],
+    filter: Option<Filter>,
+    history: &[u8],
+) -> Block<'a> {
+    let mut local = Block::local(input, history);
+    if let Some(transform) = filter
+        && local.span() > 16
+    {
+        let mut buf = input.to_vec();
+        if transform(&mut buf) {
+            local.try_filtered(&buf, history);
         }
-        let data = if plain.len() < raw {
-            Cow::Owned(plain)
-        } else {
-            Cow::Borrowed(input)
-        };
-        Ok(Block {
-            data,
-            raw,
-            saved: 0,
-        })
     }
+    local
 }
 
 // Independent 1 KiB tiles bound the inverse's stack use. Gather the four

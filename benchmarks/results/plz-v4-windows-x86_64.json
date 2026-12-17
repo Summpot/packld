@@ -1,0 +1,2907 @@
+{
+  "format": "PLZ v4",
+  "host": {
+    "os": "Windows 11 x86-64 10.0.26300",
+    "cpu": "Intel Core Ultra 9 285H",
+    "rustc": "1.100.1",
+    "msvc": "14.52.37025",
+    "clang": "23.1.3"
+  },
+  "builds": {
+    "driver": {
+      "env": {
+        "RUSTFLAGS": "-Ctarget-feature=+crt-static",
+        "PACKLD_ALGORITHM": "plz",
+        "PACKLD_JOBS": "8"
+      },
+      "native": "cargo build --release --locked --offline",
+      "self_link": "cargo rustc --release --locked --offline --bin packld -- -Clinker=<native-driver>",
+      "profiles": {
+        "release": {
+          "lto": "fat",
+          "codegen_units": 1,
+          "opt_level": 3
+        },
+        "thin": {
+          "lto": "thin",
+          "codegen_units": 16,
+          "opt_level": 3
+        },
+        "thin-one": {
+          "lto": "thin",
+          "codegen_units": 1,
+          "opt_level": 3
+        },
+        "thin-size": {
+          "lto": "thin",
+          "codegen_units": 1,
+          "opt_level": "s"
+        }
+      }
+    },
+    "probe": {
+      "source": "benchmarks/probe.rs",
+      "common": "--edition=2024 -Ccodegen-units=1 -Cstrip=symbols -Cpanic=unwind",
+      "profiles": {
+        "msvc": {
+          "linker": "link.exe",
+          "args": "-Copt-level=2"
+        },
+        "size": {
+          "linker": "lld-link.exe",
+          "args": "-Copt-level=s -Clto=fat"
+        },
+        "tuned": {
+          "linker": "lld-link.exe",
+          "args": "-Copt-level=s -Clto=fat -Cllvm-args=-inline-threshold=40 -Clink-arg=/merge:.tls=.data -Clink-arg=/debug:none"
+        }
+      }
+    },
+    "file_labels": "Paths without a profile prefix use release for packld and msvc for plain. The native and plz components identify the link driver. The v3 prefix denotes saved Phase 1 builds."
+  },
+  "pe_fields": {
+    "headers": "SizeOfHeaders in bytes",
+    "raw": "On-disk section size in bytes",
+    "virtual": "VirtualSize in bytes",
+    "disk": "PE section permissions",
+    "stub": "Stub, decoder and configuration before PE file alignment in bytes",
+    "jobs": "Runtime decode jobs",
+    "payload": "Compressed block records in bytes",
+    "overhead": "Other .pkdata bytes including alignment",
+    "targets": "Each restore range starts at rva + native. The final field describes the restored permissions."
+  },
+  "images": [
+    {
+      "file": "native/packld.exe",
+      "bytes": 2237952,
+      "sha256": "a9aa07a4025463072d5cd324acae3b549ae6a53eca3ed1f22d1fcdda724bfd51",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 1479680,
+          "virtual": 1479536,
+          "disk": "RX"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x16b000",
+          "raw": 706560,
+          "virtual": 706142,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x218000",
+          "raw": 3072,
+          "virtual": 6100,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x21a000",
+          "raw": 42496,
+          "virtual": 42360,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x225000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x226000",
+          "raw": 4608,
+          "virtual": 4540,
+          "disk": "R"
+        }
+      ]
+    },
+    {
+      "file": "plz/packld.exe",
+      "bytes": 778240,
+      "sha256": "480fa6a95dda7bb6827b75abb550c00512605045007c22ae80e82f253d328e66",
+      "headers": 1536,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 1487968,
+          "disk": "RW"
+        },
+        {
+          "name": ".pkldb",
+          "rva": "0x16d000",
+          "raw": 0,
+          "virtual": 450560,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x1db000",
+          "raw": 4096,
+          "virtual": 122880,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x1f9000",
+          "raw": 4096,
+          "virtual": 131072,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x219000",
+          "raw": 5632,
+          "virtual": 5598,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x21b000",
+          "raw": 3072,
+          "virtual": 6100,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x21d000",
+          "raw": 0,
+          "virtual": 42456,
+          "disk": "R"
+        },
+        {
+          "name": ".pkld",
+          "rva": "0x228000",
+          "raw": 122368,
+          "virtual": 122320,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x246000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x247000",
+          "raw": 512,
+          "virtual": 4544,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0x249000",
+          "raw": 10240,
+          "virtual": 10128,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0x24c000",
+          "raw": 625664,
+          "virtual": 625638,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0x2e5000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 10128,
+      "relocations": 2074,
+      "jobs": 1,
+      "payload": 622968,
+      "overhead": 2696,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 1487968,
+          "mapped": 1490944,
+          "packed": 537288,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x1db000",
+          "native": 4096,
+          "raw": 118784,
+          "mapped": 122880,
+          "packed": 41408,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x1f9000",
+          "native": 4096,
+          "raw": 126976,
+          "mapped": 131072,
+          "packed": 31232,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x21d000",
+          "native": 0,
+          "raw": 42456,
+          "mapped": 45056,
+          "packed": 13040,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    },
+    {
+      "file": "plz/plain.exe",
+      "bytes": 76288,
+      "sha256": "e485383f28be0fbeaaa89a85832484a2703b525f0f8c41dca3438be5210162e7",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 92072,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x18000",
+          "raw": 4096,
+          "virtual": 20480,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x1d000",
+          "raw": 4096,
+          "virtual": 8192,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x1f000",
+          "raw": 6656,
+          "virtual": 6350,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x21000",
+          "raw": 512,
+          "virtual": 736,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x22000",
+          "raw": 0,
+          "virtual": 4128,
+          "disk": "R"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x24000",
+          "raw": 512,
+          "virtual": 760,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0x25000",
+          "raw": 2560,
+          "virtual": 2240,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0x26000",
+          "raw": 56320,
+          "virtual": 55974,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0x34000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 2240,
+      "relocations": 168,
+      "jobs": 1,
+      "payload": 55288,
+      "overhead": 1032,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 92072,
+          "mapped": 94208,
+          "packed": 45112,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x18000",
+          "native": 4096,
+          "raw": 16384,
+          "mapped": 20480,
+          "packed": 6952,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x1d000",
+          "native": 4096,
+          "raw": 4096,
+          "mapped": 8192,
+          "packed": 1584,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x22000",
+          "native": 0,
+          "raw": 4128,
+          "mapped": 8192,
+          "packed": 1640,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    },
+    {
+      "file": "size/native/plain.exe",
+      "bytes": 118272,
+      "sha256": "54f33bdbc2def342fe2a8263c9978fc2fd4a05f30da0bebbb0d3a0615dbf4b76",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 81920,
+          "virtual": 81510,
+          "disk": "RX"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x15000",
+          "raw": 30208,
+          "virtual": 30044,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x1d000",
+          "raw": 512,
+          "virtual": 672,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x1e000",
+          "raw": 3584,
+          "virtual": 3264,
+          "disk": "R"
+        },
+        {
+          "name": ".tls",
+          "rva": "0x1f000",
+          "raw": 512,
+          "virtual": 33,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x20000",
+          "raw": 512,
+          "virtual": 488,
+          "disk": "R"
+        }
+      ]
+    },
+    {
+      "file": "size/plz/plain.exe",
+      "bytes": 65536,
+      "sha256": "0401de1eb813f7182db1648a0a455dcaed6bb1bced44dec9593a696dbf709438",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 81510,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x15000",
+          "raw": 0,
+          "virtual": 16384,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x19000",
+          "raw": 8192,
+          "virtual": 13684,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x1d000",
+          "raw": 512,
+          "virtual": 672,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x1e000",
+          "raw": 0,
+          "virtual": 3264,
+          "disk": "R"
+        },
+        {
+          "name": ".tls",
+          "rva": "0x1f000",
+          "raw": 512,
+          "virtual": 33,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x20000",
+          "raw": 0,
+          "virtual": 488,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0x21000",
+          "raw": 2560,
+          "virtual": 2240,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0x22000",
+          "raw": 52224,
+          "virtual": 52000,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0x2f000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 2240,
+      "relocations": 191,
+      "jobs": 1,
+      "payload": 51208,
+      "overhead": 1016,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 81510,
+          "mapped": 81920,
+          "packed": 40472,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x15000",
+          "native": 0,
+          "raw": 16384,
+          "mapped": 16384,
+          "packed": 7424,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x19000",
+          "native": 8192,
+          "raw": 5492,
+          "mapped": 16384,
+          "packed": 1984,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x1e000",
+          "native": 0,
+          "raw": 3264,
+          "mapped": 4096,
+          "packed": 1328,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    },
+    {
+      "file": "plz/verify.exe",
+      "bytes": 81920,
+      "sha256": "75b99d3df71ba3c15ab54bae68b7b629dffb862443962fcf28647a1807202cfb",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 98280,
+          "disk": "RW"
+        },
+        {
+          "name": ".pkldb",
+          "rva": "0x19000",
+          "raw": 0,
+          "virtual": 528384,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x9a000",
+          "raw": 4096,
+          "virtual": 16384,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x9e000",
+          "raw": 8192,
+          "virtual": 12288,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0xa1000",
+          "raw": 5632,
+          "virtual": 5464,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0xa3000",
+          "raw": 512,
+          "virtual": 736,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0xa4000",
+          "raw": 0,
+          "virtual": 4092,
+          "disk": "R"
+        },
+        {
+          "name": ".pkld",
+          "rva": "0xa5000",
+          "raw": 512,
+          "virtual": 56,
+          "disk": "R"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0xa6000",
+          "raw": 0,
+          "virtual": 668,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0xa7000",
+          "raw": 2560,
+          "virtual": 2240,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0xa8000",
+          "raw": 58880,
+          "virtual": 58740,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0xb7000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 2240,
+      "relocations": 143,
+      "jobs": 1,
+      "payload": 57728,
+      "overhead": 1152,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 98280,
+          "mapped": 98304,
+          "packed": 49400,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x9a000",
+          "native": 4096,
+          "raw": 12288,
+          "mapped": 16384,
+          "packed": 5144,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x9e000",
+          "native": 8192,
+          "raw": 4096,
+          "mapped": 12288,
+          "packed": 1568,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0xa4000",
+          "native": 0,
+          "raw": 4092,
+          "mapped": 4096,
+          "packed": 1616,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    },
+    {
+      "file": "thin/native/packld.exe",
+      "bytes": 2674688,
+      "sha256": "44fed6ded35ce50179d4bfa2d5ec649c3d68a27f00403e113b16cbc5ad254f19",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 1822720,
+          "virtual": 1822720,
+          "disk": "RX"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x1be000",
+          "raw": 791552,
+          "virtual": 791278,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x280000",
+          "raw": 3072,
+          "virtual": 6132,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x282000",
+          "raw": 49664,
+          "virtual": 49476,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x28f000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x290000",
+          "raw": 6144,
+          "virtual": 5784,
+          "disk": "R"
+        }
+      ]
+    },
+    {
+      "file": "thin/plz/packld.exe",
+      "bytes": 922112,
+      "sha256": "1d099be544038ebf73bae351cf2fb991ff3229d649f11e70109a1562c893d4aa",
+      "headers": 1536,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 1831152,
+          "disk": "RW"
+        },
+        {
+          "name": ".pkldb",
+          "rva": "0x1c1000",
+          "raw": 0,
+          "virtual": 450560,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x22f000",
+          "raw": 4096,
+          "virtual": 180224,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x25b000",
+          "raw": 4096,
+          "virtual": 159744,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x282000",
+          "raw": 5120,
+          "virtual": 4854,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x284000",
+          "raw": 3072,
+          "virtual": 6132,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x286000",
+          "raw": 0,
+          "virtual": 49572,
+          "disk": "R"
+        },
+        {
+          "name": ".pkld",
+          "rva": "0x293000",
+          "raw": 122368,
+          "virtual": 122320,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x2b1000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x2b2000",
+          "raw": 0,
+          "virtual": 5800,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0x2b4000",
+          "raw": 10240,
+          "virtual": 10128,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0x2b7000",
+          "raw": 770560,
+          "virtual": 770308,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0x374000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 10128,
+      "relocations": 2611,
+      "jobs": 1,
+      "payload": 766808,
+      "overhead": 3752,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 1831152,
+          "mapped": 1835008,
+          "packed": 665048,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x22f000",
+          "native": 4096,
+          "raw": 176128,
+          "mapped": 180224,
+          "packed": 49640,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x25b000",
+          "native": 4096,
+          "raw": 155648,
+          "mapped": 159744,
+          "packed": 37000,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x286000",
+          "native": 0,
+          "raw": 49572,
+          "mapped": 53248,
+          "packed": 15120,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    },
+    {
+      "file": "thin-one/native/packld.exe",
+      "bytes": 2590208,
+      "sha256": "d39e71fbf91daa3e3612d075260449e49cca20d5e01d15d8871a01ccaad3bd45",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 1772544,
+          "virtual": 1772208,
+          "disk": "RX"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x1b2000",
+          "raw": 762368,
+          "virtual": 761950,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x26d000",
+          "raw": 3072,
+          "virtual": 6132,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x26f000",
+          "raw": 45056,
+          "virtual": 44856,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x27a000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x27b000",
+          "raw": 5632,
+          "virtual": 5220,
+          "disk": "R"
+        }
+      ]
+    },
+    {
+      "file": "thin-one/plz/packld.exe",
+      "bytes": 901632,
+      "sha256": "a57306e09b5367ba6191683c45dc00de1c43506de5b70d79041cedfa166a61b3",
+      "headers": 1536,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 1780640,
+          "disk": "RW"
+        },
+        {
+          "name": ".pkldb",
+          "rva": "0x1b4000",
+          "raw": 0,
+          "virtual": 450560,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x222000",
+          "raw": 4096,
+          "virtual": 167936,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x24b000",
+          "raw": 4096,
+          "virtual": 143360,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x26e000",
+          "raw": 4608,
+          "virtual": 4190,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x270000",
+          "raw": 3072,
+          "virtual": 6132,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x272000",
+          "raw": 0,
+          "virtual": 44952,
+          "disk": "R"
+        },
+        {
+          "name": ".pkld",
+          "rva": "0x27d000",
+          "raw": 122368,
+          "virtual": 122320,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x29b000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x29c000",
+          "raw": 512,
+          "virtual": 5212,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0x29e000",
+          "raw": 10240,
+          "virtual": 10128,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0x2a1000",
+          "raw": 750080,
+          "virtual": 749974,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0x359000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 10128,
+      "relocations": 2336,
+      "jobs": 1,
+      "payload": 747016,
+      "overhead": 3064,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 1780640,
+          "mapped": 1781760,
+          "packed": 651808,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x222000",
+          "native": 4096,
+          "raw": 163840,
+          "mapped": 167936,
+          "packed": 47568,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x24b000",
+          "native": 4096,
+          "raw": 139264,
+          "mapped": 143360,
+          "packed": 33872,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x272000",
+          "native": 0,
+          "raw": 44952,
+          "mapped": 45056,
+          "packed": 13768,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    },
+    {
+      "file": "thin-size/native/packld.exe",
+      "bytes": 2207232,
+      "sha256": "1f863be644e90f8629f739a159f79a9e1741fe24eb250013bd3ed6663435e94e",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 1411072,
+          "virtual": 1410608,
+          "disk": "RX"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x15a000",
+          "raw": 742400,
+          "virtual": 742238,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x210000",
+          "raw": 3072,
+          "virtual": 6132,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x212000",
+          "raw": 43520,
+          "virtual": 43344,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x21d000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x21e000",
+          "raw": 5632,
+          "virtual": 5356,
+          "disk": "R"
+        }
+      ]
+    },
+    {
+      "file": "thin-size/plz/packld.exe",
+      "bytes": 786432,
+      "sha256": "79bbc6c2688739812f68fbcecc1c26dfba4a7b6c72fc678436ebc48fbf9ed331",
+      "headers": 1536,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 1419040,
+          "disk": "RW"
+        },
+        {
+          "name": ".pkldb",
+          "rva": "0x15c000",
+          "raw": 0,
+          "virtual": 450560,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x1ca000",
+          "raw": 4096,
+          "virtual": 163840,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x1f2000",
+          "raw": 4096,
+          "virtual": 126976,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x211000",
+          "raw": 5120,
+          "virtual": 4830,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x213000",
+          "raw": 3072,
+          "virtual": 6132,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x215000",
+          "raw": 0,
+          "virtual": 43440,
+          "disk": "R"
+        },
+        {
+          "name": ".pkld",
+          "rva": "0x220000",
+          "raw": 122368,
+          "virtual": 122320,
+          "disk": "R"
+        },
+        {
+          "name": ".fptable",
+          "rva": "0x23e000",
+          "raw": 512,
+          "virtual": 256,
+          "disk": "RW"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x23f000",
+          "raw": 512,
+          "virtual": 5352,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0x241000",
+          "raw": 10240,
+          "virtual": 10128,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0x244000",
+          "raw": 634368,
+          "virtual": 634150,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0x2df000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 10128,
+      "relocations": 2370,
+      "jobs": 1,
+      "payload": 631160,
+      "overhead": 3208,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 1419040,
+          "mapped": 1421312,
+          "packed": 542208,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x1ca000",
+          "native": 4096,
+          "raw": 159744,
+          "mapped": 163840,
+          "packed": 46320,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x1f2000",
+          "native": 4096,
+          "raw": 122880,
+          "mapped": 126976,
+          "packed": 28616,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x215000",
+          "native": 0,
+          "raw": 43440,
+          "mapped": 45056,
+          "packed": 14016,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    },
+    {
+      "file": "tuned/native/plain.exe",
+      "bytes": 114688,
+      "sha256": "2588fb2cd071bc6e520931f0cc69778469dcdfc150b4851baefa1a51def12c55",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 79872,
+          "virtual": 79606,
+          "disk": "RX"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x15000",
+          "raw": 29184,
+          "virtual": 29084,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x1d000",
+          "raw": 512,
+          "virtual": 704,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x1e000",
+          "raw": 3584,
+          "virtual": 3264,
+          "disk": "R"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x1f000",
+          "raw": 512,
+          "virtual": 488,
+          "disk": "R"
+        }
+      ]
+    },
+    {
+      "file": "tuned/plz/plain.exe",
+      "bytes": 64000,
+      "sha256": "e1f97f7ed6dc4a039b380f47e1db10a9dcaec9ae4ff745368f1c81ce36048ebc",
+      "headers": 1024,
+      "sections": [
+        {
+          "name": ".text",
+          "rva": "0x1000",
+          "raw": 0,
+          "virtual": 79606,
+          "disk": "RW"
+        },
+        {
+          "name": ".rdata",
+          "rva": "0x15000",
+          "raw": 0,
+          "virtual": 16384,
+          "disk": "R"
+        },
+        {
+          "name": ".pkro",
+          "rva": "0x19000",
+          "raw": 8192,
+          "virtual": 12724,
+          "disk": "R"
+        },
+        {
+          "name": ".data",
+          "rva": "0x1d000",
+          "raw": 512,
+          "virtual": 704,
+          "disk": "RW"
+        },
+        {
+          "name": ".pdata",
+          "rva": "0x1e000",
+          "raw": 0,
+          "virtual": 3264,
+          "disk": "R"
+        },
+        {
+          "name": ".reloc",
+          "rva": "0x1f000",
+          "raw": 0,
+          "virtual": 488,
+          "disk": "R"
+        },
+        {
+          "name": ".pkstub",
+          "rva": "0x20000",
+          "raw": 2560,
+          "virtual": 2240,
+          "disk": "RX"
+        },
+        {
+          "name": ".pkdata",
+          "rva": "0x21000",
+          "raw": 51200,
+          "virtual": 50904,
+          "disk": "R"
+        },
+        {
+          "name": ".pkmeta",
+          "rva": "0x2e000",
+          "raw": 512,
+          "virtual": 80,
+          "disk": "RW"
+        }
+      ],
+      "stub": 2240,
+      "relocations": 191,
+      "jobs": 1,
+      "payload": 50112,
+      "overhead": 1088,
+      "targets": [
+        {
+          "rva": "0x1000",
+          "native": 0,
+          "raw": 79606,
+          "mapped": 81920,
+          "packed": 39640,
+          "final": "RX",
+          "filter": 0
+        },
+        {
+          "rva": "0x15000",
+          "native": 0,
+          "raw": 16384,
+          "mapped": 16384,
+          "packed": 7424,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x19000",
+          "native": 8192,
+          "raw": 4532,
+          "mapped": 16384,
+          "packed": 1704,
+          "final": "R",
+          "filter": 0
+        },
+        {
+          "rva": "0x1e000",
+          "native": 0,
+          "raw": 3264,
+          "mapped": 4096,
+          "packed": 1344,
+          "final": "R",
+          "filter": 1
+        }
+      ]
+    }
+  ],
+  "pure_decode": {
+    "method": "QueryPerformanceCounter, 21 rotating-order rounds per variant. Each round decodes just over 10 MiB. The timed call includes table construction and excludes the inverse BCJ and process startup. Output bytes checked before timing.",
+    "inputs": "driver and plain use saved v3 native executable sections, limited to one MiB. The .bcj inputs have the same x86-64 transform applied before each encoder. Raw LZMA1 uses no container.",
+    "full_clang_flags": "-O3",
+    "full": [
+      {
+        "input": "plain.text.bcj",
+        "bytes": 81510,
+        "sha256": "f332befb42d28c7a8e28042d79806a23173cd1cbcf16dd0af2edba59c9ce7900",
+        "decodes_per_round": 129,
+        "raw_lzma1_preset9_bytes": 38016,
+        "v3_c": {
+          "packed_bytes": 40474,
+          "mode": "0x30",
+          "median_us": 73.6736,
+          "median_mib_per_s": 1055.11,
+          "samples_us": [
+            72.4899,
+            75.5155,
+            74.0636,
+            73.3581,
+            71.7969,
+            74.0256,
+            81.3147,
+            73.5287,
+            72.0295,
+            72.4388,
+            71.8481,
+            109.1349,
+            73.9116,
+            72.8062,
+            102.8109,
+            71.5853,
+            102.5946,
+            74.0295,
+            72.6364,
+            74.6124,
+            73.6736
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 40521,
+          "mode": "0x48",
+          "median_us": 60.162,
+          "median_mib_per_s": 1292.08,
+          "samples_us": [
+            59.2101,
+            60.162,
+            72.1814,
+            85.8884,
+            60.3744,
+            61.8008,
+            59.1209,
+            82.0496,
+            58.8318,
+            82.6333,
+            58.6628,
+            64.3155,
+            91.4504,
+            87.1845,
+            59.9566,
+            59.0589,
+            58.6814,
+            59.0372,
+            58.8736,
+            75.0868,
+            58.976
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 40521,
+          "mode": "0x48",
+          "median_us": 132.2953,
+          "median_mib_per_s": 587.58,
+          "samples_us": [
+            129.9341,
+            132.2953,
+            129.8395,
+            132.7318,
+            128.7225,
+            180.7744,
+            150.0078,
+            128.6264,
+            147.9109,
+            129.3116,
+            156.4868,
+            167.0209,
+            128.4527,
+            131.1295,
+            190.1,
+            127.4721,
+            125.6209,
+            136.731,
+            135.8287,
+            131.9876,
+            148.3
+          ]
+        },
+        "asm_throughput_change_percent": 22.46,
+        "asm_time_change_percent": -18.34
+      },
+      {
+        "input": "driver.text.bcj",
+        "bytes": 1048576,
+        "sha256": "57bc9ecaa5071acd1298f25cb4bc480277ff9228f7220eabb8c4f2079a456a2f",
+        "decodes_per_round": 11,
+        "raw_lzma1_preset9_bytes": 360196,
+        "v3_c": {
+          "packed_bytes": 391112,
+          "mode": "0x30",
+          "median_us": 880.7909,
+          "median_mib_per_s": 1135.34,
+          "samples_us": [
+            1101.0273,
+            989.3455,
+            843.2545,
+            842.9909,
+            851.7727,
+            880.7909,
+            839.5909,
+            861.9091,
+            848.6455,
+            1571.7909,
+            987.4091,
+            852.0182,
+            847.2364,
+            903.2455,
+            1187.4636,
+            881.4,
+            893.4636,
+            851.5909,
+            1292.4727,
+            846.2727,
+            967.0545
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 390821,
+          "mode": "0x48",
+          "median_us": 738.2455,
+          "median_mib_per_s": 1354.56,
+          "samples_us": [
+            738.2455,
+            695.5636,
+            713.2545,
+            677.2455,
+            676.0,
+            702.1364,
+            1061.4636,
+            1067.0545,
+            815.5818,
+            941.2182,
+            726.3818,
+            705.9182,
+            803.4364,
+            711.4364,
+            706.6364,
+            1097.1636,
+            1021.6818,
+            722.4818,
+            1102.6182,
+            1072.9545,
+            781.4273
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 390821,
+          "mode": "0x48",
+          "median_us": 1340.2364,
+          "median_mib_per_s": 746.14,
+          "samples_us": [
+            1243.0636,
+            1347.7636,
+            1227.5636,
+            1223.9,
+            1273.5182,
+            1384.3,
+            1617.1091,
+            1648.2727,
+            1323.6727,
+            1340.2364,
+            1271.2455,
+            1242.5818,
+            1254.9182,
+            1560.1364,
+            1565.3727,
+            1474.7545,
+            1272.3091,
+            1550.3545,
+            1627.6091,
+            1310.5545,
+            1682.3909
+          ]
+        },
+        "asm_throughput_change_percent": 19.31,
+        "asm_time_change_percent": -16.18
+      },
+      {
+        "input": "driver.text",
+        "bytes": 1048576,
+        "sha256": "ac8cd25a72445eaa7bda7db22fc9f528c5f38ea5d87f749fcafdc0973502e2f9",
+        "decodes_per_round": 11,
+        "raw_lzma1_preset9_bytes": 392419,
+        "v3_c": {
+          "packed_bytes": 423847,
+          "mode": "0x30",
+          "median_us": 930.2727,
+          "median_mib_per_s": 1074.95,
+          "samples_us": [
+            1183.0091,
+            1266.2091,
+            963.8818,
+            1200.1273,
+            1139.3182,
+            917.0364,
+            929.5545,
+            969.7727,
+            970.3818,
+            920.5455,
+            907.8909,
+            911.5182,
+            1284.3545,
+            926.6909,
+            920.4273,
+            1129.4,
+            925.2636,
+            925.2364,
+            948.4455,
+            930.2727,
+            911.7909
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 423896,
+          "mode": "0x48",
+          "median_us": 758.7636,
+          "median_mib_per_s": 1317.93,
+          "samples_us": [
+            745.0091,
+            758.7636,
+            829.9727,
+            911.4273,
+            1074.7364,
+            754.9818,
+            737.1182,
+            795.4455,
+            837.3727,
+            727.4273,
+            730.3091,
+            727.1727,
+            1181.8,
+            732.2273,
+            776.1,
+            750.9636,
+            729.2,
+            763.8818,
+            823.3364,
+            1027.8455,
+            736.8182
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 423896,
+          "mode": "0x48",
+          "median_us": 1461.6091,
+          "median_mib_per_s": 684.18,
+          "samples_us": [
+            1464.7909,
+            1455.8818,
+            1795.9727,
+            1386.4727,
+            1435.3636,
+            1544.2818,
+            1434.3818,
+            1580.6545,
+            1713.7818,
+            1370.6455,
+            1371.8091,
+            1366.9636,
+            1369.3545,
+            1511.6,
+            1363.5091,
+            1596.4,
+            1461.6091,
+            1773.8909,
+            1900.6,
+            1411.5909,
+            1649.7273
+          ]
+        },
+        "asm_throughput_change_percent": 22.6,
+        "asm_time_change_percent": -18.44
+      },
+      {
+        "input": "driver.rdata",
+        "bytes": 669254,
+        "sha256": "b198dd918365f41c53797bacb832f2c2fd5911efe401e68084ab7f0948687fa0",
+        "decodes_per_round": 16,
+        "raw_lzma1_preset9_bytes": 161769,
+        "v3_c": {
+          "packed_bytes": 189855,
+          "mode": "0x30",
+          "median_us": 569.8625,
+          "median_mib_per_s": 1120.01,
+          "samples_us": [
+            824.6063,
+            483.2812,
+            488.3687,
+            612.6625,
+            491.8562,
+            502.3875,
+            711.7062,
+            752.5063,
+            532.7563,
+            740.0187,
+            483.1375,
+            491.5312,
+            703.3687,
+            483.9563,
+            482.5312,
+            673.55,
+            569.8625,
+            644.9062,
+            479.8062,
+            613.8,
+            769.9062
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 190587,
+          "mode": "0x48",
+          "median_us": 391.7437,
+          "median_mib_per_s": 1629.25,
+          "samples_us": [
+            393.0,
+            392.1812,
+            434.9125,
+            522.5,
+            430.4812,
+            383.4937,
+            394.1375,
+            381.8813,
+            391.5875,
+            386.4312,
+            379.8813,
+            391.7437,
+            401.5688,
+            378.8625,
+            647.275,
+            561.5187,
+            413.4875,
+            377.6438,
+            385.1687,
+            383.0312,
+            379.5813
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 190587,
+          "mode": "0x48",
+          "median_us": 988.3625,
+          "median_mib_per_s": 645.77,
+          "samples_us": [
+            856.6688,
+            723.8062,
+            968.6938,
+            1077.5812,
+            1126.8812,
+            1002.4062,
+            1006.3312,
+            727.0375,
+            1008.6187,
+            1063.2,
+            768.0125,
+            988.3625,
+            759.8188,
+            1016.0438,
+            978.4562,
+            742.7875,
+            1335.3812,
+            800.9562,
+            1080.925,
+            824.1125,
+            997.725
+          ]
+        },
+        "asm_throughput_change_percent": 45.47,
+        "asm_time_change_percent": -31.26
+      },
+      {
+        "input": "alphabet",
+        "bytes": 262144,
+        "sha256": "a13bb552c4eb850d93840880a9e74265f46c4dffc25067e71bd3b952dd50500a",
+        "decodes_per_round": 41,
+        "v3_c": {
+          "packed_bytes": 76124,
+          "mode": "0x30",
+          "median_us": 286.5171,
+          "median_mib_per_s": 872.55,
+          "samples_us": [
+            246.2951,
+            345.8878,
+            291.5561,
+            302.061,
+            247.4244,
+            249.6878,
+            251.0902,
+            266.8024,
+            251.8122,
+            274.7878,
+            345.8098,
+            343.3707,
+            386.4463,
+            296.0902,
+            465.5878,
+            304.3488,
+            286.5171,
+            280.022,
+            271.2146,
+            244.0244,
+            341.6
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 76183,
+          "mode": "0x48",
+          "median_us": 180.3415,
+          "median_mib_per_s": 1386.26,
+          "samples_us": [
+            247.4439,
+            216.4854,
+            180.3415,
+            154.3976,
+            154.3976,
+            156.1098,
+            162.1707,
+            154.5683,
+            154.0829,
+            196.739,
+            211.478,
+            183.7707,
+            183.9366,
+            179.361,
+            180.7634,
+            178.3195,
+            180.6,
+            154.2341,
+            184.1317,
+            178.322,
+            194.0829
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 76183,
+          "mode": "0x48",
+          "median_us": 1071.2317,
+          "median_mib_per_s": 233.38,
+          "samples_us": [
+            1155.5268,
+            1088.6195,
+            1732.3024,
+            920.7585,
+            997.5171,
+            1000.9195,
+            1070.7561,
+            970.0927,
+            937.6268,
+            962.5146,
+            1339.3293,
+            1232.3293,
+            1099.4854,
+            1088.0927,
+            1282.8341,
+            1113.2829,
+            969.6146,
+            1356.8683,
+            1030.0634,
+            1071.2317,
+            909.2
+          ]
+        },
+        "asm_throughput_change_percent": 58.87,
+        "asm_time_change_percent": -37.06
+      },
+      {
+        "input": "position",
+        "bytes": 65536,
+        "sha256": "abb31de4eac1a9d0727fdc21733fd7e18f0320817208690a8ddcec364b490a84",
+        "decodes_per_round": 161,
+        "v3_c": {
+          "packed_bytes": 56750,
+          "mode": "0x31",
+          "median_us": 111.6634,
+          "median_mib_per_s": 559.72,
+          "samples_us": [
+            111.6634,
+            119.5894,
+            130.6665,
+            82.5348,
+            122.9447,
+            146.2006,
+            123.3602,
+            106.8137,
+            103.8124,
+            126.2255,
+            93.4913,
+            128.7056,
+            120.3335,
+            86.4783,
+            84.0075,
+            83.4193,
+            115.1882,
+            92.782,
+            99.4286,
+            120.5304,
+            101.0043
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 51770,
+          "mode": "0x44",
+          "median_us": 177.9224,
+          "median_mib_per_s": 351.28,
+          "samples_us": [
+            156.3193,
+            222.2484,
+            205.5789,
+            146.6205,
+            147.0441,
+            176.3907,
+            203.0814,
+            156.4627,
+            166.3416,
+            163.6683,
+            171.6571,
+            166.4938,
+            178.8863,
+            196.864,
+            177.9224,
+            183.4311,
+            164.1615,
+            200.6932,
+            187.128,
+            180.7975,
+            219.2
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 51770,
+          "mode": "0x44",
+          "median_us": 291.518,
+          "median_mib_per_s": 214.39,
+          "samples_us": [
+            289.928,
+            291.518,
+            289.623,
+            327.1907,
+            258.3677,
+            322.2689,
+            262.7155,
+            353.0161,
+            322.7932,
+            297.3857,
+            266.2174,
+            284.1012,
+            289.9168,
+            331.0988,
+            291.3068,
+            352.564,
+            263.5739,
+            316.3963,
+            377.1137,
+            320.218,
+            286.1484
+          ]
+        },
+        "asm_throughput_change_percent": -37.24,
+        "asm_time_change_percent": 59.34
+      },
+      {
+        "input": "previous",
+        "bytes": 65536,
+        "sha256": "d032099ae8c928f0545003b81e342ff255c7f68d5bf0ac8cd3d6bcc7aaecd00a",
+        "decodes_per_round": 161,
+        "v3_c": {
+          "packed_bytes": 59754,
+          "mode": "0x31",
+          "median_us": 129.2925,
+          "median_mib_per_s": 483.4,
+          "samples_us": [
+            100.3745,
+            218.846,
+            103.8522,
+            141.6621,
+            97.954,
+            93.0466,
+            157.164,
+            201.105,
+            124.1466,
+            129.2925,
+            166.4031,
+            206.1832,
+            217.9348,
+            111.8224,
+            110.6491,
+            89.8416,
+            96.3354,
+            182.9913,
+            204.6087,
+            100.1807,
+            187.028
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 49468,
+          "mode": "0x44",
+          "median_us": 168.7652,
+          "median_mib_per_s": 370.34,
+          "samples_us": [
+            158.7342,
+            155.7671,
+            148.1547,
+            183.7304,
+            168.7652,
+            182.2025,
+            199.2472,
+            244.3031,
+            156.9112,
+            218.2217,
+            159.8994,
+            155.3938,
+            209.2627,
+            187.146,
+            151.4975,
+            185.6155,
+            168.0391,
+            190.6416,
+            184.2689,
+            139.6907,
+            148.923
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 49468,
+          "mode": "0x44",
+          "median_us": 300.195,
+          "median_mib_per_s": 208.2,
+          "samples_us": [
+            300.195,
+            284.2404,
+            331.1143,
+            412.1118,
+            287.2851,
+            305.559,
+            319.9304,
+            305.5615,
+            307.336,
+            283.4764,
+            281.2236,
+            268.6416,
+            348.0261,
+            289.6627,
+            282.4752,
+            314.6429,
+            363.8242,
+            301.5298,
+            243.7963,
+            294.1689,
+            254.6335
+          ]
+        },
+        "asm_throughput_change_percent": -23.39,
+        "asm_time_change_percent": 30.53
+      },
+      {
+        "input": "records",
+        "bytes": 130504,
+        "sha256": "1c0544aa8afd48d5fef2afe28e1d2abe707b386586abe57e61b0ddff6d7e9bf5",
+        "decodes_per_round": 81,
+        "v3_c": {
+          "packed_bytes": 3817,
+          "mode": "0x31",
+          "median_us": 60.6864,
+          "median_mib_per_s": 2050.84,
+          "samples_us": [
+            60.0593,
+            58.379,
+            63.6148,
+            57.5704,
+            65.4864,
+            77.0914,
+            56.4136,
+            103.5247,
+            75.3716,
+            58.1679,
+            60.5679,
+            60.6864,
+            61.1494,
+            56.7198,
+            57.2309,
+            57.5062,
+            56.7765,
+            61.8704,
+            78.3185,
+            64.2728,
+            89.7667
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 3808,
+          "mode": "0x41",
+          "median_us": 85.1568,
+          "median_mib_per_s": 1461.52,
+          "samples_us": [
+            116.3494,
+            86.4753,
+            108.4531,
+            79.9222,
+            85.1568,
+            115.9296,
+            113.3889,
+            84.1074,
+            69.4074,
+            79.7148,
+            94.6284,
+            68.4358,
+            67.1568,
+            77.8481,
+            105.7284,
+            80.7827,
+            69.3728,
+            120.7235,
+            84.3642,
+            86.9605,
+            91.2284
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 3808,
+          "mode": "0x41",
+          "median_us": 104.258,
+          "median_mib_per_s": 1193.75,
+          "samples_us": [
+            104.258,
+            76.8444,
+            154.0617,
+            93.7444,
+            93.4148,
+            130.9914,
+            76.384,
+            77.4481,
+            108.9012,
+            75.5901,
+            122.9926,
+            76.6691,
+            142.7704,
+            105.037,
+            125.4679,
+            125.3938,
+            80.2123,
+            116.2765,
+            94.8988,
+            93.5284,
+            137.937
+          ]
+        },
+        "asm_throughput_change_percent": -28.74,
+        "asm_time_change_percent": 40.32
+      }
+    ],
+    "compact_clang_flags": "-Oz -DPACKLD_PLZ_DIRECT",
+    "compact": [
+      {
+        "input": "plain.text.bcj",
+        "bytes": 81510,
+        "sha256": "f332befb42d28c7a8e28042d79806a23173cd1cbcf16dd0af2edba59c9ce7900",
+        "decodes_per_round": 129,
+        "raw_lzma1_preset9_bytes": 38016,
+        "v3_c": {
+          "packed_bytes": 40474,
+          "mode": "0x30",
+          "median_us": 76.7674,
+          "median_mib_per_s": 1012.59,
+          "samples_us": [
+            100.4488,
+            69.8651,
+            83.1442,
+            69.3597,
+            84.7372,
+            129.2465,
+            69.2512,
+            98.1047,
+            69.2667,
+            83.2589,
+            102.486,
+            69.7039,
+            76.7674,
+            70.3333,
+            70.1302,
+            88.1171,
+            70.7039,
+            69.6372,
+            88.7961,
+            107.9225,
+            69.8372
+          ]
+        },
+        "v4_asm": {
+          "packed_bytes": 40461,
+          "mode": "0x40",
+          "median_us": 148.7829,
+          "median_mib_per_s": 522.47,
+          "samples_us": [
+            140.869,
+            171.5248,
+            140.1457,
+            189.0078,
+            160.9628,
+            148.7829,
+            121.9194,
+            143.776,
+            149.0682,
+            143.9992,
+            146.7155,
+            183.3403,
+            153.9659,
+            127.676,
+            155.5744,
+            168.2256,
+            132.6256,
+            126.4403,
+            165.062,
+            157.3008,
+            129.1473
+          ]
+        },
+        "v4_c": {
+          "packed_bytes": 40461,
+          "mode": "0x40",
+          "median_us": 243.5047,
+          "median_mib_per_s": 319.23,
+          "samples_us": [
+            246.014,
+            233.8527,
+            243.5047,
+            232.0829,
+            307.0519,
+            239.9791,
+            327.5984,
+            251.4853,
+            237.8039,
+            250.3845,
+            248.5558,
+            218.607,
+            278.1101,
+            212.0891,
+            258.0442,
+            241.0558,
+            223.5721,
+            267.6659,
+            233.6884,
+            236.7202,
+            244.9884
+          ]
+        },
+        "asm_throughput_change_percent": -48.4,
+        "asm_time_change_percent": 93.81
+      }
+    ]
+  },
+  "warm_launch": {
+    "method": "Wall time from process creation through the first stdout line, with six warm-ups and 60 randomized rounds per variant. Every process exited successfully. packld uses --packld-version. plain uses the size profile except v4_tuned. msvc uses the MSVC probe.",
+    "order_seed": 4242,
+    "results": [
+      {
+        "image": "packld",
+        "variant": "v3",
+        "file": "v3/target/phase1/plz/packld.exe",
+        "bytes": 756224,
+        "sha256": "3c56117b787b15a7112b1f8547365d58c2c65cbd16e3a2033658bf484ce9a971",
+        "median_us": 17370.9,
+        "p95_us": 24331.0,
+        "samples_us": [
+          13795.3,
+          15218.8,
+          16321.5,
+          13038.9,
+          23648.6,
+          25569.1,
+          19554.1,
+          13968.0,
+          18277.7,
+          18824.6,
+          21993.4,
+          14782.7,
+          15210.8,
+          22034.7,
+          22712.6,
+          17932.0,
+          21181.3,
+          18470.2,
+          13173.0,
+          14780.2,
+          16186.6,
+          17500.3,
+          18975.7,
+          15785.8,
+          15428.2,
+          14939.7,
+          12638.7,
+          19596.7,
+          24508.8,
+          19911.4,
+          23537.1,
+          17913.7,
+          20651.3,
+          21614.5,
+          18589.7,
+          18679.2,
+          19121.2,
+          16753.7,
+          13950.1,
+          16149.9,
+          15239.5,
+          16397.7,
+          16918.6,
+          22759.5,
+          12783.4,
+          13132.6,
+          17241.5,
+          20853.2,
+          15591.4,
+          16271.6,
+          18647.3,
+          25703.8,
+          20436.2,
+          18543.8,
+          15938.3,
+          17082.2,
+          14664.0,
+          15691.7,
+          13514.2,
+          24331.0
+        ]
+      },
+      {
+        "image": "packld",
+        "variant": "v4",
+        "file": "plz/packld.exe",
+        "bytes": 778240,
+        "sha256": "480fa6a95dda7bb6827b75abb550c00512605045007c22ae80e82f253d328e66",
+        "median_us": 15697.95,
+        "p95_us": 23082.0,
+        "samples_us": [
+          13925.0,
+          14377.2,
+          13960.8,
+          13416.2,
+          16105.1,
+          14256.8,
+          18142.6,
+          22458.9,
+          17121.6,
+          20276.9,
+          15105.5,
+          19269.5,
+          20488.8,
+          12631.7,
+          20318.7,
+          19683.7,
+          24327.6,
+          18182.1,
+          13877.1,
+          14580.2,
+          13997.7,
+          14772.0,
+          17391.7,
+          13439.5,
+          14833.0,
+          15688.0,
+          14507.0,
+          23544.4,
+          13878.4,
+          22847.0,
+          24178.6,
+          20470.1,
+          22490.4,
+          19503.3,
+          18644.4,
+          22175.5,
+          16472.2,
+          13244.9,
+          12586.2,
+          14460.7,
+          13699.1,
+          17084.2,
+          14740.2,
+          19809.8,
+          12578.0,
+          14383.3,
+          14557.3,
+          14842.8,
+          17323.1,
+          15707.9,
+          23082.0,
+          14558.6,
+          14522.1,
+          13989.3,
+          17533.9,
+          15268.0,
+          19446.4,
+          13425.6,
+          17342.6,
+          19957.4
+        ]
+      },
+      {
+        "image": "packld",
+        "variant": "v4_thin_size",
+        "file": "thin-size/plz/packld.exe",
+        "bytes": 786432,
+        "sha256": "79bbc6c2688739812f68fbcecc1c26dfba4a7b6c72fc678436ebc48fbf9ed331",
+        "median_us": 17273.8,
+        "p95_us": 23511.9,
+        "samples_us": [
+          13620.9,
+          14152.9,
+          12236.3,
+          16545.4,
+          16358.4,
+          20591.5,
+          17680.0,
+          18644.3,
+          15523.1,
+          20190.5,
+          19187.8,
+          18036.7,
+          20533.5,
+          20075.6,
+          17765.4,
+          19319.8,
+          19026.7,
+          14627.1,
+          13439.2,
+          14111.9,
+          13931.1,
+          13544.5,
+          17290.6,
+          15043.8,
+          15012.3,
+          15383.0,
+          12475.7,
+          16195.8,
+          19013.7,
+          18933.4,
+          28773.3,
+          19130.6,
+          19752.8,
+          17289.4,
+          20651.8,
+          23802.7,
+          17849.7,
+          14123.7,
+          14195.6,
+          13053.7,
+          14061.3,
+          17258.2,
+          17683.3,
+          18578.0,
+          14031.7,
+          18592.5,
+          16731.8,
+          20527.8,
+          29541.3,
+          16326.6,
+          18598.0,
+          14064.8,
+          18647.3,
+          14724.8,
+          17810.7,
+          17070.4,
+          16818.7,
+          13487.6,
+          14678.3,
+          23511.9
+        ]
+      },
+      {
+        "image": "plain",
+        "variant": "v3",
+        "file": "v3/target/phase1/size/plz/plain.exe",
+        "bytes": 67584,
+        "sha256": "484dad302dc9b04dc10575b172ee561190c90f37b52f309f3a014ae9d7c9d2d9",
+        "median_us": 7499.25,
+        "p95_us": 11103.4,
+        "samples_us": [
+          17157.1,
+          9049.6,
+          8000.7,
+          7684.3,
+          7246.5,
+          8538.3,
+          9283.1,
+          9993.6,
+          8534.5,
+          11103.4,
+          8732.8,
+          8290.9,
+          10053.7,
+          9270.6,
+          8792.2,
+          9953.1,
+          5800.2,
+          5706.6,
+          5713.7,
+          7584.9,
+          15289.3,
+          9551.9,
+          10726.7,
+          10311.5,
+          5936.1,
+          6025.2,
+          7389.8,
+          8969.5,
+          7395.7,
+          7610.7,
+          8657.7,
+          7732.6,
+          9190.3,
+          9168.7,
+          5471.8,
+          5906.6,
+          5450.2,
+          5752.6,
+          5024.0,
+          5815.2,
+          10147.6,
+          5996.4,
+          6401.5,
+          5896.3,
+          5473.6,
+          5029.0,
+          5878.5,
+          5591.9,
+          5370.4,
+          5958.5,
+          5712.0,
+          5973.7,
+          5544.8,
+          5705.3,
+          5838.5,
+          6697.3,
+          7413.6,
+          9577.6,
+          8519.2,
+          11309.5
+        ]
+      },
+      {
+        "image": "plain",
+        "variant": "v4",
+        "file": "size/plz/plain.exe",
+        "bytes": 65536,
+        "sha256": "0401de1eb813f7182db1648a0a455dcaed6bb1bced44dec9593a696dbf709438",
+        "median_us": 7594.7,
+        "p95_us": 11753.0,
+        "samples_us": [
+          10380.9,
+          9834.3,
+          9972.8,
+          9938.9,
+          7790.0,
+          6670.2,
+          9537.1,
+          10445.1,
+          12455.6,
+          9268.8,
+          9122.1,
+          9802.5,
+          9890.0,
+          9003.9,
+          9523.5,
+          7567.0,
+          7095.8,
+          7463.5,
+          7622.4,
+          9221.0,
+          12270.3,
+          10652.2,
+          9744.3,
+          5488.0,
+          6798.4,
+          8435.0,
+          9492.3,
+          9361.1,
+          8836.9,
+          7265.0,
+          10250.7,
+          10446.0,
+          11753.0,
+          9802.2,
+          5516.8,
+          5260.3,
+          5731.1,
+          5901.1,
+          5879.9,
+          7070.6,
+          5838.2,
+          7158.9,
+          4688.8,
+          7841.2,
+          5675.0,
+          5815.9,
+          6064.5,
+          5435.4,
+          6265.2,
+          5482.7,
+          6291.3,
+          6185.2,
+          5908.8,
+          4695.3,
+          5068.6,
+          5123.7,
+          6216.8,
+          7463.5,
+          11318.4,
+          15642.6
+        ]
+      },
+      {
+        "image": "plain",
+        "variant": "v4_tuned",
+        "file": "tuned/plz/plain.exe",
+        "bytes": 64000,
+        "sha256": "e1f97f7ed6dc4a039b380f47e1db10a9dcaec9ae4ff745368f1c81ce36048ebc",
+        "median_us": 7822.55,
+        "p95_us": 11261.4,
+        "samples_us": [
+          11379.4,
+          10207.8,
+          8601.6,
+          9970.1,
+          9442.9,
+          7591.9,
+          8985.1,
+          9610.2,
+          8849.1,
+          6808.8,
+          7690.2,
+          10249.3,
+          11261.4,
+          10383.2,
+          7954.9,
+          11205.8,
+          8165.2,
+          10136.8,
+          7548.1,
+          9000.6,
+          9159.0,
+          11417.9,
+          11730.4,
+          10317.9,
+          6068.1,
+          8937.9,
+          7996.1,
+          9730.0,
+          6390.5,
+          8008.7,
+          8977.2,
+          9424.5,
+          8116.5,
+          7470.3,
+          6650.1,
+          5482.9,
+          5997.3,
+          5535.0,
+          6415.1,
+          5871.5,
+          5678.2,
+          5228.0,
+          5209.6,
+          5634.6,
+          5889.7,
+          6031.2,
+          5983.8,
+          6358.2,
+          5344.6,
+          5966.0,
+          5413.5,
+          5890.7,
+          5359.4,
+          5822.3,
+          4531.2,
+          6333.5,
+          7005.3,
+          10041.3,
+          9046.4,
+          9506.8
+        ]
+      },
+      {
+        "image": "msvc",
+        "variant": "v3",
+        "file": "v3/target/phase1/plz/plain.exe",
+        "bytes": 77824,
+        "sha256": "ad3bc1193d8bc378c98e6dfe1e394ecf5708ca22449599d165183f2cf64c125e",
+        "median_us": 6101.55,
+        "p95_us": 11712.6,
+        "samples_us": [
+          11003.9,
+          10720.5,
+          8882.7,
+          10246.0,
+          10702.4,
+          11722.3,
+          11712.6,
+          11609.6,
+          8849.9,
+          6263.6,
+          5891.5,
+          6228.6,
+          5426.5,
+          7257.2,
+          5791.3,
+          5748.2,
+          5951.9,
+          5512.2,
+          6036.3,
+          6284.9,
+          6975.1,
+          6516.7,
+          12981.4,
+          6659.7,
+          6318.4,
+          5663.0,
+          6766.4,
+          5546.9,
+          5156.0,
+          7207.6,
+          6816.2,
+          6364.1,
+          6034.0,
+          5917.3,
+          5717.1,
+          6100.6,
+          14041.5,
+          5397.9,
+          5590.6,
+          6588.0,
+          5344.3,
+          7553.4,
+          6742.9,
+          5451.6,
+          6093.9,
+          5653.5,
+          5746.4,
+          5207.6,
+          6158.9,
+          5963.5,
+          5660.3,
+          5545.0,
+          5690.8,
+          6691.2,
+          5983.5,
+          6102.5,
+          5576.6,
+          5558.3,
+          6225.4,
+          5850.2
+        ]
+      },
+      {
+        "image": "msvc",
+        "variant": "v4",
+        "file": "plz/plain.exe",
+        "bytes": 76288,
+        "sha256": "e485383f28be0fbeaaa89a85832484a2703b525f0f8c41dca3438be5210162e7",
+        "median_us": 6407.85,
+        "p95_us": 11193.1,
+        "samples_us": [
+          9369.4,
+          10938.0,
+          10592.5,
+          11193.1,
+          9053.2,
+          9345.3,
+          11630.5,
+          12276.7,
+          6979.8,
+          6950.1,
+          7007.7,
+          7046.1,
+          6464.7,
+          5193.9,
+          7161.0,
+          5717.9,
+          5567.4,
+          7318.5,
+          5331.0,
+          6059.9,
+          5554.6,
+          5285.7,
+          5568.8,
+          6792.7,
+          6728.7,
+          5590.4,
+          6509.5,
+          5410.2,
+          5673.8,
+          5822.4,
+          7987.2,
+          7308.1,
+          6285.5,
+          6772.5,
+          6137.3,
+          6055.8,
+          21646.9,
+          6263.4,
+          5584.9,
+          6947.7,
+          6421.4,
+          6546.7,
+          7280.0,
+          6155.4,
+          6269.7,
+          6138.4,
+          5542.9,
+          6394.3,
+          6490.9,
+          6223.2,
+          10430.6,
+          6466.6,
+          6241.2,
+          6233.7,
+          6188.4,
+          5336.6,
+          6127.4,
+          5422.5,
+          6691.4,
+          6251.0
+        ]
+      }
+    ]
+  },
+  "verification": {
+    "commands": {
+      "cargo test --locked --offline plz": "18 passed",
+      "cargo test --locked --offline --test code": "3 passed",
+      "cargo fmt --all -- --check": "passed",
+      "cargo clippy --locked --all-targets --offline -- -D warnings": "passed"
+    },
+    "fixture": {
+      "source": "tests/fixtures/plain.rs",
+      "identical_driver_output": true,
+      "bytes": 81920,
+      "sha256": "75b99d3df71ba3c15ab54bae68b7b629dffb862443962fcf28647a1807202cfb",
+      "stdout": "524289 123"
+    },
+    "decoder_oracle": "Rust reference. Valid inputs decoded byte-for-byte and malformed inputs were rejected. Counts are per decoder.",
+    "full": {
+      "variants": [
+        "x86_64 C",
+        "x86_64 ASM",
+        "x86_64 forced fallback",
+        "aarch64 C",
+        "aarch64 ASM"
+      ],
+      "valid": 302,
+      "malformed": 1773
+    },
+    "compact": {
+      "variants": [
+        "x86_64 ASM",
+        "x86_64 forced fallback"
+      ],
+      "valid": 248,
+      "malformed": 1404
+    },
+    "platforms": "Windows x86-64 native runs and page protection sampling. Unicorn cross-checks for PE and ELF on x86-64 and AArch64. No writable-executable mappings observed. AArch64 execution was emulated."
+  }
+}

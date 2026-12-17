@@ -2,12 +2,11 @@ pub mod archive;
 mod coff;
 mod elf;
 
-use crate::config::{Codec, Data, DebugFormat};
+use crate::config::{Data, DebugFormat};
 use anyhow::{Result, ensure};
 
 include!(concat!(env!("OUT_DIR"), "/ranges.rs"));
-const _: usize = BUNDLE_LEN;
-static TEMPLATES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.bin"));
+static TEMPLATES: &[u8; BUNDLE_LEN] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.bin"));
 pub use archive::materialize as materialize_thin;
 
 /// Enough for ELF identification, regular COFF and the complete BigObj header.
@@ -50,18 +49,10 @@ impl Target {
         matches!(self, Self::LinuxArm64 | Self::WindowsArm64)
     }
 
-    pub fn runtime(self, codec: Codec, runtime: Runtime) -> [&'static [u8]; 2] {
-        let (init, zstd, misa77) = match self {
-            Self::WindowsX64 => (
-                X86_64_WINDOWS_INIT,
-                X86_64_WINDOWS_ZSTD,
-                X86_64_WINDOWS_MISA77,
-            ),
-            Self::WindowsArm64 => (
-                AARCH64_WINDOWS_INIT,
-                AARCH64_WINDOWS_ZSTD,
-                AARCH64_WINDOWS_MISA77,
-            ),
+    pub fn runtime(self, runtime: Runtime) -> [Vec<u8>; 2] {
+        let (init, decoder) = match self {
+            Self::WindowsX64 => (X86_64_WINDOWS_INIT, X86_64_WINDOWS_PLZ),
+            Self::WindowsArm64 => (AARCH64_WINDOWS_INIT, AARCH64_WINDOWS_PLZ),
             Self::LinuxX64 => (
                 match runtime {
                     Runtime::Executable => X86_64_LINUX_INIT,
@@ -69,8 +60,7 @@ impl Target {
                     Runtime::NativeAotLibrary => X86_64_LINUX_LIBRARY,
                     Runtime::ZigAotLibrary => X86_64_LINUX_ZIG_LIBRARY,
                 },
-                X86_64_LINUX_ZSTD,
-                X86_64_LINUX_MISA77,
+                X86_64_LINUX_PLZ,
             ),
             Self::LinuxArm64 => (
                 match runtime {
@@ -79,53 +69,72 @@ impl Target {
                     Runtime::NativeAotLibrary => AARCH64_LINUX_LIBRARY,
                     Runtime::ZigAotLibrary => AARCH64_LINUX_ZIG_LIBRARY,
                 },
-                AARCH64_LINUX_ZSTD,
-                AARCH64_LINUX_MISA77,
+                AARCH64_LINUX_PLZ,
             ),
         };
-        let decoder = match codec {
-            Codec::Zstd(_) => zstd,
-            Codec::Misa77(_) => misa77,
-        };
-        [&TEMPLATES[init], &TEMPLATES[decoder]]
+        [init, decoder].map(|pieces| {
+            let mut bytes = Vec::with_capacity(pieces.iter().map(|&(a, b)| b - a).sum());
+            for &(start, end) in pieces {
+                bytes.extend_from_slice(&TEMPLATES[start..end]);
+            }
+            bytes
+        })
     }
 
-    pub fn stub(self, codec: Codec) -> Stub {
-        let (range, cfg_offset, tls_offset) = match (self, codec) {
-            (Self::WindowsX64, Codec::Zstd(_)) => (
-                X86_64_WINDOWS_ZSTD_STUB,
-                X86_64_WINDOWS_ZSTD_STUB_CFG,
-                Some(X86_64_WINDOWS_ZSTD_STUB_TLS),
+    pub fn lazy_stub(self) -> Stub {
+        let (range, cfg_offset, tls_offset) = match self {
+            Self::WindowsX64 => (
+                X86_64_WINDOWS_PLZ_LAZY_STUB,
+                X86_64_WINDOWS_PLZ_LAZY_STUB_CFG,
+                Some(X86_64_WINDOWS_PLZ_LAZY_STUB_TLS),
             ),
-            (Self::WindowsX64, Codec::Misa77(_)) => (
-                X86_64_WINDOWS_MISA77_STUB,
-                X86_64_WINDOWS_MISA77_STUB_CFG,
-                Some(X86_64_WINDOWS_MISA77_STUB_TLS),
+            Self::WindowsArm64 => (
+                AARCH64_WINDOWS_PLZ_LAZY_STUB,
+                AARCH64_WINDOWS_PLZ_LAZY_STUB_CFG,
+                Some(AARCH64_WINDOWS_PLZ_LAZY_STUB_TLS),
             ),
-            (Self::WindowsArm64, Codec::Zstd(_)) => (
-                AARCH64_WINDOWS_ZSTD_STUB,
-                AARCH64_WINDOWS_ZSTD_STUB_CFG,
-                Some(AARCH64_WINDOWS_ZSTD_STUB_TLS),
-            ),
-            (Self::WindowsArm64, Codec::Misa77(_)) => (
-                AARCH64_WINDOWS_MISA77_STUB,
-                AARCH64_WINDOWS_MISA77_STUB_CFG,
-                Some(AARCH64_WINDOWS_MISA77_STUB_TLS),
-            ),
-            (Self::LinuxX64, Codec::Zstd(_)) => {
-                (X86_64_LINUX_ZSTD_STUB, X86_64_LINUX_ZSTD_STUB_CFG, None)
-            }
-            (Self::LinuxX64, Codec::Misa77(_)) => {
-                (X86_64_LINUX_MISA77_STUB, X86_64_LINUX_MISA77_STUB_CFG, None)
-            }
-            (Self::LinuxArm64, Codec::Zstd(_)) => {
-                (AARCH64_LINUX_ZSTD_STUB, AARCH64_LINUX_ZSTD_STUB_CFG, None)
-            }
-            (Self::LinuxArm64, Codec::Misa77(_)) => (
-                AARCH64_LINUX_MISA77_STUB,
-                AARCH64_LINUX_MISA77_STUB_CFG,
+            Self::LinuxX64 => (
+                X86_64_LINUX_PLZ_LAZY_STUB,
+                X86_64_LINUX_PLZ_LAZY_STUB_CFG,
                 None,
             ),
+            Self::LinuxArm64 => (
+                AARCH64_LINUX_PLZ_LAZY_STUB,
+                AARCH64_LINUX_PLZ_LAZY_STUB_CFG,
+                None,
+            ),
+        };
+        Stub {
+            bytes: &TEMPLATES[range],
+            cfg_offset,
+            tls_offset,
+        }
+    }
+
+    pub fn stub(self, single: bool) -> Stub {
+        let (range, cfg_offset, tls_offset) = match self {
+            Self::WindowsX64 if single => (
+                X86_64_WINDOWS_PLZ_SINGLE_STUB,
+                X86_64_WINDOWS_PLZ_SINGLE_STUB_CFG,
+                Some(X86_64_WINDOWS_PLZ_SINGLE_STUB_TLS),
+            ),
+            Self::WindowsX64 => (
+                X86_64_WINDOWS_PLZ_STUB,
+                X86_64_WINDOWS_PLZ_STUB_CFG,
+                Some(X86_64_WINDOWS_PLZ_STUB_TLS),
+            ),
+            Self::WindowsArm64 if single => (
+                AARCH64_WINDOWS_PLZ_SINGLE_STUB,
+                AARCH64_WINDOWS_PLZ_SINGLE_STUB_CFG,
+                Some(AARCH64_WINDOWS_PLZ_SINGLE_STUB_TLS),
+            ),
+            Self::WindowsArm64 => (
+                AARCH64_WINDOWS_PLZ_STUB,
+                AARCH64_WINDOWS_PLZ_STUB_CFG,
+                Some(AARCH64_WINDOWS_PLZ_STUB_TLS),
+            ),
+            Self::LinuxX64 => (X86_64_LINUX_PLZ_STUB, X86_64_LINUX_PLZ_STUB_CFG, None),
+            Self::LinuxArm64 => (AARCH64_LINUX_PLZ_STUB, AARCH64_LINUX_PLZ_STUB_CFG, None),
         };
         Stub {
             bytes: &TEMPLATES[range],
@@ -143,7 +152,6 @@ pub struct Stub {
 
 #[derive(Clone, Copy)]
 pub struct Policy {
-    pub codec: Codec,
     pub shuffle: bool,
     pub min_bytes: usize,
     pub group_readonly: bool,
@@ -171,19 +179,11 @@ impl Policy {
         }
     }
 
-    fn min_saving(&self, readonly: bool) -> usize {
-        if self.group_readonly && readonly {
-            4096
-        } else {
-            self.codec.decoder_cost()
-        }
-    }
-
     /// The decoder is shared by every record. Preserve lazy archive extraction
     /// by testing the budget independently for each object, including members.
     fn worthwhile(&self, raw: u64, packed: u64) -> bool {
         raw >= self.min_bytes as u64
-            && raw.saturating_sub(packed) > self.codec.decoder_cost() as u64
+            && raw.saturating_sub(packed) > crate::codec::DECODER_COST as u64
     }
 
     fn eligible(&self, name: &[u8], size: usize) -> bool {

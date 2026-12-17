@@ -15,6 +15,182 @@ fn packld() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_packld"))
 }
 
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+#[test]
+fn plz_lazy_pe_faults_threads_tls_unwind_debugger_and_prefetch() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cl = find_msvc_tools::find_tool("x86_64", "cl.exe").unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_pe.c");
+    assert!(
+        Command::new(env::var_os("PACKLD_CLANG").unwrap_or_else(|| "clang".into()))
+            .current_dir(root)
+            .args(["--target=x86_64-pc-windows-msvc", "-c"])
+            .arg(source.with_file_name("lazy_functions.S"))
+            .args(["-o", "functions.obj"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        cl.to_command()
+            .current_dir(root)
+            .args(["/nologo", "/O2", "/MT", "/c"])
+            .arg(source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for mode in ["on", "prefetch"] {
+        let mut cmd = Command::new(packld());
+        for (key, value) in cl.env() {
+            cmd.env(key, value);
+        }
+        let output = cmd
+            .current_dir(root)
+            .env("PACKLD_ALGORITHM", "plz")
+            .env("PACKLD_TRACE", "1")
+            .env("PACKLD_DATA", "off")
+            .env("PACKLD_LAZY_CODE", mode)
+            .args([
+                "/nologo",
+                "/guard:no",
+                "/dynamicbase",
+                "/opt:noref,noicf",
+                "/out:lazy.exe",
+                "lazy_pe.obj",
+                "functions.obj",
+                "kernel32.lib",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("lazy_code={mode} lazy_chunks=")),
+            "{output:?}"
+        );
+        let exe = root.join("lazy.exe");
+        assert_wx(&exe, true);
+        for arg in if mode == "on" {
+            &["on", "debug"][..]
+        } else {
+            &["prefetch"][..]
+        } {
+            let run = Command::new(&exe).arg(arg).output().unwrap();
+            assert!(run.status.success(), "{arg}: {run:?}");
+            assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), *arg);
+        }
+    }
+}
+
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+#[test]
+fn pe_sections_restore_pointers_unwind_and_page_protections() {
+    use object::{Object, ObjectSection};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cl = find_msvc_tools::find_tool("x86_64", "cl.exe").unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/pe_sections.c");
+    assert!(
+        cl.to_command()
+            .current_dir(root)
+            .args(["/nologo", "/O2", "/MT", "/c"])
+            .arg(source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for lazy in ["off", "on"] {
+        let mut cmd = Command::new(packld());
+        for (key, value) in cl.env() {
+            cmd.env(key, value);
+        }
+        assert!(
+            cmd.current_dir(root)
+                .env("PACKLD_ALGORITHM", "plz")
+                .env("PACKLD_LAZY_CODE", lazy)
+                .env("PACKLD_DATA", "off")
+                .args([
+                    "/nologo",
+                    "/guard:no",
+                    "/dynamicbase",
+                    "/out:sections.exe",
+                    "pe_sections.obj",
+                    "kernel32.lib"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let exe = root.join("sections.exe");
+        assert_wx(&exe, true);
+        let bytes = fs::read(&exe).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        for name in [".rdata", ".data", ".pdata"] {
+            let section = file.section_by_name(name).unwrap();
+            let backing = section.data().unwrap().len();
+            if name == ".pdata" {
+                assert_eq!(backing, 0);
+            } else {
+                assert!(
+                    backing < 32768 && backing.is_multiple_of(4096),
+                    "{name} {backing}"
+                );
+            }
+        }
+        let result = Command::new(exe).status().unwrap();
+        assert!(result.success(), "restoration failed with {result}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn plz_lazy_elf_cold_pages_threads_and_prefetch() {
+    let tmp = TempDir::new().unwrap();
+    let exe = tmp.path().join("lazy");
+    for mode in ["on", "prefetch"] {
+        let link = Command::new(packld())
+            .env("PACKLD_REAL_LINKER", "clang")
+            .env("PACKLD_FLAVOR", "cc")
+            .env("PACKLD_DATA", "off")
+            .env("PACKLD_ALGORITHM", "plz")
+            .env("PACKLD_TRACE", "1")
+            .env("PACKLD_LAZY_CODE", mode)
+            .args([
+                "-O2",
+                "-fuse-ld=lld",
+                "-Wl,-z,separate-code",
+                "-pthread",
+                "tests/fixtures/c/lazy_elf.c",
+                "tests/fixtures/c/lazy_functions.S",
+                "-o",
+            ])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success()
+                && String::from_utf8_lossy(&link.stderr)
+                    .contains(&format!("lazy_code={mode} lazy_chunks=")),
+            "{link:?}"
+        );
+        assert_wx(&exe, true);
+        let run = Command::new(&exe).arg(mode).output().unwrap();
+        assert!(run.status.success(), "{mode}: {run:?}");
+        assert_eq!(run.stdout, b"ok\n");
+        if mode == "on" {
+            let debug = Command::new(&exe).arg("debug").output().unwrap();
+            if debug.status.code() == Some(77) {
+                eprintln!("ptrace unavailable, skipping traced child");
+            } else {
+                assert!(debug.status.success(), "{debug:?}");
+                assert_eq!(debug.stdout, b"ok\n");
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn assert_wx(path: &Path, expect_packed: bool) {
     let bytes = fs::read(path).unwrap();
@@ -138,7 +314,7 @@ fn threaded_program() {
 
     let native = tmp.path().join("native.exe");
     let packed = tmp.path().join("packed.exe");
-    let build = |out: &Path, code: &str, algo: &str, jobs: &str, lto: bool, harness: bool| {
+    let build = |out: &Path, code: &str, jobs: &str, lto: bool, harness: bool| {
         let mut cmd = Command::new("rustc");
         cmd.arg(&src)
             .args([
@@ -152,7 +328,7 @@ fn threaded_program() {
             .arg("-o")
             .arg(out)
             .env("PACKLD_CODE", code)
-            .env("PACKLD_ALGORITHM", algo)
+            .env("PACKLD_ALGORITHM", "plz")
             .env("PACKLD_JOBS", jobs);
         if lto {
             cmd.arg("-Clto=thin");
@@ -185,20 +361,20 @@ fn threaded_program() {
         }
     };
 
-    for (algo, lto, minimum) in [("zstd", true, 8192), ("misa77", false, 16384)] {
+    for (lto, minimum) in [(true, 8192), (false, 16384)] {
         // A 64 KiB-aligned ELF may lack a full page of savings or share the
         // code segment with loader metadata. Check the default link first,
         // then require savings on a larger, separately mapped libtest build.
         for harness in [false, true] {
-            build(&native, "off", algo, "1", lto, harness);
-            build(&packed, "auto", algo, "1", lto, harness);
+            build(&native, "off", "1", lto, harness);
+            build(&packed, "auto", "1", lto, harness);
             let first = fs::read(&packed).unwrap();
-            build(&packed, "auto", algo, "4", lto, harness);
+            build(&packed, "auto", "4", lto, harness);
             let second = fs::read(&packed).unwrap();
             assert_eq!(
                 blake3::hash(&first),
                 blake3::hash(&second),
-                "{algo} worker count"
+                "PLZ worker count"
             );
 
             assert_wx(&native, false);
@@ -214,13 +390,13 @@ fn threaded_program() {
                 assert_eq!(
                     blake3::hash(&first),
                     blake3::hash(&original),
-                    "{algo} fallback"
+                    "PLZ fallback"
                 );
                 continue;
             }
             assert!(
                 first.len() + minimum < original.len(),
-                "expected {algo} ({}) to shrink well below native ({})",
+                "expected PLZ ({}) to shrink well below native ({})",
                 first.len(),
                 original.len()
             );
@@ -294,7 +470,6 @@ int main() {
             .arg(format!("/OUT:{}", out.display()))
             .arg(&obj)
             .env("PACKLD_CODE", code)
-            .env("PACKLD_ALGORITHM", "misa77")
             .status()
             .unwrap();
         assert!(status.success());

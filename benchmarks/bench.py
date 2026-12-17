@@ -28,6 +28,17 @@ def run(args, env, *, diagnostics=False):
     return (p.stderr if diagnostics else p.stdout).decode(errors="replace").strip()
 
 
+def pack_upx(args, env):
+    """An incompressible input has no UPX variant to measure."""
+    try:
+        run(args, env)
+    except RuntimeError as exc:
+        if not re.search(r"\bNotCompressibleException\b", str(exc)):
+            raise
+        return False
+    return True
+
+
 def catalog(path, size):
     """An embedded text catalog with varied keys and repeated records."""
     with path.open("wb") as f:
@@ -40,8 +51,10 @@ def catalog(path, size):
             i += 1
 
 
-def launch(path, env):
+def launch(path, env, *, version=False):
     proc = None
+    args = [path, "--packld-version"] if version else [path]
+    prefix = b"packld " if version else b"ready "
 
     def stop_stalled_child():
         if proc is not None and proc.poll() is None:
@@ -51,11 +64,11 @@ def launch(path, env):
     timer.start()
     try:
         start = time.perf_counter_ns()
-        with subprocess.Popen([path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as proc:
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as proc:
             ready = proc.stdout.readline()
             elapsed_us = (time.perf_counter_ns() - start) / 1000
             output = ready + proc.stdout.read()
-            if proc.wait(timeout=30) != 0 or not ready.startswith(b"ready "):
+            if proc.wait(timeout=30) != 0 or not ready.startswith(prefix):
                 raise RuntimeError(f"{path}: {output.decode(errors='replace')}")
         return elapsed_us, output
     finally:
@@ -68,18 +81,30 @@ def summary(values):
             "p95": round(sorted(values)[math.ceil(len(values) * 0.95) - 1], 3)}
 
 
+def launch_orders(variants, count, rng):
+    """Balance positions over each complete group of launch rounds."""
+    for start in range(0, count, len(variants)):
+        order = rng.sample(variants, len(variants))
+        for i in rng.sample(range(len(order)), min(len(order), count - start)):
+            yield order[i:] + order[:i]
+
+
+def probe_command(case, path):
+    cmd = ["rustc", HERE / "probe.rs", "--edition=2024", "-Copt-level=2",
+           "-Ccodegen-units=1", "-Cstrip=symbols", "-Cpanic=unwind", "-o", path]
+    if case == "assets":
+        cmd += ["--cfg", "assets"]
+    return cmd
+
+
 def benchmark(case, opts, root, env):
     root.mkdir()
     data = opts.input or root / "catalog.jsonl"
     if case == "assets" and not opts.input:
         catalog(data, opts.mib * (1 << 20))
-    common = ["rustc", HERE / "probe.rs", "--edition", "2024", "-Copt-level=2",
-              "-Ccodegen-units=1", "-Cstrip=symbols", "-Cpanic=unwind"]
-    if case == "assets":
-        common += ["--cfg", "assets"]
-    variants = ["native", "zstd", "misa77", "upx"]
+    variants = ["native", "plz", "upx"]
     if opts.compare_jobs:
-        variants.extend(["zstd-1t", "misa77-1t"])
+        variants.append("plz-1t")
     outputs = {v: root / v / ("probe" + EXE) for v in variants}
     for path in outputs.values():
         path.parent.mkdir()
@@ -87,32 +112,37 @@ def benchmark(case, opts, root, env):
     digests = {v: set() for v in variants}
     rng = random.Random(32891)
     oracle = None
+    unavailable = {}
 
     def build(variant):
         path = outputs[variant]
         path.unlink(missing_ok=True)
         path.with_suffix(".pdb").unlink(missing_ok=True)
         build_env = dict(env, CATALOG=str(data))
-        cmd = common + ["-o", path]
-        codec = variant.removesuffix("-1t")
-        if codec in ("zstd", "misa77"):
-            workers = 1 if variant.endswith("-1t") else opts.jobs
-            build_env.update(PACKLD_ALGORITHM=codec, PACKLD_JOBS=str(workers),
-                             PACKLD_LEVEL=str(opts.zstd if codec == "zstd" else opts.misa77))
+        cmd = probe_command(case, path)
+        if variant in ("plz", "plz-1t"):
+            workers = 1 if variant == "plz-1t" else opts.jobs
+            build_env.update(PACKLD_ALGORITHM="plz", PACKLD_JOBS=str(workers))
             if opts.compare_jobs:
                 build_env["PACKLD_TRACE"] = "1"
             cmd += [f"-Clinker={opts.packld}"]
         start = time.perf_counter_ns()
         stderr = run(cmd, build_env, diagnostics=True)
         if variant == "upx":
-            run([opts.upx, "-q", f"-{opts.upx_level}", path], env)
+            level = [f"-{opts.upx_level}"] if opts.upx_level else []
+            if not pack_upx([opts.upx, "-q", *level, path], env):
+                unavailable[variant] = "NotCompressibleException"
+                print(f"{case:9} {variant:9} unavailable (incompressible input)", flush=True)
+                return None
         elapsed = (time.perf_counter_ns() - start) / 1e6
         digests[variant].add(hashlib.sha256(path.read_bytes()).hexdigest())
         trace = re.search(r"\bprelink_ms=(\d+\.\d+)", stderr)
         return elapsed, float(trace[1]) if trace else None
 
-    for v in variants:
-        build(v)
+    for v in variants.copy():
+        if build(v) is None:
+            variants.remove(v)
+            continue
         _, result = launch(outputs[v], env)
         if oracle is None:
             oracle = result
@@ -120,17 +150,20 @@ def benchmark(case, opts, root, env):
             raise RuntimeError(f"{case} {v} output differs from native")
     for _ in range(opts.builds):
         rng.shuffle(variants)
-        for v in variants:
-            duration, prelink = build(v)
+        for v in variants.copy():
+            result = build(v)
+            if result is None:
+                variants.remove(v)
+                continue
+            duration, prelink = result
             samples[v]["build_ms"].append(round(duration, 3))
             if prelink is not None:
                 samples[v].setdefault("prelink_ms", []).append(prelink)
     for v in variants:
         if launch(outputs[v], env)[1] != oracle:
             raise RuntimeError(f"{case} {v} output differs from native")
-    for _ in range(opts.starts):
-        rng.shuffle(variants)
-        for v in variants:
+    for order in launch_orders(variants, opts.starts, rng):
+        for v in order:
             latency, result = launch(outputs[v], env)
             if result != oracle:
                 raise RuntimeError(f"{case} {v} output differs from native")
@@ -138,6 +171,8 @@ def benchmark(case, opts, root, env):
 
     rows = {}
     for v, path in outputs.items():
+        if v in unavailable:
+            continue
         size = path.stat().st_size
         rows[v] = row = {
             "bytes": size,
@@ -160,7 +195,7 @@ def benchmark(case, opts, root, env):
               f"build p50 {row['build_ms']['p50']:>8.2f} ms   "
               f"start p50/p95 {row['start_us']['p50'] / 1000:>6.2f}"
               f"/{row['start_us']['p95'] / 1000:>6.2f} ms{prelink}", flush=True)
-    return {"stdout": oracle.decode().splitlines(), "variants": rows,
+    return {"stdout": oracle.decode().splitlines(), "variants": rows, "unavailable": unavailable,
             "catalog_bytes": data.stat().st_size if case == "assets" else 0,
             "catalog_sha256": hashlib.sha256(data.read_bytes()).hexdigest() if case == "assets" else None}
 
@@ -174,20 +209,17 @@ def main():
     parser.add_argument("--starts", type=int, default=41)
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--compare-jobs", action="store_true",
-                        help="also run each codec with one worker and record packld trace timings")
+                        help="also run PLZ with one worker and record packld trace timings")
     parser.add_argument("--mib", type=int, default=8)
     parser.add_argument("--input", type=Path, help="replace the generated catalog with a local file")
-    parser.add_argument("--upx-level", type=int, choices=range(1, 10), default=6)
-    parser.add_argument("--zstd", type=int, default=3)
-    parser.add_argument("--misa77", type=int, default=1)
+    parser.add_argument("--upx-level", type=int, choices=range(10), default=0,
+                        help="UPX compression level, 0 uses its default")
     parser.add_argument("--output", type=Path)
     opts = parser.parse_args()
     if min(opts.builds, opts.starts, opts.jobs, opts.mib) < 1:
         parser.error("builds, starts, jobs and mib must be positive")
     if opts.jobs > 256 or (opts.compare_jobs and opts.jobs == 1):
         parser.error("jobs must be at most 256, and at least 2 for --compare-jobs")
-    if not -7 <= opts.zstd <= 22 or not 1 <= opts.misa77 <= 5:
-        parser.error("zstd must be in -7..22 and misa77 in 1..5")
     if opts.input:
         opts.input = opts.input.resolve()
         if opts.case == "plain" or not opts.input.is_file() or not opts.input.stat().st_size:

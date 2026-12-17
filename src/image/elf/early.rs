@@ -1,6 +1,6 @@
 //! Only the linked packld initializers have a known call graph. Both complete
 //! input .text sections must remain native, including private decoder helpers.
-use super::{Codec, Phdr, Target, u64_le};
+use super::{Phdr, Target, u64_le};
 use crate::pack::Runtime;
 use object::{
     LittleEndian as LE, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget,
@@ -17,7 +17,6 @@ pub(super) fn inspect(
     bytes: &[u8],
     segment: Phdr,
     target: Target,
-    codec: Codec,
     initializer: usize,
     kind: Runtime,
 ) -> Option<Early> {
@@ -53,11 +52,11 @@ pub(super) fn inspect(
     }
     let mut end = segment.vaddr;
     for (unit, (name, address)) in target
-        .runtime(codec, kind)
+        .runtime(kind)
         .into_iter()
         .zip([(name, initializer), ("packld_decode_v1", address(8))])
     {
-        let input = ElfFile64::<LE>::parse(unit).ok()?;
+        let input = ElfFile64::<LE>::parse(unit.as_slice()).ok()?;
         let text = input.section_by_name(".text")?;
         let anchor = input.symbol_by_name(name)?;
         if anchor.section_index()? != text.index()

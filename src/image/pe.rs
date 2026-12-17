@@ -1,8 +1,10 @@
 mod assets;
+mod loader;
+mod restore;
 
-use super::{CODE_BLOCK_SIZE, CodeStats, StubConfig, blocks};
+use super::{CODE_BLOCK_SIZE, CodeStats, blocks};
 use crate::{
-    config::{Codec, Config},
+    config::{Config, LazyCode},
     pack::Target,
 };
 use anyhow::{Result, ensure};
@@ -69,7 +71,6 @@ fn overlaps(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool 
 
 pub fn pack(
     bytes: &[u8],
-    codec: Codec,
     config: &Config,
     plain_assets: bool,
 ) -> Result<Option<(Vec<u8>, CodeStats)>> {
@@ -108,7 +109,13 @@ pub fn pack(
     let size_of_headers = u32_le(bytes, opt_off + 60) as usize;
     let num_dirs = u32_le(bytes, opt_off + 108) as usize;
     let dirs_off = opt_off + 112;
-    if num_dirs < 15 || dirs_off + num_dirs * 8 > opt_off + size_of_opt {
+    if !file_align.is_power_of_two()
+        || !section_align.is_power_of_two()
+        || section_align < PAGE_SIZE
+        || file_align > section_align
+        || num_dirs < 15
+        || dirs_off + num_dirs * 8 > opt_off + size_of_opt
+    {
         return Ok(None);
     }
     let dir = |i: usize| -> (usize, usize) {
@@ -127,7 +134,7 @@ pub fn pack(
     }
 
     let sec_table_off = opt_off + size_of_opt;
-    let mut sections = Vec::with_capacity(num_sections);
+    let mut sections: Vec<Section> = Vec::with_capacity(num_sections);
     let mut max_raw_end = size_of_headers;
     for i in 0..num_sections {
         let off = sec_table_off + i * 40;
@@ -140,8 +147,21 @@ pub fn pack(
         let raw_size = u32_le(bytes, off + 16) as usize;
         let raw_ptr = u32_le(bytes, off + 20) as usize;
         let chars = u32_le(bytes, off + 36);
+        if chars & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)
+            == IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE
+            || !virtual_addr.is_multiple_of(section_align)
+            || virtual_addr + virtual_size.max(raw_size) > u32::MAX as usize - section_align
+            || sections
+                .last()
+                .is_some_and(|s| s.virtual_addr + s.virtual_size.max(s.raw_size) > virtual_addr)
+        {
+            return Ok(None);
+        }
         if raw_size > 0 {
-            if raw_ptr + raw_size > bytes.len() {
+            if raw_ptr < size_of_headers
+                || raw_ptr + raw_size > bytes.len()
+                || !raw_size.is_multiple_of(file_align)
+            {
                 return Ok(None);
             }
             max_raw_end = max_raw_end.max(raw_ptr + raw_size);
@@ -188,56 +208,7 @@ pub fn pack(
     if text_raw_size.saturating_sub(prefix) < 8192 {
         return Ok(None);
     }
-    let text_map_size = align_up(text.virtual_size, PAGE_SIZE);
     let text_bytes = &bytes[text.raw_ptr + prefix..text.raw_ptr + text_raw_size];
-
-    // Scan base relocations targeting .text and neutralize them in .reloc.
-    let (reloc_dir_rva, reloc_dir_size) = dir(5);
-    let mut patched_reloc = if reloc_dir_rva != 0 && reloc_dir_size != 0 {
-        let Some(off) = rva_to_off(&sections, reloc_dir_rva) else {
-            return Ok(None);
-        };
-        if off + reloc_dir_size > bytes.len() {
-            return Ok(None);
-        }
-        Some(bytes[off..off + reloc_dir_size].to_vec())
-    } else {
-        None
-    };
-
-    let mut text_relocs: Vec<u32> = Vec::new();
-    if let Some(rel_buf) = patched_reloc.as_mut() {
-        let mut pos = 0usize;
-        while pos + 8 <= rel_buf.len() {
-            let page_rva = u32_le(rel_buf, pos) as usize;
-            let block_size = u32_le(rel_buf, pos + 4) as usize;
-            if block_size < 8 || pos + block_size > rel_buf.len() {
-                break;
-            }
-            for entry_off in (pos + 8..pos + block_size).step_by(2) {
-                let entry = u16_le(rel_buf, entry_off);
-                let typ = entry >> 12;
-                let off = (entry & 0x0fff) as usize;
-                if typ == 0 {
-                    continue;
-                }
-                let rva = page_rva + off;
-                if rva >= text.virtual_addr && rva < text.virtual_addr + text.virtual_size {
-                    if typ != IMAGE_REL_BASED_DIR64 || rva + 8 > text.virtual_addr + text_raw_size {
-                        return Ok(None);
-                    }
-                    // The loader can relocate intact prefix slots. Replay
-                    // straddling slots only after both halves are present.
-                    if rva + 8 <= text.virtual_addr + prefix {
-                        continue;
-                    }
-                    text_relocs.push(rva as u32);
-                    put_u16(rel_buf, entry_off, 0);
-                }
-            }
-            pos += block_size;
-        }
-    }
 
     // Check TLS callbacks.
     let (tls_rva, tls_size) = dir(9);
@@ -281,7 +252,12 @@ pub fn pack(
     // TLS callbacks and DLL entries run under the loader lock. Never wait
     // for worker threads there. Also keep exported EXEs serial since a DLL
     // may call an export on thread attach before .text has been restored.
-    let decode_jobs = if !orig_tls_cbs.is_empty()
+    // A DLL can unload while a process-wide handler is still installed.
+    let lazy = config.lazy_code != LazyCode::Off
+        && u16_le(bytes, coff_off + 18) & IMAGE_FILE_DLL == 0
+        && text_bytes.len() > blocks::CHUNK;
+    let decode_jobs = if lazy
+        || !orig_tls_cbs.is_empty()
         || u16_le(bytes, coff_off + 18) & IMAGE_FILE_DLL != 0
         || dir(0).0 != 0
     {
@@ -299,13 +275,89 @@ pub fn pack(
         assets::Batch::default()
     };
 
-    // Compress .text payload in parallel.
-    let blocks::Payload {
-        bytes: payload,
-        bcj_blocks,
-        bcj_saved,
-    } = blocks::compress(codec, text_bytes, target, config.bcj, decode_jobs)?;
-    let stub = target.stub(codec);
+    // Collect existing IMAGE_IMPORT_DESCRIPTORs (20 bytes each, excluding null terminator).
+    let (imp_rva, imp_size) = dir(1);
+    let mut orig_imports = Vec::new();
+    if imp_rva != 0 {
+        if imp_size < 20 {
+            return Ok(None);
+        }
+        let Some(mut off) = rva_to_off(&sections, imp_rva) else {
+            return Ok(None);
+        };
+        loop {
+            let Some(desc) = bytes.get(off..off + 20) else {
+                return Ok(None);
+            };
+            if desc.iter().all(|&b| b == 0) {
+                break;
+            }
+            orig_imports.extend_from_slice(desc);
+            off += 20;
+        }
+    }
+
+    let code = if lazy {
+        blocks::lazy(
+            text_bytes,
+            target,
+            config.bcj,
+            config.lazy_code,
+            entry_rva.wrapping_sub(text.virtual_addr + prefix),
+        )?
+    } else {
+        blocks::compress(text_bytes, target, config.bcj, decode_jobs)
+    };
+    let chunks = code.lazy;
+    let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
+    let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs == 1);
+    let mut layout = if section_align == PAGE_SIZE
+        && file_align <= PAGE_SIZE
+        && let Some(ranges) =
+            loader::native_ranges(bytes, &sections, image_base, dir, &orig_imports)
+    {
+        if ranges.iter().any(|r| {
+            overlaps(
+                text.virtual_addr + prefix,
+                text_bytes.len(),
+                r.start,
+                r.len(),
+            )
+        }) {
+            return Ok(None);
+        }
+        plan.data_sections(bytes, &sections, &ranges, dir(3), file_align)?
+    } else {
+        sections.clone()
+    };
+    let (reloc_dir_rva, reloc_dir_size) = dir(5);
+    let mut patched_reloc = None;
+    let mut reloc_count = 0;
+    let mut replay = Vec::new();
+    let mut chunk_replay = Vec::new();
+    if reloc_dir_size != 0 {
+        let Some(off) = rva_to_off(&sections, reloc_dir_rva) else {
+            return Ok(None);
+        };
+        let Some(table) = bytes.get(off..off + reloc_dir_size) else {
+            return Ok(None);
+        };
+        let Some(mut relocs) = restore::relocations(table, &plan, chunks) else {
+            return Ok(None);
+        };
+        if lazy {
+            chunk_replay = chunks.set_relocations(&mut plan.payload, &mut relocs.chunks)?;
+        }
+        reloc_count = relocs.count;
+        replay = relocs.replay;
+        patched_reloc = Some(relocs.native);
+    }
+    let plz_direct = plan.direct;
+    let stub = if lazy {
+        target.lazy_stub()
+    } else {
+        target.stub(plz_direct)
+    };
     let stub_tls_off = stub.tls_offset.expect("PE stub must expose tls_offset");
 
     // Layout new RVAs after all existing sections.
@@ -318,33 +370,14 @@ pub fn pack(
     let pkstub_vsize = stub.bytes.len();
     let pkdata_rva = align_up(pkstub_rva + pkstub_vsize, section_align);
 
-    // Collect existing IMAGE_IMPORT_DESCRIPTORs (20 bytes each, excluding null terminator).
-    let (imp_rva, imp_size) = dir(1);
-    let mut orig_imports = Vec::new();
-    if imp_rva != 0 && imp_size >= 20 {
-        let Some(mut off) = rva_to_off(&sections, imp_rva) else {
-            return Ok(None);
-        };
-        while off + 20 <= bytes.len() {
-            let desc = &bytes[off..off + 20];
-            if desc.iter().all(|&b| b == 0) {
-                break;
-            }
-            orig_imports.extend_from_slice(desc);
-            off += 20;
-        }
+    let mut pkdata = plan.payload;
+    let payload_size = pkdata.len();
+    for desc in &plan.descriptors {
+        desc.append_to(&mut pkdata);
     }
-
-    // Build .pkdata contents first (placeholders for RVAs pointing into .pkdata / .pkmeta).
-    let mut pkdata = Vec::new();
-    let payload_off = 0usize;
-    pkdata.extend_from_slice(&payload);
-    pkdata.resize(align_up(pkdata.len(), 8), 0);
-
+    pkdata.extend_from_slice(&chunk_replay);
     let relocs_off = pkdata.len();
-    for rva in &text_relocs {
-        pkdata.extend_from_slice(&rva.to_le_bytes());
-    }
+    pkdata.extend_from_slice(&replay);
     pkdata.resize(align_up(pkdata.len(), 8), 0);
 
     let imp_dir_off = pkdata.len();
@@ -357,19 +390,23 @@ pub fn pack(
     // IAT order must match PkMeta in runtime/stub_pe.c.
     let imports = [
         b"VirtualProtect\0".as_slice(),
-        b"VirtualAlloc\0",
-        b"VirtualFree\0",
         b"FlushInstructionCache\0",
         b"CreateThread\0",
         b"WaitForSingleObject\0",
         b"CloseHandle\0",
         b"GetProcessAffinityMask\0",
+        b"VirtualAlloc\0",
+        b"VirtualFree\0",
+        b"AddVectoredExceptionHandler\0",
+        b"RemoveVectoredExceptionHandler\0",
+        b"IsDebuggerPresent\0",
     ];
-    let iat_capacity = imports.len() + 1;
-    let imports = if decode_jobs > 1 {
+    let imports = if lazy {
         &imports[..]
+    } else if decode_jobs > 1 {
+        &imports[..6]
     } else {
-        &imports[..4]
+        &imports[..2]
     };
     let ilt_off = pkdata.len();
     pkdata.resize(ilt_off + (imports.len() + 1) * 8, 0);
@@ -391,10 +428,24 @@ pub fn pack(
         put_u64(&mut pkdata, ilt_off + idx * 8, rva);
     }
 
-    // Reserve extended .reloc if TLS callbacks are used and image has .reloc.
-    let mut ext_reloc_rva_size = None;
+    // A small residual relocation directory can share the last file
+    // block of .pkdata. TLS callbacks also require a new relocation block
+    // for the callback addresses in .pkmeta.
+    let mut ext_reloc_rva_size = patched_reloc.as_ref().map(|r| (reloc_dir_rva, r.len()));
     let mut tls_cb_reloc_slot_rvas = Vec::new();
     let pkdata_pre_reloc_len = align_up(pkdata.len(), 8);
+    let reloc_in_padding = if tls_cb_field_file_off.is_none()
+        && let Some(reloc) = patched_reloc.as_ref()
+        && !reloc.is_empty()
+        && pkdata_pre_reloc_len + reloc.len() <= align_up(pkdata.len(), file_align)
+    {
+        pkdata.resize(pkdata_pre_reloc_len, 0);
+        ext_reloc_rva_size = Some((pkdata_rva + pkdata.len(), reloc.len()));
+        pkdata.extend_from_slice(reloc);
+        true
+    } else {
+        false
+    };
     let pkdata_vsize_est = if tls_cb_field_file_off.is_some()
         && let Some(rel_buf) = patched_reloc.as_ref()
     {
@@ -408,7 +459,17 @@ pub fn pack(
 
     let pkmeta_rva = align_up(pkdata_rva + pkdata_vsize_est, section_align);
     // State + padding, then the null-terminated IAT. Unused slots stay zero.
-    let mut pkmeta = vec![0u8; 8 + iat_capacity * 8];
+    let mut pkmeta = vec![0u8; 8 + (imports.len() + 1) * 8];
+    if lazy {
+        // PkMeta includes the VEH handle, immutable history pointer and
+        // two counts. Mutable byte states are outside the read-only index.
+        pkmeta.resize(align_up(128 + chunks.count, 8), 0);
+        if tls_cb_field_file_off.is_some()
+            && pkmeta.len() % PAGE_SIZE + 8 * (2 + orig_tls_cbs.len()) > PAGE_SIZE
+        {
+            pkmeta.resize(align_up(pkmeta.len(), PAGE_SIZE), 0);
+        }
+    }
     for (idx, &rva) in hint_rvas.iter().enumerate() {
         put_u64(&mut pkmeta, 8 + idx * 8, rva);
     }
@@ -433,7 +494,7 @@ pub fn pack(
         pkdata.resize(pkdata_pre_reloc_len, 0);
         let ext_off = pkdata.len();
         pkdata.extend_from_slice(rel_buf);
-        let page_rva = pkmeta_rva & !0xfffusize;
+        let page_rva = tls_cb_reloc_slot_rvas[0] & !0xfffusize;
         let blk_start = pkdata.len();
         pkdata.extend_from_slice(&(page_rva as u32).to_le_bytes());
         pkdata.extend_from_slice(&0u32.to_le_bytes());
@@ -445,7 +506,7 @@ pub fn pack(
             let entry = (IMAGE_REL_BASED_DIR64 << 12) | ((slot_rva & 0xfff) as u16);
             pkdata.extend_from_slice(&entry.to_le_bytes());
         }
-        while (pkdata.len() - blk_start) % 4 != 0 {
+        while !(pkdata.len() - blk_start).is_multiple_of(4) {
             pkdata.extend_from_slice(&0u16.to_le_bytes());
         }
         let blk_size = (pkdata.len() - blk_start) as u32;
@@ -465,41 +526,69 @@ pub fn pack(
     // Patch StubConfig in .pkstub.
     let mut pkstub = stub.bytes.to_vec();
     let cfg_rva = pkstub_rva + stub.cfg_offset;
-    let cfg = StubConfig {
-        stub_size: pkstub.len() as u64,
-        payload_delta: (pkdata_rva + payload_off) as i64 - cfg_rva as i64,
-        payload_size: payload.len() as u64,
-        target_delta: text.virtual_addr as i64 - cfg_rva as i64,
-        target_raw_size: text_bytes.len() as u64,
-        target_map_size: text_map_size as u64,
-        entry_delta: entry_rva as i64 - cfg_rva as i64,
-        meta_delta: pkmeta_rva as i64 - cfg_rva as i64,
-        reloc_delta: (pkdata_rva + relocs_off) as i64 - cfg_rva as i64,
-        reloc_count: text_relocs.len() as u64,
-        image_base_delta: -(cfg_rva as i64),
-        preferred_base: image_base,
-        page_size: PAGE_SIZE as u64,
-        decode_jobs: decode_jobs as u32,
-        native_prefix: prefix as u32,
-        assets_rva: assets.rva,
-        assets_len: assets.len,
-        assets_output_rva: assets.output_rva,
-        assets_output_len: assets.output_len,
-    };
-    let encoded = cfg.encode();
-    pkstub[stub.cfg_offset..stub.cfg_offset + encoded.len()].copy_from_slice(&encoded);
+    // The single-worker x64 stub reads only the common 36-byte prefix.
+    // Keep the field order in sync with PackldStubConfig in stub_common.h.
+    let fields = [
+        cfg_rva,
+        entry_rva,
+        pkmeta_rva,
+        pkdata_rva,
+        payload_size,
+        plan.descriptors.len(),
+        reloc_count,
+    ];
+    for (i, value) in fields.into_iter().enumerate() {
+        put_u32(&mut pkstub, stub.cfg_offset + 4 * i, u32::try_from(value)?);
+    }
+    put_u64(&mut pkstub, stub.cfg_offset + 28, image_base);
+    if target != Target::WindowsX64 || !plz_direct {
+        let extra = [
+            u32::try_from(pkdata_rva + relocs_off)?,
+            decode_jobs as u32,
+            assets.rva,
+            assets.len,
+            assets.output_rva,
+            assets.output_len,
+        ];
+        for (i, value) in extra.into_iter().enumerate() {
+            put_u32(&mut pkstub, stub.cfg_offset + 36 + 4 * i, value);
+        }
+    }
 
     // Build repacked output PE.
+    let num_sections = layout.len();
     let new_sec_count = num_sections + 3;
     let new_hdr_end = sec_table_off + new_sec_count * 40;
     let first_data_off = align_up(new_hdr_end.max(size_of_headers), file_align);
 
+    if new_sec_count > 96
+        || first_data_off > sections[0].virtual_addr
+        || pkmeta_rva + pkmeta.len() + section_align > u32::MAX as usize
+    {
+        return Ok(None);
+    }
     // Copy headers, apply patched .reloc & TLS callback pointer before repacking sections.
     let mut src_buf = bytes.to_vec();
     assets.mark(&mut src_buf);
     if let Some(rel_buf) = patched_reloc.as_ref() {
         let rel_off = rva_to_off(&sections, reloc_dir_rva).unwrap();
+        if rel_buf.len() > reloc_dir_size {
+            return Ok(None);
+        }
+        src_buf[rel_off..rel_off + reloc_dir_size].fill(0);
         src_buf[rel_off..rel_off + rel_buf.len()].copy_from_slice(rel_buf);
+        if let Some(reloc) = layout.iter_mut().find(|s| {
+            s.virtual_addr == reloc_dir_rva
+                && s.name == *b".reloc\0\0"
+                && s.virtual_size == reloc_dir_size
+                && s.raw_size >= reloc_dir_size
+        }) {
+            reloc.raw_size = if reloc_in_padding || tls_cb_field_file_off.is_some() {
+                0
+            } else {
+                align_up(rel_buf.len(), file_align)
+            };
+        }
     }
     if let Some(off) = tls_cb_field_file_off
         && let Some(new_rva) = new_tls_cb_rva
@@ -508,24 +597,27 @@ pub fn pack(
     }
 
     let mut out = vec![0u8; first_data_off];
-    out[..sec_table_off + num_sections * 40]
-        .copy_from_slice(&src_buf[..sec_table_off + num_sections * 40]);
-
-    // Raw prefix, zero-filled suffix. Each keeps its original RVA. The
-    // loader maps the prefix directly and no new section header is needed.
-    sections[text_idx].raw_size = prefix;
-    put_u32(&mut out, text.header_off + 16, prefix as u32);
-    put_u32(&mut out, text.header_off + 20, 0);
-    let storage = if prefix == 0 {
-        IMAGE_SCN_CNT_UNINITIALIZED_DATA
-    } else {
-        IMAGE_SCN_CNT_INITIALIZED_DATA
-    };
-    put_u32(
-        &mut out,
-        text.header_off + 36,
-        storage | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
-    );
+    out[..sec_table_off].copy_from_slice(&src_buf[..sec_table_off]);
+    let mut sections = layout;
+    for (i, s) in sections.iter_mut().enumerate() {
+        let off = sec_table_off + 40 * i;
+        out[off..off + 40].copy_from_slice(&src_buf[s.header_off..s.header_off + 40]);
+        if s.header_off == text.header_off {
+            s.raw_size = prefix;
+            s.chars = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA;
+        }
+        if s.raw_size == 0 {
+            s.chars =
+                (s.chars & !IMAGE_SCN_CNT_INITIALIZED_DATA) | IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+        }
+        s.header_off = off;
+        out[off..off + 8].copy_from_slice(&s.name);
+        put_u32(&mut out, off + 8, s.virtual_size as u32);
+        put_u32(&mut out, off + 12, s.virtual_addr as u32);
+        put_u32(&mut out, off + 16, s.raw_size as u32);
+        put_u32(&mut out, off + 20, 0);
+        put_u32(&mut out, off + 36, s.chars);
+    }
 
     // Repack the remaining file-backed sections in ascending raw_ptr order.
     let mut order: Vec<usize> = (0..num_sections)
@@ -640,12 +732,14 @@ pub fn pack(
         return Ok(None);
     }
     let stats = CodeStats {
+        lazy: chunks,
+        plz_direct,
         bcj_blocks,
         bcj_saved,
         parallel_assets: assets.count,
-        raw: text_bytes.len() as u64,
+        raw: plan.descriptors.iter().map(|d| u64::from(d.raw_size)).sum(),
         prefix,
-        packed: payload.len() as u64,
+        packed: payload_size as u64,
         saved: (bytes.len() - out.len()) as u64,
         decode_jobs,
         target,

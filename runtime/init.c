@@ -1,9 +1,8 @@
 #include <stdint.h>
-#include "early.h"
+#include "blocks.h"
 #include "shuffle.h"
 
 typedef unsigned char byte;
-int packld_decode_v1(byte *, size_t, const byte *, size_t);
 
 #ifdef _WIN32
 __declspec(dllimport) int __stdcall VirtualProtect(void *, size_t, unsigned long, unsigned long *);
@@ -26,24 +25,18 @@ static int seal(byte *address, size_t n) {
 }
 #endif
 
-static uint64_t u64(const byte *p) {
-    uint64_t v;
-    __builtin_memcpy(&v, p, sizeof v);
-    return v;
-}
-
 // Each gap is measured from the end of the previous field. Its low two
 // bits encode the field width and whether the relocation uses its site.
 static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t end) {
     if (end - pos < 8) __builtin_trap();
-    uint64_t header = u64((const byte *)pos);
+    uint64_t header = pk_u64((const byte *)pos);
     unsigned byte_gaps = (uint32_t)header >> 31;
     size_t count = header & 0x7fffffffu, format = header >> 32;
     pos += 8;
 #ifndef _WIN32
     // ELF's loader has already relocated the separate .data.rel.ro array.
     if (end - pos < 8) __builtin_trap();
-    const byte *slots = (const byte *)(pos + u64((const byte *)pos));
+    const byte *slots = (const byte *)(pos + pk_u64((const byte *)pos));
     pos += 8;
 #endif
     // The high bit selects ULEB128, with the exact byte count in the
@@ -84,7 +77,7 @@ static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t
             offset > size || width > size - offset)
             __builtin_trap();
         const byte *slot = slots + i * 8;
-        uint64_t value = u64(slot);
+        uint64_t value = pk_u64(slot);
         // For S + A - P, compensate for the linker using the slot as P.
         if (kind >= 2) value += (uintptr_t)slot - (uintptr_t)(out + offset);
         if (width == 8)
@@ -97,52 +90,27 @@ static uintptr_t restore_fields(byte *out, size_t size, uintptr_t pos, uintptr_t
     return pos;
 }
 
-static inline void decode_blocks(byte *out, size_t size, const byte *p, size_t length,
-                                 void (*inverse)(byte *, size_t)) {
-    size_t written = 0;
-    for (size_t left = length; left;) {
-        if (left < 8) __builtin_trap();
-        uint64_t header = u64(p);
-        unsigned filtered = (uint32_t)header >> 31;
-        size_t stored = (uint32_t)header & 0x7fffffffu, raw = header >> 32;
-        size_t padded = (stored + 7) & ~(size_t)7;
-        if (!stored || padded > left - 8 || stored > raw || raw > size - written ||
-            (filtered && stored == raw))
-            __builtin_trap();
-        if (stored == raw)
-            PACKLD_COPY(out + written, p + 8, raw);
-        else if (!packld_decode_v1(out + written, raw, p + 8, stored))
-            __builtin_trap();
-        else if (filtered)
-            inverse(out + written, raw);
-        p += 8 + padded;
-        left -= 8 + padded;
-        written += raw;
-    }
-    if (written != size) __builtin_trap();
-}
-
 // Each record is 8-byte aligned. The target is an isolated non-executable
 // zero-fill section. Neither code nor loader-owned metadata is modified.
 static void unpack(uintptr_t pos, uintptr_t end) {
     while (pos < end) {
         const byte *record = (const byte *)pos;
         if (end - pos < 8) __builtin_trap();
-        if (!u64(record)) {
+        if (!pk_u64(record)) {
             pos += 8;
             continue;
         }
         if (end - pos < 24) __builtin_trap();
 #ifdef _WIN32
-        byte *out = (byte *)u64(record);
+        byte *out = (byte *)pk_u64(record);
 #else
-        byte *out = (byte *)(pos + u64(record));
+        byte *out = (byte *)(pos + pk_u64(record));
 #endif
-        uint64_t info = u64(record + 8);
+        uint64_t info = pk_u64(record + 8);
         size_t size = info & ((UINT64_C(1) << 62) - 1);
-        size_t length = u64(record + 16);
+        size_t length = pk_u64(record + 16);
         if (length > end - pos - 24) __builtin_trap();
-        decode_blocks(out, size, record + 24, length, pk_unshuffle);
+        pk_unpack_blocks(out, size, record + 24, length, pk_unshuffle);
         pos += 24 + ((length + 7) & ~(size_t)7);
         if (info & (UINT64_C(1) << 62)) pos = restore_fields(out, size, pos, end);
         if ((info >> 63) && !seal(out, size)) __builtin_trap();

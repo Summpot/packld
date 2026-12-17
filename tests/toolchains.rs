@@ -7,8 +7,10 @@ use std::{
     process::{Command, Output},
 };
 
-#[path = "support/misa77.rs"]
-mod misa77_cases;
+#[path = "support/decode.rs"]
+mod decode;
+#[path = "support/plz.rs"]
+mod plz_cases;
 
 const PACKLD: &str = env!("CARGO_BIN_EXE_packld");
 const MSVC: bool = cfg!(target_env = "msvc");
@@ -115,6 +117,24 @@ fn cxx(root: &Path, output: &Path) -> Command {
 }
 
 #[test]
+fn plz_rejects_unsupported_algorithms_and_debug_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value, expected) in [
+        ("PACKLD_ALGORITHM", "zstd", "expects plz"),
+        ("PACKLD_ALGORITHM", "misa77", "expects plz"),
+        ("PACKLD_DEBUG", "zstd", "expects auto, zlib or off"),
+    ] {
+        let out = program(PACKLD, dir.path())
+            .env(key, value)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains(&format!("{key} {expected}")), "{message}");
+    }
+}
+
+#[test]
 fn unmodified_rust_static_and_native_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -194,40 +214,38 @@ fn fuse_ld_static_archive_cpp_and_reproducibility() {
     );
     #[cfg(target_os = "linux")]
     std::os::unix::fs::symlink(PACKLD, root.join("ld.packld")).unwrap();
-    for codec in ["zstd", "misa77"] {
-        let output = exe(root, codec);
-        let mut baseline = None;
-        for workers in ["1", "4"] {
-            let mut cmd = cxx(root, &output);
-            cmd.env("PACKLD_JOBS", workers)
-                .env("PACKLD_ALGORITHM", codec)
-                .env("PACKLD_DATA", "marked")
-                .env("PACKLD_TRACE", "1");
-            if MSVC {
-                cmd.arg("-fuse-ld=packld");
-            } else if cfg!(target_os = "linux") && workers == "4" {
-                cmd.arg(format!("-B{}/", root.display()))
-                    .arg("-fuse-ld=packld");
-            } else {
-                cmd.arg(format!("-fuse-ld={PACKLD}"))
-                    .env("PACKLD_FLAVOR", "ld");
-            }
-            let log = run(&mut cmd);
-            let messages = String::from_utf8_lossy(&log.stderr);
-            assert!(
-                messages.contains("assets=1 ")
-                    && messages.contains("members=")
-                    && !messages.contains("members=0 "),
-                "{messages}"
-            );
-            let bytes = fs::read(&output).unwrap();
-            assert_native_format(&bytes);
-            assert!((bytes.len() as u64) + 1_000_000 < native.metadata().unwrap().len());
-            let hash = blake3::hash(&bytes);
-            assert_eq!(*baseline.get_or_insert(hash), hash);
+    let output = exe(root, "plz");
+    let mut baseline = None;
+    for workers in ["1", "4"] {
+        let mut cmd = cxx(root, &output);
+        cmd.env("PACKLD_JOBS", workers)
+            .env("PACKLD_ALGORITHM", "plz")
+            .env("PACKLD_DATA", "marked")
+            .env("PACKLD_TRACE", "1");
+        if MSVC {
+            cmd.arg("-fuse-ld=packld");
+        } else if cfg!(target_os = "linux") && workers == "4" {
+            cmd.arg(format!("-B{}/", root.display()))
+                .arg("-fuse-ld=packld");
+        } else {
+            cmd.arg(format!("-fuse-ld={PACKLD}"))
+                .env("PACKLD_FLAVOR", "ld");
         }
-        assert_eq!(run(&mut program(&output, root)).stdout, expected);
+        let log = run(&mut cmd);
+        let messages = String::from_utf8_lossy(&log.stderr);
+        assert!(
+            messages.contains("assets=1 ")
+                && messages.contains("members=")
+                && !messages.contains("members=0 "),
+            "{messages}"
+        );
+        let bytes = fs::read(&output).unwrap();
+        assert_native_format(&bytes);
+        assert!((bytes.len() as u64) + 1_000_000 < native.metadata().unwrap().len());
+        let hash = blake3::hash(&bytes);
+        assert_eq!(*baseline.get_or_insert(hash), hash);
     }
+    assert_eq!(run(&mut program(&output, root)).stdout, expected);
     assert_eq!(
         blake3::hash(&fs::read(&lib).unwrap()),
         blake3::hash(&original)
@@ -266,13 +284,13 @@ fn readonly_sections_share_an_object_budget_only_in_auto_mode() {
     let hash = || blake3::hash(&fs::read(root.join(lib)).unwrap());
     let original = hash();
     let output = exe(root, "tables");
-    let build = |mode: &str, min: Option<&str>, codec: &str, jobs: &str, count: usize| {
+    let build = |mode: &str, min: Option<&str>, jobs: &str, count: usize| {
         let mut cmd = program("clang", root);
         cmd.args(["main.o", lib, "-o"])
             .arg(&output)
             .env("PACKLD_CODE", "off")
             .env("PACKLD_DATA", mode)
-            .env("PACKLD_ALGORITHM", codec)
+            .env("PACKLD_ALGORITHM", "plz")
             .env("PACKLD_JOBS", jobs)
             .env("PACKLD_TRACE", "1");
         if let Some(min) = min {
@@ -294,18 +312,16 @@ fn readonly_sections_share_an_object_budget_only_in_auto_mode() {
         run(&mut program(&output, root));
         fs::read(&output).unwrap()
     };
-    let baseline = build("off", None, "zstd", "1", 0);
-    assert_eq!(build("marked", None, "zstd", "1", 0), baseline);
-    assert_eq!(build("auto", Some("131072"), "zstd", "1", 0), baseline);
-    for codec in ["zstd", "misa77"] {
-        let single = build("auto", None, codec, "1", 8);
-        assert_native_format(&single);
-        assert!(single.len() + 128 * 1024 < baseline.len());
-        assert_eq!(
-            blake3::hash(&single),
-            blake3::hash(&build("auto", None, codec, "4", 8))
-        );
-    }
+    let baseline = build("off", None, "1", 0);
+    assert_eq!(build("marked", None, "1", 0), baseline);
+    assert_eq!(build("auto", Some("131072"), "1", 0), baseline);
+    let single = build("auto", None, "1", 8);
+    assert_native_format(&single);
+    assert!(single.len() + 128 * 1024 < baseline.len());
+    assert_eq!(
+        blake3::hash(&single),
+        blake3::hash(&build("auto", None, "4", 8))
+    );
     assert_eq!(hash(), original);
 }
 
@@ -327,11 +343,11 @@ fn gui_crt_restores_readonly_tables_with_internal_and_external_pointers() {
     let lib = root.join("tables.lib");
     let original = fs::read(&lib).unwrap();
     let out = exe(root, "gui");
-    let build = |data: &str, codec: &str, jobs: &str| {
+    let build = |data: &str, jobs: &str| {
         let log = run(program(PACKLD, root)
             .env("PACKLD_CODE", "off")
             .env("PACKLD_DATA", data)
-            .env("PACKLD_ALGORITHM", codec)
+            .env("PACKLD_ALGORITHM", "plz")
             .env("PACKLD_TRACE", "1")
             .env("PACKLD_JOBS", jobs)
             .args([
@@ -353,17 +369,12 @@ fn gui_crt_restores_readonly_tables_with_internal_and_external_pointers() {
         run(&mut program(&out, root));
         fs::read(&out).unwrap()
     };
-    let native_size = build("off", "zstd", "1").len();
-    assert_eq!(build("marked", "zstd", "1").len(), native_size);
-    for codec in ["zstd", "misa77"] {
-        let bytes = build("auto", codec, "1");
-        assert_native_format(&bytes);
-        assert!(bytes.len() + 1_000_000 < native_size);
-        assert_eq!(
-            blake3::hash(&bytes),
-            blake3::hash(&build("auto", codec, "4"))
-        );
-    }
+    let native_size = build("off", "1").len();
+    assert_eq!(build("marked", "1").len(), native_size);
+    let bytes = build("auto", "1");
+    assert_native_format(&bytes);
+    assert!(bytes.len() + 1_000_000 < native_size);
+    assert_eq!(blake3::hash(&bytes), blake3::hash(&build("auto", "4")));
     assert_eq!(fs::read(lib).unwrap(), original);
 }
 
@@ -385,20 +396,17 @@ fn dense_fields_keep_native_absolute_and_site_relative_values() {
     let input = fs::read(root.join("fields.o")).unwrap();
     let output = exe(root, "rows");
     let mut baseline = 0;
-    for (mode, codec, minimum, count, obj) in [
-        ("off", "zstd", None, 0, "fields.o"),
-        ("marked", "zstd", None, 0, "fields.o"),
-        ("auto", "zstd", Some("131072"), 1, "fields.o"),
-        ("auto", "zstd", None, 2, "fields.o"),
-        ("auto", "misa77", None, 2, "fields.o"),
-        ("auto", "zstd", None, 2, "mixed.o"),
-        ("auto", "misa77", None, 2, "mixed.o"),
+    for (mode, minimum, count, obj) in [
+        ("off", None, 0, "fields.o"),
+        ("marked", None, 0, "fields.o"),
+        ("auto", Some("131072"), 1, "fields.o"),
+        ("auto", None, 2, "fields.o"),
+        ("auto", None, 2, "mixed.o"),
     ] {
         let mut cmd = program(PACKLD, root);
         cmd.env("PACKLD_TRACE", "1")
             .env("PACKLD_CODE", "off")
-            .env("PACKLD_DATA", mode)
-            .env("PACKLD_ALGORITHM", codec);
+            .env("PACKLD_DATA", mode);
         if let Some(value) = minimum {
             cmd.env("PACKLD_MIN_BYTES", value);
         }
@@ -444,7 +452,7 @@ fn dense_fields_keep_native_absolute_and_site_relative_values() {
 fn block_local_filters_round_trip_calls_and_embedded_data() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // Keep enough ordinary padding for both codecs to pack even with BCJ off.
+    // Keep enough ordinary padding to pack even with BCJ off.
     let mut calls = vec![0x90; 1 << 20];
     // At least four 256 KiB blocks per worker for the automatic PE path.
     while calls.len() < 2 << 20 {
@@ -489,45 +497,44 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
         .arg(format!("-DNUMBER_LEN={count}"))
         .arg(source("branches.c"))
         .args(["-o", "branches.o"]));
-    for codec in ["zstd", "misa77"] {
-        for (mode, jobs, filtered) in [
-            ("auto", "8", MSVC),
-            ("auto", "1", false),
-            ("on", "1", true),
-            ("off", "8", false),
-        ] {
-            let mut cmd = program(PACKLD, root);
-            cmd.env("PACKLD_TRACE", "1")
-                .env("PACKLD_ALGORITHM", codec)
-                .env("PACKLD_DECODE_JOBS", jobs)
-                .env("PACKLD_SHUFFLE", if mode == "off" { "0" } else { "1" })
-                .env("PACKLD_BCJ", mode);
-            if MSVC {
-                cmd.args([
-                    "/nologo",
-                    "/guard:no",
-                    "/defaultlib:libcmt",
-                    "/defaultlib:kernel32",
-                    "/out:branches.exe",
-                ]);
-            } else {
-                cmd.args(["-pie", "-Wl,-z,separate-code", "-o", "branches"]);
-            }
-            let log = run(cmd.arg("branches.o"));
-            let trace = String::from_utf8_lossy(&log.stderr);
-            assert!(trace.contains("bcj_blocks="), "{trace}");
-            assert!(trace.contains("shuffle_saved="), "{trace}");
-            assert_eq!(trace.contains("shuffle_saved=0 "), mode == "off", "{trace}");
-            if MSVC && jobs == "8" && mode == "auto" {
-                assert!(trace.contains("parallel_assets=2 "), "{trace}");
-            }
-            assert_eq!(
-                trace.contains("bcj_blocks=0 bcj_saved=0 "),
-                !filtered,
-                "{trace}"
-            );
-            run(&mut program(exe(root, "branches"), root));
+    for (mode, jobs, filtered) in [
+        ("auto", "8", true),
+        ("auto", "1", true),
+        ("on", "1", true),
+        ("off", "8", false),
+    ] {
+        let mut cmd = program(PACKLD, root);
+        cmd.env("PACKLD_TRACE", "1")
+            .env("PACKLD_ALGORITHM", "plz")
+            .env("PACKLD_DECODE_JOBS", jobs)
+            .env("PACKLD_SHUFFLE", if mode == "off" { "0" } else { "1" })
+            .env("PACKLD_BCJ", mode);
+        if MSVC {
+            cmd.args([
+                "/nologo",
+                "/guard:no",
+                "/defaultlib:libcmt",
+                "/defaultlib:kernel32",
+                "/out:branches.exe",
+            ]);
+        } else {
+            cmd.args(["-pie", "-Wl,-z,separate-code", "-o", "branches"]);
         }
+        let log = run(cmd.arg("branches.o"));
+        let trace = String::from_utf8_lossy(&log.stderr);
+        assert!(trace.contains("bcj_blocks="), "{trace}");
+        assert!(trace.contains("shuffle_saved="), "{trace}");
+        assert_eq!(trace.contains("shuffle_saved=0 "), mode == "off", "{trace}");
+        if MSVC && jobs == "8" && mode == "auto" {
+            assert!(trace.contains("parallel_assets=2 "), "{trace}");
+            assert!(trace.contains("plz_direct=0 "), "{trace}");
+        }
+        assert_eq!(
+            trace.contains("bcj_blocks=0 bcj_saved=0 "),
+            !filtered,
+            "{trace}"
+        );
+        run(&mut program(exe(root, "branches"), root));
     }
 }
 
@@ -539,80 +546,105 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
     // Include an incompressible full block between compressed ones. The
     // decoder must copy stored bytes and claim the next output offset.
     let mut state = 17u32;
-    let mut noise = vec![0u8; 2 * 262144 + 7];
+    let mut noise = vec![0u8; 2 * (1 << 20) + 7];
     for byte in &mut noise {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         *byte = (state >> 24) as u8;
     }
-    fs::write(root.join("noise.bin"), noise).unwrap();
+    fs::write(root.join("noise.bin"), &noise).unwrap();
     for (obj, mode) in [("plain.obj", "-UWITH_TLS"), ("tls.obj", "-DWITH_TLS")] {
         run(program("clang", root)
             .args(["-O2", "-c", mode])
+            .arg(format!("-DNOISE_LEN={}", noise.len()))
             .arg(source("pe_code.c"))
             .args(["-o", obj]));
     }
-    for codec in ["zstd", "misa77"] {
-        for (obj, jobs, requested, prefix, cap) in [
-            ("plain.obj", "auto", "0", 0, 8),
-            ("plain.obj", "2", "1048575", 1048576, 2),
-            ("plain.obj", "1", "0", 0, 1),
-            ("tls.obj", "8", "1048576", 1048576, 1),
-        ] {
-            // Windows can still have the preceding executable mapped after it exits.
-            let exe = format!("rows-{codec}-{jobs}.exe");
-            let log = run(program(PACKLD, root)
-                .env("PACKLD_TRACE", "1")
-                .env("PACKLD_ALGORITHM", codec)
-                .env("PACKLD_DECODE_JOBS", jobs)
-                .env("PACKLD_CODE_PREFIX", requested)
-                .args([
-                    "/nologo",
-                    "/guard:no",
-                    "/defaultlib:libcmt",
-                    "/defaultlib:kernel32",
-                ])
-                .arg(format!("/out:{exe}"))
-                .arg(obj));
-            let trace = String::from_utf8_lossy(&log.stderr);
-            assert!(
-                trace.contains(&format!("code_prefix={prefix} decode_jobs={cap} ")),
-                "{trace}"
-            );
-            let batch = if cap > 1 { 2 } else { 0 };
-            assert!(trace.contains("assets=2 "), "{trace}");
-            assert!(
-                trace.contains(&format!("parallel_assets={batch} ")),
-                "{trace}"
-            );
-            let bytes = fs::read(root.join(&exe)).unwrap();
-            let file = object::File::parse(bytes.as_slice()).unwrap();
-            let text = file.section_by_name(".text").unwrap();
-            assert_eq!(text.data().unwrap().len(), prefix);
-            assert!(
-                matches!(text.flags(), object::SectionFlags::Coff { characteristics }
-                if characteristics & pe::IMAGE_SCN_MEM_EXECUTE == 0)
-            );
-            let payload = file.section_by_name(".pkdata").unwrap().data().unwrap();
-            let mut pos = 0;
-            let mut has_stored_block = false;
-            while pos + 8 <= payload.len() {
-                let word = |p| u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
-                let (stored, raw) = (word(pos) & 0x7fff_ffff, word(pos + 4));
-                if stored == raw {
-                    assert_eq!(word(pos), raw, "raw block must not be filtered");
-                }
-                if raw != 262144 {
-                    break;
-                }
-                has_stored_block |= raw == stored;
-                pos += 8 + stored.next_multiple_of(8);
+    for (obj, jobs, requested, prefix, cap) in [
+        ("plain.obj", "auto", "0", 0, 8),
+        ("plain.obj", "2", "1048575", 1048576, 2),
+        ("plain.obj", "1", "0", 0, 1),
+        ("tls.obj", "8", "1048576", 1048576, 1),
+    ] {
+        // Windows can still have the preceding executable mapped after it exits.
+        let exe = format!("rows-{obj}-{jobs}.exe");
+        let log = run(program(PACKLD, root)
+            .env("PACKLD_TRACE", "1")
+            .env("PACKLD_ALGORITHM", "plz")
+            .env("PACKLD_DECODE_JOBS", jobs)
+            .env("PACKLD_CODE_PREFIX", requested)
+            .args([
+                "/nologo",
+                "/guard:no",
+                "/defaultlib:libcmt",
+                "/defaultlib:kernel32",
+            ])
+            .arg(format!("/out:{exe}"))
+            .arg(obj));
+        let trace = String::from_utf8_lossy(&log.stderr);
+        assert!(
+            trace.contains(&format!("code_prefix={prefix} decode_jobs={cap} ")),
+            "{trace}"
+        );
+        let batch = if cap > 1 { 2 } else { 0 };
+        assert!(trace.contains("assets=2 "), "{trace}");
+        assert!(
+            trace.contains(&format!("parallel_assets={batch} ")),
+            "{trace}"
+        );
+        let bytes = fs::read(root.join(&exe)).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let text = file.section_by_name(".text").unwrap();
+        assert_eq!(text.data().unwrap().len(), prefix);
+        assert!(
+            matches!(text.flags(), object::SectionFlags::Coff { characteristics }
+            if characteristics & pe::IMAGE_SCN_MEM_EXECUTE == 0)
+        );
+        let data = file.section_by_name(".pkdata").unwrap();
+        let payload = data.data().unwrap();
+        let mut pos = 0;
+        let mut has_stored_block = false;
+        let block_size = if cap == 1 { 1 << 20 } else { 1 << 18 };
+        while pos + 8 <= payload.len() {
+            let word = |p| u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+            let (stored, raw) = (word(pos) & 0x7fff_ffff, word(pos + 4));
+            if stored == raw {
+                assert_eq!(word(pos), raw, "raw block must not be filtered");
             }
-            assert!(has_stored_block, "missing raw block in {codec} test");
-            // Only parallel images have thread imports in the added IAT.
-            let meta = file.section_by_name(".pkmeta").unwrap().data().unwrap();
-            assert_eq!(meta[40..48] != [0; 8], cap > 1);
-            run(&mut program(root.join(&exe), root));
+            if raw != block_size {
+                break;
+            }
+            has_stored_block |= raw == stored;
+            pos += 8 + stored.next_multiple_of(8);
         }
+        assert!(has_stored_block, "missing raw block for {jobs} jobs");
+        // Resolve only the stub's IAT. The application can import its own
+        // memory and thread functions independently.
+        let meta = file.section_by_name(".pkmeta").unwrap().data().unwrap();
+        let data_rva = data.address() - file.relative_address_base();
+        let imports: Vec<_> = meta[8..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&slot| u64::from_le_bytes(slot))
+            .take_while(|&rva| rva != 0)
+            .map(|rva| {
+                let name = &payload[(rva - data_rva) as usize + 2..];
+                std::ffi::CStr::from_bytes_until_nul(name)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            })
+            .collect();
+        let expected = [
+            "VirtualProtect",
+            "FlushInstructionCache",
+            "CreateThread",
+            "WaitForSingleObject",
+            "CloseHandle",
+            "GetProcessAffinityMask",
+        ];
+        assert_eq!(imports, &expected[..if cap > 1 { 6 } else { 2 }]);
+        run(&mut program(root.join(&exe), root));
     }
 }
 
@@ -629,7 +661,7 @@ fn only_packlds_own_preinitializer_allows_a_compressed_code_tail() {
             .args(["-o", name]));
     }
     // Leave a large compressible area between the native initializer and
-    // the real consumer. Exercise stripping, both codecs and both linkers.
+    // the real consumer. Exercise stripping, both linkers.
     fs::write(
         root.join("space.s"),
         ".text\n.space 524288\n.section .note.GNU-stack,\"\",%progbits\n",
@@ -650,11 +682,11 @@ fn only_packlds_own_preinitializer_allows_a_compressed_code_tail() {
     )
     .unwrap();
     run(program("clang", root).args(["-c", "other.c", "-o", "other.o"]));
-    for (codec, lld) in [("zstd", false), ("misa77", true)] {
+    for lld in [false, true] {
         for other in [false, true] {
             let mut cmd = program(PACKLD, root);
             cmd.env("PACKLD_TRACE", "1")
-                .env("PACKLD_ALGORITHM", codec)
+                .env("PACKLD_ALGORITHM", "plz")
                 .args(["-pie", "-Wl,-s,-z,separate-code,-z,text,-z,relro,-z,now"]);
             if lld {
                 cmd.env("PACKLD_REAL_LINKER", "clang").arg("-fuse-ld=lld");
@@ -785,7 +817,7 @@ fn elf_sparse_pointers_in_rodata_and_relro_work_in_archives() {
         .args(["-O2", "-DTABLE_MAIN", "-c"])
         .arg(&src)
         .args(["-o", "main.o"]));
-    for (cc, link, codec) in [("-fno-pic", "-no-pie", "zstd"), ("-fPIC", "-pie", "misa77")] {
+    for (cc, link) in [("-fno-pic", "-no-pie"), ("-fPIC", "-pie")] {
         run(program("clang", root)
             .args(["-O2", cc, "-c"])
             .arg(&src)
@@ -806,7 +838,7 @@ fn elf_sparse_pointers_in_rodata_and_relro_work_in_archives() {
             let log = run(cmd
                 .env("PACKLD_TRACE", "1")
                 .env("PACKLD_CODE", "off")
-                .env("PACKLD_ALGORITHM", codec)
+                .env("PACKLD_ALGORITHM", "plz")
                 .args([
                     link,
                     "-Wl,--gc-sections,-z,relro,-z,now,-z,text",
@@ -988,8 +1020,8 @@ fn thin_archive_keeps_relative_members_and_lazy_extraction() {
 fn elf_debug_sections_are_independent_of_the_decoder_budget() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // Two 64 KiB tables save about 32 KiB together. Only the smaller
-    // decoder fits this budget, regardless of the savings from DWARF.
+    // Two 64 KiB tables qualify together. An explicit per-section
+    // threshold excludes them without changing DWARF compression.
     let mut noise = vec![0u8; 48 * 1024];
     blake3::Hasher::new().finalize_xof().fill(&mut noise);
     let init = format!("{noise:?}");
@@ -1020,10 +1052,10 @@ fn elf_debug_sections_are_independent_of_the_decoder_budget() {
                 "-o",
                 "budget.o",
             ]));
-        for (codec, count) in [("zstd", 0), ("misa77", 2)] {
+        for (threshold, count) in [("131072", 0), ("65536", 2)] {
             let link = run(program(PACKLD, root)
                 .env("PACKLD_CODE", "off")
-                .env("PACKLD_ALGORITHM", codec)
+                .env("PACKLD_MIN_BYTES", threshold)
                 .env("PACKLD_FLAVOR", "ld")
                 .env("PACKLD_REAL_LINKER", "ld.lld")
                 .env("PACKLD_TRACE", "1")
@@ -1065,12 +1097,12 @@ fn elf_dwarf_and_user_supplied_linker_options() {
     .unwrap();
     run(program("clang", root).args(["-g", "-c", "types.c", "-o", "types.o"]));
     let original = fs::read(root.join("types.o")).unwrap();
-    for format in ["zlib", "zstd", "off"] {
+    for format in ["auto", "zlib", "off"] {
         let mut cmd = program(PACKLD, root);
         cmd.args(["types.o", "-o", "types"])
             .env("PACKLD_TRACE", "1");
         if format == "off" {
-            cmd.env("PACKLD_DEBUG", "zstd")
+            cmd.env("PACKLD_DEBUG", "zlib")
                 .arg("-Wl,--compress-debug-sections=none");
         } else {
             cmd.env("PACKLD_DEBUG", format);
@@ -1090,14 +1122,7 @@ fn elf_dwarf_and_user_supplied_linker_options() {
         );
         if format != "off" {
             let tag = u32::from_le_bytes(info.data().unwrap()[..4].try_into().unwrap());
-            assert_eq!(
-                tag,
-                if format == "zstd" {
-                    elf::ELFCOMPRESS_ZSTD
-                } else {
-                    elf::ELFCOMPRESS_ZLIB
-                }
-            );
+            assert_eq!(tag, elf::ELFCOMPRESS_ZLIB);
         }
         let dump = run(program("readelf", root).args(["--debug-dump=info", "types"]));
         assert!(String::from_utf8_lossy(&dump.stdout).contains("member_1799"));
@@ -1214,7 +1239,7 @@ fn rsp(path: &Path, content: &str) {
 }
 
 #[test]
-fn mutable_data_marked_only_levels_and_nested_responses() {
+fn mutable_data_marked_only_and_nested_responses() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     run(program("clang", root)
@@ -1224,17 +1249,8 @@ fn mutable_data_marked_only_levels_and_nested_responses() {
     rsp(&root.join("data.rsp"), "\"mutable data.o\"");
     rsp(&root.join("nested.rsp"), "@data.rsp");
     let input = fs::read(root.join("mutable data.o")).unwrap();
-    for (codec, level, mode, count) in [
-        ("zstd", "-7", "marked", 1),
-        ("zstd", "22", "auto", 2),
-        ("zstd", "3", "off", 0),
-        ("misa77", "1", "marked", 1),
-        ("misa77", "2", "auto", 2),
-        ("misa77", "3", "auto", 2),
-        ("misa77", "4", "auto", 2),
-        ("misa77", "5", "auto", 2),
-    ] {
-        let output = exe(root, &format!("catalog-{codec}-{level}"));
+    for (mode, count) in [("marked", 1), ("auto", 2), ("off", 0)] {
+        let output = exe(root, &format!("catalog-{mode}"));
         let mut cmd = program("rustc", root);
         cmd.arg(source("state.rs"))
             .args(["--edition=2024", "-Copt-level=1", "-Clink-arg=@nested.rsp"])
@@ -1243,15 +1259,11 @@ fn mutable_data_marked_only_levels_and_nested_responses() {
             .arg(&output)
             .env("PACKLD_TRACE", "1")
             .env("PACKLD_DEBUG", "off")
-            .env("PACKLD_ALGORITHM", codec)
-            .env("PACKLD_LEVEL", level)
+            .env("PACKLD_ALGORITHM", "plz")
             .env("PACKLD_DATA", mode);
         let log = run(&mut cmd);
         let log = String::from_utf8_lossy(&log.stderr);
-        assert!(
-            log.contains(&format!("assets={count} ")),
-            "{codec} {level} {mode}\n{log}"
-        );
+        assert!(log.contains(&format!("assets={count} ")), "{mode}\n{log}");
         assert_eq!(
             String::from_utf8_lossy(&run(&mut program(&output, root)).stdout).trim(),
             "read-write"
