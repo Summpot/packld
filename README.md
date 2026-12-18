@@ -109,6 +109,8 @@ packld accepts both ordinary COFF objects and COFF BigObj, including members of 
 
 With `PACKLD_DATA=auto`, ordinary read-only sections in one ELF or COFF object can share the 128 KiB minimum. Each section must be at least 16 KiB, or 64 KiB on AArch64 ELF to match the page alignment. A section must save more than 4 KiB and the accepted records together must cover the estimated decoder cost. Each archive member has its own budget. Writable sections and explicitly marked `.packld` sections retain the per-section minimum.
 
+For MSVC-style executable links with eager image packing (the default), Stage A applies the 128 KiB minimum to each section. This leaves smaller tables together for Stage B to compress in eligible ranges of the linked image. DLLs, lazy code and `PACKLD_CODE=off` retain the shared budget.
+
 Set `PACKLD_MIN_BYTES` to enforce a per-section threshold, including when setting it to `131072`. Use `PACKLD_DATA=marked` to select only `.packld` and `.packld.*` sections.
 
 By default, packld samples up to eight tiles of read-only data without relocations when the section length is a multiple of four. Repeated bytes in consecutive differences trigger a second encoding. In each complete 1 KiB tile it takes consecutive little-endian 32-bit differences and groups their bytes into four columns. The predictor resets at each tile and any partial tile stays in its original order. Only blocks of at least 4 KiB are tested. The transformed block must beat both the ordinary encoding and the raw bytes after alignment. Set `PACKLD_SHUFFLE=0` to skip these trials.
@@ -172,7 +174,9 @@ The default `PACKLD_LAZY_CODE=off` restores all compressed code before the appli
 
 On Windows the entry thread shares code, data and unwind blocks with up to seven helper threads. The link step allows one job per full MiB of code selected for compression, with a minimum of one. The startup code also respects the process affinity mask. Each worker builds its PLZ tables on the stack. If a thread cannot start, the other threads finish the queue. After the helpers exit, the entry thread reconstructs the exception table, replays relocations and sets final page protections.
 
-On the MSVC path, a parallel executable can also restore read-only and writable Stage A records on the same workers. The driver checks that at least two records with no data fixups cover the entire output section in disjoint page-aligned ranges. The entry thread seals each contiguous run of read-only pages in one call. The trace reports the record count as `parallel_assets`. In all other cases the usual data initializer handles the entire stream.
+On the MSVC path, Stage A keeps its records in `.pkld` and reserves page-aligned output in `.bss$pkd`. Both LINK and lld-link fold this storage into the zero-filled tail of `.data`, keeping `.rdata` close to `.text` for RIP-relative branch filtering. GNU ld retains separate `.pkldb` storage.
+
+A parallel MSVC executable can also restore Stage A records on the same workers. The driver checks that at least two records with no data fixups occupy consecutive, disjoint pages at the end of `.data`, entirely beyond its file-backed bytes. The entry thread seals each contiguous run of read-only pages in one call. The trace reports the record count as `parallel_assets`. In all other cases the usual data initializer handles the entire stream.
 
 After eager restoration, the Windows stub calls `VirtualUnlock` on consumed source pages to trim the working set. The import directory and lookup tables start on a separate page. The compressed bytes remain mapped and can be paged back in.
 

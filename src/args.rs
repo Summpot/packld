@@ -1,4 +1,4 @@
-use crate::config::{Config, Data, DebugFormat, Flavor};
+use crate::config::{Code, Config, Data, DebugFormat, Flavor, LazyCode};
 use crate::pack::Policy;
 use std::{
     ffi::{OsStr, OsString},
@@ -665,6 +665,10 @@ impl Plan {
                 .unwrap_or_else(|| OsStr::new("a"));
             output = Path::new(base).with_extension(if shared { "dll" } else { "exe" });
         }
+        // Eager PE packing can encode small tables together in the linked
+        // image. Lazy startup uses the Stage A record count to size its pool.
+        let eager_pe =
+            msvc_inputs && !shared && config.code != Code::Off && config.lazy_code == LazyCode::Off;
         let policy = Policy {
             shuffle: config.shuffle,
             data,
@@ -673,7 +677,7 @@ impl Plan {
             native_aot,
             local_cpu_features: native_aot && shared && !msvc && local_cpu_features(args),
             min_bytes: config.min_bytes.unwrap_or(128 * 1024),
-            group_readonly: config.min_bytes.is_none() && data == Data::Auto,
+            group_readonly: config.min_bytes.is_none() && data == Data::Auto && !eager_pe,
             gnu: !msvc_inputs,
             input_index: 0,
             member_offset: 0,
@@ -697,7 +701,6 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Code;
     use std::fs;
 
     fn config() -> Config {
@@ -707,7 +710,7 @@ mod tests {
             bcj: crate::config::Bcj::Auto,
             shuffle: true,
             code: Code::Auto,
-            lazy_code: crate::config::LazyCode::Off,
+            lazy_code: LazyCode::Off,
             data: Data::Auto,
             debug: DebugFormat::Auto,
             effort: Default::default(),
@@ -883,6 +886,28 @@ mod tests {
         assert_eq!(plan.inputs[1].path, archive);
         assert_eq!(plan.inputs[1].index, 6);
         assert_eq!(argv[7], "-Wl,--end-group");
+    }
+
+    #[test]
+    fn eager_pe_leaves_small_tables_for_the_image_pass() {
+        let mut cfg = config();
+        cfg.min_bytes = None;
+        let policy =
+            |cfg: &Config, argv: &[&str]| Plan::parse(&args(argv), Flavor::Msvc, cfg).policy;
+        let eager = policy(&cfg, &[]);
+        assert!(!eager.group_readonly);
+        assert_eq!(eager.min_bytes, 128 * 1024);
+        assert_eq!(eager.data, Data::Auto);
+        assert!(policy(&cfg, &["/dll"]).group_readonly);
+        assert!(Plan::parse(&[], Flavor::Cc, &cfg).policy.group_readonly);
+        cfg.min_bytes = Some(16384);
+        assert_eq!(policy(&cfg, &[]).min_bytes, 16384);
+        cfg.min_bytes = None;
+        cfg.lazy_code = LazyCode::On;
+        assert!(policy(&cfg, &[]).group_readonly);
+        cfg.lazy_code = LazyCode::Off;
+        cfg.code = Code::Off;
+        assert!(policy(&cfg, &[]).group_readonly);
     }
 
     #[test]

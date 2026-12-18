@@ -323,6 +323,15 @@ fn rewrite<H: EditableHeader>(
     let mut records = Vec::new();
     let mut relocs = Vec::new();
     let mut aux_edits = Vec::new();
+    // LINK puts custom uninitialized sections before .rdata, pushing
+    // RIP-relative operands outside the BCJ window. LINK and lld-link
+    // fold .bss$ contributions into the zero-fill tail of .data instead.
+    // Keep the separate output on GNU ld with its own linker script.
+    let destination = if policy.gnu {
+        *b".pkldb\0\0"
+    } else {
+        *b".bss$pkd"
+    };
     let mut candidates = Vec::new();
     for (i, anchor) in selected {
         let Some(symbol) = anchor.symbol else {
@@ -438,12 +447,14 @@ fn rewrite<H: EditableHeader>(
 
         let mut alignment = flags & IMAGE_SCN_ALIGN_MASK;
         let mut size = raw.len();
-        if readonly {
+        // The PE entry workers need exclusive pages for writable records
+        // too, including the last record next to unrelated BSS.
+        if readonly || !policy.gnu {
             size = size.next_multiple_of(4096);
             alignment = alignment.max(IMAGE_SCN_ALIGN_4096BYTES);
         }
         let size = u32::try_from(size)?;
-        sh.name = *b".pkldb\0\0";
+        sh.name = destination;
         sh.pointer_to_raw_data.set(LE, 0);
         sh.pointer_to_relocations.set(LE, 0);
         sh.number_of_relocations.set(LE, 0);
@@ -578,7 +589,7 @@ fn rewrite<H: EditableHeader>(
     }
     for (offset, size) in aux_edits {
         let pos = symbols_start + offset;
-        out[pos - symbol_size..pos - symbol_size + 8].copy_from_slice(b".pkldb\0\0");
+        out[pos - symbol_size..pos - symbol_size + 8].copy_from_slice(&destination);
         out[pos..pos + 4].copy_from_slice(&size.to_le_bytes());
         out[pos + 4..pos + 6].fill(0);
         out[pos + 8..pos + 12].fill(0);

@@ -35,7 +35,7 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
         matches.next().is_none().then_some(found)
     };
     let stream = section(b".pkld\0\0\0")?;
-    let output = section(b".pkldb\0\0")?;
+    let output = section(b".data\0\0\0")?;
     let flags = IMAGE_SCN_MEM_READ
         | IMAGE_SCN_MEM_WRITE
         | IMAGE_SCN_MEM_EXECUTE
@@ -43,8 +43,6 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
         | IMAGE_SCN_MEM_SHARED;
     if stream.chars & flags != IMAGE_SCN_MEM_READ
         || output.chars & flags != IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
-        || output.raw_size != 0
-        || !output.virtual_size.is_multiple_of(PAGE_SIZE)
         || !output.virtual_addr.is_multiple_of(PAGE_SIZE)
         || stream.virtual_size > stream.raw_size
         || stream.virtual_size < 16
@@ -56,8 +54,11 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
     if u64_le(data, 0) != MARKER || u64_le(data, data.len() - 8) != 0 {
         return None;
     }
-    let lo = image_base.checked_add(output.virtual_addr as u64)?;
-    let hi = lo.checked_add(output.virtual_size as u64)?;
+    // .bss$pkd shares .data with initialized bytes (which Stage B can
+    // restore independently) and ordinary BSS. Only claim zero-fill pages.
+    let base = image_base.checked_add(output.virtual_addr as u64)?;
+    let lo = base.checked_add(output.raw_size as u64)?;
+    let hi = base.checked_add(output.virtual_size as u64)?;
     let records = &data[8..data.len() - 8];
     let mut left = records;
     let mut ranges = Vec::new();
@@ -88,7 +89,7 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
     // page, including the padding after the last byte of each record.
     ranges.sort_unstable_by_key(|(r, _)| r.start);
     let mut seals: Vec<(u32, u32)> = Vec::new();
-    let mut next = lo;
+    let mut next = ranges.first()?.0.start;
     for (range, readonly) in &ranges {
         if range.start != next {
             return None;
@@ -164,7 +165,7 @@ mod tests {
             chars: IMAGE_SCN_MEM_READ,
         };
         let output = Section {
-            name: *b".pkldb\0\0",
+            name: *b".data\0\0\0",
             virtual_addr: 8192,
             virtual_size: 8192,
             raw_size: 0,
@@ -175,6 +176,25 @@ mod tests {
         let batch = find(&image, &sections, base).unwrap();
         assert_eq!((batch.count, batch.rva, batch.len), (2, 4104, 80));
         assert_eq!(batch.seals, [(8192, 8192)]);
+        let shared = Section {
+            virtual_addr: 4096,
+            virtual_size: 12288,
+            raw_size: 512,
+            ..output
+        };
+        let after_data = Section {
+            virtual_addr: 16384,
+            ..stream
+        };
+        assert_eq!(
+            find(&image, &[shared, after_data], base).unwrap().seals,
+            batch.seals
+        );
+        let overlap = Section {
+            raw_size: 4608,
+            ..shared
+        };
+        assert!(find(&image, &[overlap, after_data], base).is_none());
         let extra_page = Section {
             virtual_size: 12288,
             ..output
@@ -258,7 +278,7 @@ mod tests {
             chars: IMAGE_SCN_MEM_READ,
         };
         let output = Section {
-            name: *b".pkldb\0\0",
+            name: *b".data\0\0\0",
             virtual_addr: 8192,
             virtual_size: 37 * 4096,
             raw_size: 0,
