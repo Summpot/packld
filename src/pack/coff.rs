@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn independent_sections_keep_order_in_coff_and_bigobj() {
         use crate::{
-            codec::encoder::Effort,
+            codec::encoder,
             config::{Data, DebugFormat},
         };
         const N: usize = 4;
@@ -663,7 +663,16 @@ mod tests {
                 sh.size_of_raw_data.set(LE, LEN as u32);
                 sh.characteristics
                     .set(LE, IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA);
-                bytes[at..at + LEN].fill(i as u8 + 1);
+                // Mix repeats with distinct nonuniform tables so workers
+                // also have to build models and reparse real matches.
+                let raw = &mut bytes[at..at + LEN];
+                if i % 2 == 0 {
+                    raw.fill(i as u8 + 1);
+                } else {
+                    for (j, word) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        word.copy_from_slice(&((j * i) as u32).to_le_bytes());
+                    }
+                }
                 let symbol = symbols + i * stride;
                 bytes[symbol..symbol + 8].copy_from_slice(b".rdata\0\0");
                 bytes[symbol + 12] = i as u8 + 1;
@@ -671,7 +680,7 @@ mod tests {
             }
             bytes.extend(4u32.to_le_bytes());
             let run = |jobs| {
-                Effort::Balanced.pool(jobs, false).unwrap().install(|| {
+                encoder::pool(jobs, false).unwrap().install(|| {
                     let change = transform(&bytes, Target::WindowsX64, &policy)
                         .unwrap()
                         .unwrap();
@@ -686,8 +695,17 @@ mod tests {
             assert_eq!(relocations.len(), N);
             for (i, relocation) in relocations.iter().enumerate() {
                 assert_eq!(relocation.symbol_table_index.get(LE), i as u32);
-                let offset = relocation.virtual_address.get(LE) as usize + codec::HEADER + 8;
-                assert_eq!(records.coff_data(&*out).unwrap()[offset + 1], i as u8 + 1);
+                let start = data + i * LEN;
+                let expected =
+                    codec::record(&bytes[start..start + LEN], true, codec::DECODER_COST, false)
+                        .unwrap()
+                        .unwrap();
+                let offset = relocation.virtual_address.get(LE) as usize;
+                let actual = &records.coff_data(&*out).unwrap()[offset..];
+                assert_eq!(
+                    &actual[codec::HEADER..expected.bytes.len()],
+                    &expected.bytes[codec::HEADER..]
+                );
             }
         }
     }

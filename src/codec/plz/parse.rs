@@ -1,8 +1,10 @@
 //! Match selection for PLZ blocks.
 use super::{
     ALIGN_LOG, ALIGNED, DELTA, LITERAL_LOG, ORDER1, RECENT, SEQUENCE_LOG, Table, context,
-    distance_code, previous_byte, remember,
+    distance_code, encoder, previous_byte, remember,
 };
+
+use std::cell::Cell;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Sequence {
@@ -12,6 +14,14 @@ pub(super) struct Sequence {
 }
 
 impl Sequence {
+    pub(super) fn literals(len: usize) -> Self {
+        Self {
+            literals: len as u32,
+            matched: 0,
+            distance: 1,
+        }
+    }
+
     // A final literal-only sequence also stores a zero match symbol.
     pub fn match_value(&self) -> usize {
         self.matched.saturating_sub(2) as usize
@@ -21,8 +31,6 @@ impl Sequence {
 const NONE: u32 = u32::MAX;
 const NICE_LEN: usize = 128;
 const SHORT_DISTANCE: usize = 1024;
-use super::{Effort, encoder};
-use std::cell::Cell;
 
 #[derive(Clone, Copy)]
 struct Search {
@@ -30,13 +38,17 @@ struct Search {
     lookahead_cost: i32,
 }
 
-fn search_for(bytes: &[u8]) -> Search {
+pub(super) fn wide_alphabet(bytes: &[u8]) -> bool {
     // Large alphabets make distant, longer matches worth more extra bits.
     let mut seen = [false; 256];
     for &b in bytes.iter().take(4096) {
         seen[b as usize] = true;
     }
-    let wide = seen.iter().filter(|&&present| present).count() > 128;
+    seen.iter().filter(|&&present| present).count() > 128
+}
+
+fn search_for(bytes: &[u8]) -> Search {
+    let wide = wide_alphabet(bytes);
     Search {
         literal_bits: if wide { 8 } else { 6 },
         lookahead_cost: if wide { 4 } else { 5 },
@@ -181,7 +193,9 @@ impl<'a> Finder<'a> {
             bytes,
             start,
             index,
-            depth: Effort::current().depth(),
+            // A short index rarely has long chains. Include history
+            // here because every hit can lead back into the prefix.
+            depth: if bytes.len() <= 64 * 1024 { 128 } else { 64 },
         }
     }
 

@@ -1,69 +1,21 @@
-//! Settings live for the lifetime of the driver's dedicated Rayon pools.
-//! Nested parallel iterators always inherit the same policy.
 use std::{
     cell::Cell,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Effort {
-    Fast,
-    #[default]
-    Balanced,
-    Max,
-}
-
 thread_local! {
-    static POLICY: Cell<Effort> = const { Cell::new(Effort::Balanced) };
     static TRACE: Cell<bool> = const { Cell::new(false) };
 }
 
-impl Effort {
-    pub fn current() -> Self {
-        POLICY.get()
-    }
-
-    pub fn pool(
-        self,
-        jobs: usize,
-        trace: bool,
-    ) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs)
-            .start_handler(move |_| {
-                POLICY.set(self);
-                TRACE.set(trace);
-            })
-            .build()
-    }
-
-    pub(super) fn passes(self) -> usize {
-        match self {
-            Self::Fast => 0,
-            Self::Balanced => 1,
-            Self::Max => 2,
-        }
-    }
-
-    // Bound the total trade across all modes and parses of this block.
-    pub(super) fn candidate_limit(self, smallest: usize) -> usize {
-        let span = smallest.next_multiple_of(8);
-        let extra = match self {
-            Self::Fast => span * 3 / 200,
-            Self::Balanced => span / 80,
-            Self::Max => return smallest,
-        };
-        span + extra / 8 * 8
-    }
-
-    pub(super) fn depth(self) -> usize {
-        match self {
-            Self::Fast => 32,
-            Self::Balanced => 64,
-            Self::Max => 128,
-        }
-    }
+pub(crate) fn pool(
+    jobs: usize,
+    trace: bool,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .start_handler(move |_| TRACE.set(trace))
+        .build()
 }
 
 // Workers accumulate inclusive times. The driver drains the counters at

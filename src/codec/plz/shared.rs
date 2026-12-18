@@ -1,7 +1,6 @@
 //! One Order-1 model for a group of independently addressable blocks.
 use super::{
-    Effort, Finder, INITIAL, LANES, ORDER1, Prices, Rans, Sequence, Stream, contexts, encoder,
-    parse::Index,
+    Finder, INITIAL, LANES, ORDER1, Prices, Rans, Sequence, Stream, contexts, encoder, parse::Index,
 };
 use rayon::prelude::*;
 
@@ -31,6 +30,7 @@ impl Input<'_> {
         let finder = Finder::new(&input, self.prefix.len(), prefix);
         match previous {
             Some((prices, path)) => finder.reparse(prices, path),
+            None if finder.sparse() => vec![Sequence::literals(self.bytes.len())],
             None => finder.parse(),
         }
     }
@@ -68,11 +68,7 @@ impl<'a> Prefix<'a> {
     }
 
     pub fn worthwhile(&self, plain: &Self, cold: &[&[u8]], dict: &[u8]) -> bool {
-        let samples = cold.len().min(if Effort::current() == Effort::Fast {
-            4
-        } else {
-            8
-        });
+        let samples = cold.len().min(8);
         let (before, after) = (0..samples)
             .into_par_iter()
             .map(|i| {
@@ -95,8 +91,9 @@ pub(crate) fn encode(data: &[Input<'_>], history: &Prefix<'_>) -> Group {
             blocks: vec![Vec::new(); data.len()],
         };
     }
-    let passes = Effort::current().passes();
-    for pass in 0..=passes {
+    // Reprice each chunk once from the pooled frequencies, then retrain
+    // the common model on the resulting paths in input order.
+    for pass in 0..=1 {
         let mut all = Stream::default();
         let mut codes = Vec::new();
         let parts: Vec<_> = data
@@ -132,7 +129,7 @@ pub(crate) fn encode(data: &[Input<'_>], history: &Prefix<'_>) -> Group {
         let group = contexts::cluster(&all.contexts, &all.literals, 16);
         let map = std::array::from_fn(|i| group[i] | ll[i] << 4);
         let (tables, models) = all.train_order1(&mut rans, &codes, &map);
-        if pass == passes {
+        if pass == 1 {
             let blocks = parts
                 .into_par_iter()
                 .zip(&paths)
@@ -153,13 +150,13 @@ pub(crate) fn encode(data: &[Input<'_>], history: &Prefix<'_>) -> Group {
         }
         paths = data
             .par_iter()
-            .zip(&paths)
+            .zip(paths)
             .map(|(input, path)| {
-                if path.is_empty() {
-                    return Vec::new();
+                if path.len() <= 1 {
+                    return path;
                 }
-                let prices = Prices::new(&tables, &models, ORDER1, path, map);
-                input.parse(prefix(input), Some((&prices, path)))
+                let prices = Prices::new(&tables, &models, ORDER1, &path, map);
+                input.parse(prefix(input), Some((&prices, &path)))
             })
             .collect();
     }
@@ -189,26 +186,39 @@ pub(crate) fn train(chunks: &[&[u8]], limit: usize) -> Vec<u8> {
             masks[hash(w)] |= 1 << (i % 64);
         }
     }
-    let score = |m: &[u64], src: &[u8]| -> u32 {
+    // Each window's contribution is fixed until covered. Compact the
+    // masks once so rescoring spans needs only a byte lookup per window.
+    let mut weights: Vec<_> = masks
+        .into_iter()
+        .map(|m| m.count_ones().saturating_sub(1) as u8)
+        .collect();
+    let score = |weights: &[u8], src: &[u8]| -> u32 {
         src.windows(WINDOW)
-            .map(|s| m[hash(s)].count_ones().saturating_sub(1))
+            .map(|s| u32::from(weights[hash(s)]))
             .sum()
     };
-    let mut best = std::collections::BinaryHeap::new();
-    for (i, b) in chunks.iter().enumerate() {
-        for (j, s) in b.as_chunks::<STEP>().0.iter().enumerate() {
-            let value = score(&masks, s);
-            if value > 0 && !s.iter().all(|&x| x == s[0]) {
-                best.push((value, i, j * STEP));
-            }
-        }
-    }
+    // Source coordinates break ties independently of worker order.
+    let mut best: std::collections::BinaryHeap<_> = chunks
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(i, b)| {
+            b.as_chunks::<STEP>()
+                .0
+                .iter()
+                .enumerate()
+                .map(move |(j, s)| (i, j * STEP, s))
+        })
+        .filter_map(|(i, j, s)| {
+            let value = score(&weights, s);
+            (value > 0 && !s.iter().all(|&x| x == s[0])).then_some((value, i, j))
+        })
+        .collect();
     // Removing covered windows can only lower the remaining scores.
     // Recompute a stale upper bound when it reaches the top of the heap.
     let mut selected = vec![];
     while let Some((old, i, j)) = best.pop() {
         let s = &chunks[i][j..j + STEP];
-        let value = score(&masks, s);
+        let value = score(&weights, s);
         if value == 0 {
             continue;
         }
@@ -217,7 +227,7 @@ pub(crate) fn train(chunks: &[&[u8]], limit: usize) -> Vec<u8> {
             continue;
         }
         for w in s.windows(WINDOW) {
-            masks[hash(w)] = 0;
+            weights[hash(w)] = 0;
         }
         selected.push((i, j));
         if selected.len() == capacity {

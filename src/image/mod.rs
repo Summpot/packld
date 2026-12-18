@@ -3,6 +3,7 @@ mod elf;
 mod pe;
 
 use crate::{
+    codec::encoder,
     config::{Config, Flavor, LazyCode},
     pack::{Stats, Target},
 };
@@ -109,7 +110,7 @@ pub fn pack_image(
         Ok(b) => b,
         Err(_) => return Ok(None),
     };
-    let pool = config.effort.pool(config.jobs, config.trace)?;
+    let pool = encoder::pool(config.jobs, config.trace)?;
     let try_pack = |config: &Config| {
         if bytes.starts_with(b"MZ") {
             let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;

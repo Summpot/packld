@@ -2,11 +2,7 @@
 //! bytes. The high bit of the stored size marks a filtered compressed block.
 use super::CODE_BLOCK_SIZE;
 use crate::{
-    codec::{
-        self, Block, Filter,
-        encoder::{self, Effort},
-        shared,
-    },
+    codec::{self, Block, Filter, encoder, shared},
     config::{Bcj, LazyCode, Startup},
     pack::Target,
 };
@@ -197,13 +193,12 @@ fn records<'a>(raw: &[&'a [u8]], streams: &[&[u8]], history: &shared::Prefix<'_>
     };
     // A missing shared record (short tails, repeats), or one costing
     // at least seven bits/byte, warrants a full independent trial.
-    let exhaustive = Effort::current() == Effort::Max;
     let mut parts = raw
         .par_iter()
         .zip(&inputs)
         .zip(&model.blocks)
         .map(|((&b, input), encoded)| {
-            let trial = exhaustive || encoded.is_empty() || encoded.len() * 8 >= b.len() * 7;
+            let trial = encoded.is_empty() || encoded.len() * 8 >= b.len() * 7;
             let block = if trial {
                 local(b, input)
             } else {
@@ -313,7 +308,7 @@ pub(super) fn lazy_with_startup(
     } else {
         let bytes = [raw[0], &dictionary].concat();
         let trained = shared::Prefix::new(&bytes, CHUNK);
-        if Effort::current() == Effort::Max {
+        if streams.len() <= 4 {
             let a = records(&raw, &streams, &plain);
             let b = records(&raw, &streams, &trained);
             if b.span() < a.span() {
@@ -542,24 +537,22 @@ mod tests {
             bytes[1..5].copy_from_slice(&(-(i as i32 * 64 + 5)).to_le_bytes());
             bytes[5..7].copy_from_slice(&(i as u16 % 113).to_le_bytes());
         }
-        for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
-            let run = |jobs| {
-                effort.pool(jobs, false).unwrap().install(|| {
-                    let eager = compress(&input, Target::WindowsX64, Bcj::Auto, 8);
-                    let lazy = lazy(
-                        &input,
-                        Target::WindowsX64,
-                        Bcj::Auto,
-                        LazyCode::On,
-                        CODE_BLOCK_SIZE,
-                    )
-                    .unwrap();
-                    assert_eq!(lazy.lazy.entry, 8);
-                    (eager.bytes, lazy.bytes)
-                })
-            };
-            assert_eq!(run(1), run(8), "{effort:?}");
-        }
+        let run = |jobs| {
+            encoder::pool(jobs, false).unwrap().install(|| {
+                let eager = compress(&input, Target::WindowsX64, Bcj::Auto, 8);
+                let lazy = lazy(
+                    &input,
+                    Target::WindowsX64,
+                    Bcj::Auto,
+                    LazyCode::On,
+                    CODE_BLOCK_SIZE,
+                )
+                .unwrap();
+                assert_eq!(lazy.lazy.entry, 8);
+                (eager.bytes, lazy.bytes)
+            })
+        };
+        assert_eq!(run(1), run(8));
     }
 
     #[test]

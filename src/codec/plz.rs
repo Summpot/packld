@@ -5,7 +5,6 @@
 mod contexts;
 #[path = "plz/encoder.rs"]
 pub(crate) mod encoder;
-use encoder::Effort;
 #[path = "plz/parse.rs"]
 mod parse;
 #[path = "plz/phrases.rs"]
@@ -470,7 +469,6 @@ impl Stream {
             });
         }
 
-        let effort = Effort::current();
         // Each match, even a two-byte one, runs the sequence loop. Phrases
         // save entropy symbols but still have to expand all their matches.
         let sequence_work = 6 * sequences.len() + 2 * symbols + self.align.len();
@@ -506,15 +504,6 @@ impl Stream {
         let mut smallest = baseline;
         let mut map = [0; 256];
         if n >= 1024 && dict.is_empty() {
-            let learn_runs = || {
-                let runs: Vec<_> = sequences.iter().map(|s| s[0]).collect();
-                contexts::cluster(&self.first, &runs, 4)
-            };
-            let ll = if effort == Effort::Max {
-                learn_runs()
-            } else {
-                [0; 256]
-            };
             // Both maps index the actual predecessor, including the last
             // byte of a match. Compare high bits with learned groups using
             // the complete header and refill stream of each candidate.
@@ -550,28 +539,18 @@ impl Stream {
             // Give learned rows 3% headroom to recover a small deficit.
             let combine =
                 |group: [u8; 256], ll: [u8; 256]| std::array::from_fn(|p| group[p] | (ll[p] << 4));
-            let (size, _) = compare(combine(high_bits, ll), false);
-            if effort == Effort::Max
-                || (effort == Effort::Balanced && size <= baseline + baseline / 32)
-            {
-                let ll = if effort == Effort::Max {
-                    ll
-                } else {
-                    learn_runs()
-                };
+            let (size, _) = compare(high_bits, false);
+            if size <= baseline + baseline / 32 {
+                let runs: Vec<_> = sequences.iter().map(|s| s[0]).collect();
+                let ll = contexts::cluster(&self.first, &runs, 4);
                 let learned = combine(
                     contexts::cluster(&self.contexts, &self.literals, 1 << ORDER_BITS),
                     ll,
                 );
                 let (size, escapes) = compare(learned, false);
-                // On code, staging can cost 4–6%. Try a denser primary
-                // table on the final pass when escapes are frequent.
-                if effort == Effort::Balanced
-                    && !estimate
-                    && n >= 32768
-                    && size < baseline
-                    && escapes * 32 >= n
-                {
+                // A denser primary table can remove dependent lookups
+                // when staging would sacrifice too much space.
+                if n >= 32768 && size < baseline && escapes * 32 >= n {
                     compare(learned, true);
                 }
             }
@@ -651,7 +630,9 @@ impl Candidates {
         // A later parse can lower the size floor. Keep smaller alternatives
         // and apply one budget to the whole block, never to successive pairs.
         let smallest = self.0.iter().map(|c| c.bytes.len()).fold(size, usize::min);
-        let limit = Effort::current().candidate_limit(smallest);
+        let span = smallest.next_multiple_of(8);
+        // Allow at most 0.5% extra, in whole alignment units.
+        let limit = span + (span / 200 / 8) * 8;
         // Require a meaningful gain even inside the budget. One extra
         // aligned byte should pay for more than an escape.
         let score = work + 8 * size.next_multiple_of(8);
@@ -688,6 +669,20 @@ pub(super) fn direct(encoded: &[u8]) -> bool {
         || (matches!(encoded[0], DIRECT | POSITION | PREVIOUS | ORDER1) && encoded[8] == 0)
 }
 
+// Compare actual stored costs before applying the decode preference.
+// Short scans are cheap. A large asset can occupy the last busy worker
+// long after the other blocks finish, so require a larger saving there.
+fn refine(len: usize, before: usize, after: usize) -> bool {
+    let gain = before - after;
+    if len <= 64 * 1024 {
+        gain * 100 >= before
+    } else if len > 512 * 1024 {
+        gain * 16 >= before
+    } else {
+        gain * 28 >= before
+    }
+}
+
 // The finder can match the prefix, but neither parse emits it. Every
 // independent chunk starts with the same recent-distance state.
 pub(super) fn compress_with_history(input: &[u8], limit: usize, history: &[u8]) -> Vec<u8> {
@@ -722,30 +717,27 @@ pub(super) fn compress_indexed(
         &joined
     };
     let finder = Finder::new(bytes, history.len(), prefix.and_then(|p| p.get(history)));
-    let passes = Effort::current().passes();
-    let literals = || {
-        vec![Sequence {
-            literals: input.len() as u32,
-            matched: 0,
-            distance: 1,
-        }]
-    };
+    let literals = [Sequence::literals(input.len())];
     let mut candidates = Candidates::default();
     if finder.sparse() {
-        stream().encode(bytes, &literals(), false, &mut candidates);
+        stream().encode(bytes, &literals, false, &mut candidates);
         return candidates.select();
     }
     let initial = finder.parse();
     let runs = initial.len();
-    let prices = stream().encode(bytes, &initial, passes > 0, &mut candidates);
+    let mut prices = stream().encode(bytes, &initial, runs > 1, &mut candidates);
     let initial_size = candidates.smallest();
     if runs <= 1 || (runs * 8 >= input.len() && initial_size * 32 <= input.len()) {
         return candidates.select();
     }
     // A literal-only alternative avoids matches that cost more than the
-    // information they replace, particularly for small alphabets.
-    if initial_size * 4 >= input.len() && runs * 64 >= input.len() {
-        stream().encode(bytes, &literals(), false, &mut candidates);
+    // information they replace. With a wide alphabet, skip this trial
+    // when matches have already saved more than half the block.
+    if initial_size * 4 >= input.len()
+        && runs * 64 >= input.len()
+        && (initial_size * 2 >= input.len() || !parse::wide_alphabet(input))
+    {
+        stream().encode(bytes, &literals, false, &mut candidates);
         if candidates.smallest() * 16 < initial_size * 15 {
             return candidates.select();
         }
@@ -756,20 +748,18 @@ pub(super) fn compress_indexed(
     }
     // Freeze the model during each backwards pass. Reprice from the
     // actual serialized parse, including the new recent-distance history.
-    let Some(mut prices) = prices else {
-        return candidates.select();
-    };
     let mut previous = initial;
-    for pass in 0..passes {
-        let parsed = finder.reparse(&prices, &previous);
+    for pass in 1..=2 {
+        let Some(model) = prices else { break };
+        let parsed = finder.reparse(&model, &previous);
         if parsed == previous {
             break;
         }
-        let updated = stream().encode(bytes, &parsed, pass + 1 < passes, &mut candidates);
-        if let Some(next) = updated {
-            prices = next;
-            previous = parsed;
+        prices = stream().encode(bytes, &parsed, pass == 1, &mut candidates);
+        if pass == 1 && !refine(input.len(), size, candidates.smallest()) {
+            break;
         }
+        previous = parsed;
     }
     candidates.select()
 }
@@ -790,19 +780,26 @@ pub(super) fn decompress(input: &[u8], size: usize) -> Vec<u8> {
 
 #[cfg(test)]
 #[test]
+fn plz_reparse_stops_at_convergence() {
+    for (len, minimum_gain) in [(32768, 28), (262144, 100), (1048576, 175)] {
+        assert!(!refine(len, 2800, 2800));
+        assert!(!refine(len, 2800, 2801 - minimum_gain));
+        assert!(refine(len, 2800, 2800 - minimum_gain));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn plz_decode_budget_tracks_the_smallest_parse() {
-    // 8000 bytes leaves 100 bytes in Balanced, or 96 after alignment.
     // The fastest stream fits against the middle parse only.
-    for sizes in [[8097, 8096, 8000], [8000, 8096, 8097]] {
+    for sizes in [[8041, 8040, 7999], [7999, 8040, 8041]] {
         let mut candidates = Candidates::default();
         for size in sizes {
             let work = (8100 - size) * 100;
             candidates.add(size, work, || vec![0; size]);
         }
-        assert_eq!(candidates.select().len(), 8096);
+        assert_eq!(candidates.select().len(), 8040);
     }
-    assert_eq!(Effort::Max.candidate_limit(7999), 7999);
-    assert_eq!(Effort::Fast.candidate_limit(7999), 8120);
 }
 
 #[cfg(test)]

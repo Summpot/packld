@@ -120,7 +120,6 @@ fn cxx(root: &Path, output: &Path) -> Command {
 fn plz_rejects_unsupported_algorithms_and_debug_formats() {
     let dir = tempfile::tempdir().unwrap();
     for (key, value, expected) in [
-        ("PACKLD_EFFORT", "slow", "expects fast, balanced or max"),
         ("PACKLD_ALGORITHM", "zstd", "expects plz"),
         ("PACKLD_ALGORITHM", "misa77", "expects plz"),
         ("PACKLD_DEBUG", "zstd", "expects auto, zlib or off"),

@@ -8,14 +8,13 @@ fn compress(input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn plz_budgets_staged_literals_across_efforts_and_workers() {
-    use plz::encoder::Effort;
+fn plz_selects_staged_and_order1_literals_across_workers() {
     use rayon::prelude::*;
 
     // Vary how often the next byte stays in the same group of 16.
-    // The weak dependency barely repays the Order-1 header. The strong
-    // one saves enough bytes to keep inline literals at every effort.
-    let inputs = [102, 156].map(|strength| {
+    // A weak dependency favors staged literals. A strong one pays for
+    // the Order-1 header and its extra decode work.
+    let inputs = [96, 156].map(|strength| {
         let mut seed = 1u32;
         let mut prev = 0;
         (0..16384)
@@ -33,37 +32,28 @@ fn plz_budgets_staged_literals_across_efforts_and_workers() {
             .collect::<Vec<_>>()
     });
     let mut batch = Vec::new();
-    let mut spans = Vec::new();
-    for effort in [Effort::Max, Effort::Balanced, Effort::Fast] {
-        let encode = |jobs| {
-            effort
-                .pool(jobs, false)
-                .unwrap()
-                .install(|| inputs.par_iter().map(|v| compress(v)).collect::<Vec<_>>())
-        };
-        let blocks = encode(1);
-        assert_eq!(blocks, encode(8));
-        assert_eq!(
-            blocks[0][0],
-            if effort == Effort::Max { 0x55 } else { 0x50 }
-        );
-        assert_eq!(blocks[1][0], 0x55);
-        spans.push(blocks[0].len().next_multiple_of(8));
-        for (raw, packed) in inputs.iter().zip(blocks) {
-            assert_eq!(plz::decompress(&packed, raw.len()), *raw);
-            case(&mut batch, raw, &packed, true);
-        }
+    let encode = |jobs| {
+        plz::encoder::pool(jobs, false)
+            .unwrap()
+            .install(|| inputs.par_iter().map(|v| compress(v)).collect::<Vec<_>>())
+    };
+    let blocks = encode(1);
+    assert_eq!(blocks, encode(8));
+    assert_eq!(blocks[0][0], 0x50);
+    assert_eq!(blocks[1][0], 0x55);
+    for (raw, packed) in inputs.iter().zip(blocks) {
+        assert!(packed.len() < raw.len() && plz::direct(&packed));
+        assert_eq!(plz::decompress(&packed, raw.len()), *raw);
+        case(&mut batch, raw, &packed, true);
     }
-    assert!(spans[0] < spans[1] && spans[1] <= spans[0] + spans[0] / 80);
-    assert!(spans[0] < spans[2] && spans[2] <= spans[0] + spans[0] * 3 / 200);
     check(false, batch.clone());
     check(true, batch);
 }
 
 #[test]
-fn all_efforts_round_trip_local_and_shared_history_in_rust_and_c() {
+fn plz_round_trip_local_and_shared_history_in_rust_and_c() {
     use plz::{
-        encoder::{self, Effort},
+        encoder,
         shared::{self, Input, Prefix},
     };
     let mut seed = 0x5501u32;
@@ -97,42 +87,40 @@ fn all_efforts_round_trip_local_and_shared_history_in_rust_and_c() {
     ];
     let mut local = Vec::new();
     let mut shared_cases = Vec::new();
-    for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
-        effort.pool(2, true).unwrap().install(|| {
-            let raw = cold.repeat(2);
-            let packed = compress(&raw);
-            assert!(packed.len() < raw.len());
-            assert_eq!(plz::decompress(&packed, raw.len()), raw);
-            case(&mut local, &raw, &packed, true);
-            let indexed = Prefix::new(&history, cold.len());
-            let plain = Prefix::new(&entry, cold.len());
-            assert!(indexed.worthwhile(&plain, &[&cold, &tail], &dict));
-            let g = shared::encode(&inputs, &indexed);
-            assert!(!g.header.is_empty());
-            for (input, block) in inputs.iter().zip(&g.blocks).rev() {
-                let mut full = block.clone();
-                full.splice(12..12, g.header.iter().copied());
-                let decoded =
-                    plz::reference::decode_with_history(&full, input.bytes.len(), input.prefix)
-                        .unwrap();
-                assert_eq!(decoded, input.bytes);
-                for len in [
-                    input.bytes.len(),
-                    block.len(),
-                    g.header.len(),
-                    input.prefix.len(),
-                ] {
-                    shared_cases.extend((len as u32).to_le_bytes());
-                }
-                shared_cases.extend(&g.header);
-                shared_cases.extend(block);
-                shared_cases.extend(input.prefix);
-                shared_cases.extend(input.bytes);
+    encoder::pool(2, true).unwrap().install(|| {
+        let raw = cold.repeat(2);
+        let packed = compress(&raw);
+        assert!(packed.len() < raw.len());
+        assert_eq!(plz::decompress(&packed, raw.len()), raw);
+        case(&mut local, &raw, &packed, true);
+        let indexed = Prefix::new(&history, cold.len());
+        let plain = Prefix::new(&entry, cold.len());
+        assert!(indexed.worthwhile(&plain, &[&cold, &tail], &dict));
+        let g = shared::encode(&inputs, &indexed);
+        assert!(!g.header.is_empty());
+        for (input, block) in inputs.iter().zip(&g.blocks).rev() {
+            let mut full = block.clone();
+            full.splice(12..12, g.header.iter().copied());
+            let decoded =
+                plz::reference::decode_with_history(&full, input.bytes.len(), input.prefix)
+                    .unwrap();
+            assert_eq!(decoded, input.bytes);
+            for len in [
+                input.bytes.len(),
+                block.len(),
+                g.header.len(),
+                input.prefix.len(),
+            ] {
+                shared_cases.extend((len as u32).to_le_bytes());
             }
-        });
-        let stats = encoder::timings();
-        assert!(stats.contains("shared_plan_ms=") && !stats.contains("finder_ms=0.000"));
-    }
+            shared_cases.extend(&g.header);
+            shared_cases.extend(block);
+            shared_cases.extend(input.prefix);
+            shared_cases.extend(input.bytes);
+        }
+    });
+    let stats = encoder::timings();
+    assert!(stats.contains("shared_plan_ms=") && !stats.contains("finder_ms=0.000"));
     check(false, local);
     super::decode::check_shared(shared_cases);
 }

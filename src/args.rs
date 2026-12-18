@@ -714,7 +714,6 @@ mod tests {
             startup: Default::default(),
             data: Data::Auto,
             debug: DebugFormat::Auto,
-            effort: Default::default(),
             jobs: 1,
             decode_jobs: 1,
             code_prefix: 0,

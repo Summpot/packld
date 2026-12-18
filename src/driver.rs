@@ -454,7 +454,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     let mut pdb = None;
     if !config.disabled && !plan.query {
         if !plan.inputs.is_empty() {
-            let pool = config.effort.pool(config.jobs, config.trace)?;
+            let pool = encoder::pool(config.jobs, config.trace)?;
             let prepared = pool.install(|| {
                 plan.inputs
                     .par_iter()

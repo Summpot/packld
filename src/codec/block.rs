@@ -1,11 +1,7 @@
 //! Shared 8-byte block header and size comparison for data and code.
 //! Bit 31 of the stored length selects the stream's inverse transform.
 //! Literal blocks are always unfiltered.
-use super::{
-    encoder::{self, Effort},
-    plz,
-    shared::Prefix,
-};
+use super::{encoder, plz, shared::Prefix};
 use std::borrow::Cow;
 
 const FILTERED: u32 = 1 << 31;
@@ -81,11 +77,7 @@ impl<'a> Block<'a> {
 
 pub(super) fn encode_data(input: &[u8], shuffle: bool) -> Block<'_> {
     let mut local = Block::local(input, &[], None);
-    if shuffle
-        && input.len() >= 4096
-        && local.span() > 16
-        && (Effort::current() == Effort::Max || correlated(input))
-    {
+    if shuffle && input.len() >= 4096 && local.span() > 16 && correlated(input) {
         let _timer = encoder::SHUFFLE_TRIAL.time();
         let mut buf = input.to_vec();
         delta_shuffle(&mut buf);
@@ -123,18 +115,6 @@ pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
     let Some(transform) = filter else {
         return Block::local(input, &[], None);
     };
-    if Effort::current() == Effort::Max {
-        let mut block = Block::local(input, &[], None);
-        if block.span() > 16 {
-            let _timer = encoder::BCJ_TRIAL.time();
-            let mut buf = input.to_vec();
-            if transform(&mut buf) {
-                block.try_filtered(&buf, &[], None);
-            }
-        }
-        return block;
-    }
-
     let timer = encoder::BCJ_TRIAL.time();
     let mut buf = input.to_vec();
     if !transform(&mut buf) {
