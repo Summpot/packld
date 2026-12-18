@@ -2,6 +2,7 @@
 use super::log_cost;
 
 pub(super) fn cluster(contexts: &[u8], symbols: &[u8], size: usize) -> [u8; 256] {
+    let _timer = super::encoder::CLUSTER.time();
     let mut rows = vec![[0u32; 256]; 256];
     let mut total = [0u32; 256];
     let mut used: Vec<Vec<usize>> = vec![Vec::new(); 256];

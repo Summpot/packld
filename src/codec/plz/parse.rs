@@ -21,7 +21,8 @@ impl Sequence {
 const NONE: u32 = u32::MAX;
 const NICE_LEN: usize = 128;
 const SHORT_DISTANCE: usize = 1024;
-const SEARCH_DEPTH: usize = 128;
+use super::{Effort, encoder};
+use std::cell::Cell;
 
 #[derive(Clone, Copy)]
 struct Search {
@@ -66,50 +67,121 @@ fn common(bytes: &[u8], a: usize, b: usize) -> usize {
     n
 }
 
-pub(super) struct Finder<'a> {
-    bytes: &'a [u8],
-    start: usize,
+// No nested parallel work runs while a finder is active. Taking ownership
+// also lets a reentrant call start with fresh scratch instead of aliasing.
+thread_local! {
+    static INDEX: Cell<Index> = Cell::default();
+    static DP: Cell<Workspace> = Cell::default();
+}
+
+#[derive(Default)]
+pub(super) struct Index {
+    bits: u32,
+    heads: Vec<u32>,
+    triples: Vec<u32>,
+    pair_head: Vec<u32>,
     prev: Vec<u32>,
     short: Vec<u32>,
     pairs: Vec<u32>,
 }
 
-impl<'a> Finder<'a> {
-    pub(super) fn new(bytes: &'a [u8], start: usize) -> Self {
-        let bits = bytes.len().next_power_of_two().ilog2().min(17);
-        let mut heads = vec![NONE; 1 << bits];
-        let mut pair_head = vec![NONE; 65536];
-        let pairs = bytes
-            .windows(2)
-            .enumerate()
-            .map(|(i, b)| {
-                let key = u16::from_le_bytes([b[0], b[1]]) as usize;
-                std::mem::replace(&mut pair_head[key], i as u32)
-            })
-            .collect();
-        let mut triples = vec![NONE; 1 << bits.min(15)];
-        let mut prev = Vec::with_capacity(bytes.len());
-        let mut short = Vec::with_capacity(bytes.len());
-        let hash = |x: u32, width| (x.wrapping_mul(0x9e37_79b1) >> (32 - width)) as usize;
-        for (i, word) in bytes.windows(4).enumerate() {
+fn reset<T: Clone>(v: &mut Vec<T>, n: usize, value: T) {
+    v.clear();
+    v.resize(n, value);
+}
+
+impl Index {
+    fn width(len: usize) -> u32 {
+        len.next_power_of_two().ilog2().min(17)
+    }
+
+    pub(super) fn prefix(bytes: &[u8], chunk: usize) -> Self {
+        let _timer = encoder::FINDER.time();
+        let mut index = Self::default();
+        index.init(Self::width(bytes.len() + chunk), None);
+        index.extend(bytes);
+        index
+    }
+
+    fn init(&mut self, bits: u32, prefix: Option<&Index>) {
+        self.bits = bits;
+        // A short last chunk can use a different hash width. In that
+        // case rebuild it with the original width to preserve collisions.
+        if let Some(p) = prefix.filter(|p| p.bits == bits) {
+            self.heads.clone_from(&p.heads);
+            self.triples.clone_from(&p.triples);
+            self.pair_head.clone_from(&p.pair_head);
+            self.prev.clone_from(&p.prev);
+            self.short.clone_from(&p.short);
+            self.pairs.clone_from(&p.pairs);
+        } else {
+            reset(&mut self.heads, 1 << bits, NONE);
+            reset(&mut self.triples, 1 << bits.min(15), NONE);
+            reset(&mut self.pair_head, 65536, NONE);
+            self.prev.clear();
+            self.short.clear();
+            self.pairs.clear();
+        }
+    }
+
+    // Only index complete windows. The suffix supplies the bytes for
+    // windows that straddle the prefix boundary.
+    fn extend(&mut self, bytes: &[u8]) {
+        let bits = self.bits;
+        self.pairs.reserve(bytes.len() - self.pairs.len());
+        for (i, b) in bytes.windows(2).enumerate().skip(self.pairs.len()) {
+            let key = u16::from_le_bytes([b[0], b[1]]) as usize;
+            self.pairs
+                .push(std::mem::replace(&mut self.pair_head[key], i as u32));
+        }
+        self.prev.reserve(bytes.len() - self.prev.len());
+        self.short.reserve(bytes.len() - self.short.len());
+        for (i, word) in bytes.windows(4).enumerate().skip(self.prev.len()) {
             let value = u32::from_le_bytes(word.try_into().unwrap());
             let four = hash(value, bits);
             let three = hash(value & 0xff_ffff, bits.min(15));
-            prev.push(std::mem::replace(&mut heads[four], i as u32));
-            short.push(std::mem::replace(&mut triples[three], i as u32));
+            self.prev
+                .push(std::mem::replace(&mut self.heads[four], i as u32));
+            self.short
+                .push(std::mem::replace(&mut self.triples[three], i as u32));
         }
-        // A three-byte match may end exactly at the block boundary,
-        // where there is no four-byte prefix for the main chain.
+    }
+}
+
+fn hash(x: u32, width: u32) -> usize {
+    (x.wrapping_mul(0x9e37_79b1) >> (32 - width)) as usize
+}
+
+pub(super) struct Finder<'a> {
+    bytes: &'a [u8],
+    start: usize,
+    index: Index,
+    depth: usize,
+}
+
+impl Drop for Finder<'_> {
+    fn drop(&mut self) {
+        INDEX.set(std::mem::take(&mut self.index));
+    }
+}
+
+impl<'a> Finder<'a> {
+    pub(super) fn new(bytes: &'a [u8], start: usize, prefix: Option<&Index>) -> Self {
+        let _timer = encoder::FINDER.time();
+        let mut index = INDEX.take();
+        let bits = Index::width(bytes.len());
+        index.init(bits, prefix);
+        index.extend(bytes);
+        // A three-byte match may end exactly at the block boundary.
         let tail = &bytes[bytes.len() - 3..];
         let value = u32::from_le_bytes([tail[0], tail[1], tail[2], 0]);
-        short.push(triples[hash(value, bits.min(15))]);
-        prev.push(NONE);
+        index.short.push(index.triples[hash(value, bits.min(15))]);
+        index.prev.push(NONE);
         Self {
             bytes,
             start,
-            prev,
-            short,
-            pairs,
+            index,
+            depth: Effort::current().depth(),
         }
     }
 
@@ -122,8 +194,8 @@ impl<'a> Finder<'a> {
             return false;
         }
         let mut hits = 0;
-        for i in (self.start..self.prev.len() - 1).step_by(8) {
-            let j = self.prev[i] as usize;
+        for i in (self.start..self.index.prev.len() - 1).step_by(8) {
+            let j = self.index.prev[i] as usize;
             if j < i && self.bytes[i..i + 4] == self.bytes[j..j + 4] {
                 hits += 1;
                 if hits >= threshold {
@@ -145,7 +217,7 @@ impl<'a> Finder<'a> {
         next: Match,
         mut offer: impl FnMut(usize, usize, i32),
     ) {
-        if pos >= self.pairs.len() {
+        if pos >= self.index.pairs.len() {
             return;
         }
         let mut longest = 0;
@@ -173,17 +245,17 @@ impl<'a> Finder<'a> {
                 return;
             }
         }
-        let pair = self.pairs[pos];
+        let pair = self.index.pairs[pos];
         if pair != NONE && pos - pair as usize <= SHORT_DISTANCE && longest < 2 {
             let distance = pos - pair as usize;
             if consider(pair as usize, distance.ilog2() as i32 + 4, &mut longest) {
                 return;
             }
         }
-        if pos >= self.prev.len() || pos + longest == self.bytes.len() {
+        if pos >= self.index.prev.len() || pos + longest == self.bytes.len() {
             return;
         }
-        let short = self.short[pos];
+        let short = self.index.short[pos];
         if short != NONE
             && consider(
                 short as usize,
@@ -193,7 +265,7 @@ impl<'a> Finder<'a> {
         {
             return;
         }
-        let mut at = self.prev[pos];
+        let mut at = self.index.prev[pos];
         let mut last = pos;
         for _ in 0..depth {
             if at == NONE {
@@ -203,7 +275,7 @@ impl<'a> Finder<'a> {
             if at != short && consider(last, (pos - last).ilog2() as i32 + 4, &mut longest) {
                 return;
             }
-            at = self.prev[last];
+            at = self.index.prev[last];
         }
 
         // A longer match must also agree on the four bytes ending just
@@ -213,8 +285,8 @@ impl<'a> Finder<'a> {
             return;
         }
         let shift = longest - 3;
-        at = self.prev[pos + shift];
-        for _ in 0..SEARCH_DEPTH {
+        at = self.index.prev[pos + shift];
+        for _ in 0..self.depth {
             if at == NONE || (at as usize) < shift {
                 break;
             }
@@ -228,7 +300,7 @@ impl<'a> Finder<'a> {
             {
                 break;
             }
-            at = self.prev[at as usize];
+            at = self.index.prev[at as usize];
         }
     }
 
@@ -248,6 +320,7 @@ impl<'a> Finder<'a> {
     }
 
     pub(super) fn parse(&self) -> Vec<Sequence> {
+        let _timer = encoder::INITIAL_PARSE.time();
         let search = search_for(&self.bytes[self.start..]);
         let mut parsed = Vec::new();
         let mut recent = RECENT;
@@ -374,17 +447,33 @@ impl Prices {
 // partial groups are scanned at either end of a long length interval.
 const INF: u64 = u64::MAX;
 const GROUP: usize = 8;
+#[derive(Default)]
+struct Workspace {
+    suffix: Minima,
+    matches: Minima,
+    prefix: Vec<u32>,
+    literals: Vec<u8>,
+    hit: Vec<[(u32, u32); 2]>,
+    choice: Vec<u32>,
+}
+
+#[derive(Default)]
 struct Minima {
     points: Vec<u64>,
     levels: Vec<Vec<u64>>,
 }
 
 impl Minima {
-    fn new(n: usize) -> Self {
+    fn reset(&mut self, n: usize) {
         let groups = (n + 1) / GROUP;
-        Self {
-            points: vec![INF; n + 1],
-            levels: (0..=groups.ilog2()).map(|_| vec![INF; groups]).collect(),
+        reset(&mut self.points, n + 1, INF);
+        let count = groups.ilog2() as usize + 1;
+        while self.levels.len() < count {
+            self.levels.push(Vec::new());
+        }
+        // insert stops at the last level that fits the current group count.
+        for level in &mut self.levels[..count] {
+            reset(level, groups, INF);
         }
     }
 
@@ -427,10 +516,20 @@ impl Finder<'_> {
     // Recent offsets and context prices are frozen from the preceding
     // pass. The chosen path is always recoded with its true history.
     pub(super) fn reparse(&self, prices: &Prices, parsed: &[Sequence]) -> Vec<Sequence> {
+        let _timer = encoder::REPARSE.time();
         let n = self.bytes.len();
-        let mut prefix = Vec::with_capacity(n + 1);
-        prefix.resize(self.start + 1, 0u32);
-        let mut literals = Vec::new();
+        let mut scratch = DP.take();
+        let Workspace {
+            prefix,
+            literals,
+            suffix,
+            matches,
+            hit,
+            choice,
+        } = &mut scratch;
+        reset(prefix, self.start + 1, 0);
+        prefix.reserve(n - self.start);
+        literals.clear();
         for (s, recent) in parsed.iter().zip(&prices.history) {
             let start = prefix.len() - 1;
             for i in start..start + (s.literals + s.matched) as usize {
@@ -443,7 +542,7 @@ impl Finder<'_> {
                 let model = if prices.mode == ORDER1 {
                     (prices.map[previous_byte(self.bytes, i) as usize] & 15) as usize
                 } else {
-                    context(prices.mode, literals.len(), &literals)
+                    context(prices.mode, literals.len(), literals)
                 };
                 prefix.push(prefix[i] + prices.literal[model][symbol as usize]);
                 if i - start < s.literals as usize {
@@ -451,13 +550,13 @@ impl Finder<'_> {
                 }
             }
         }
-        let mut suffix = Minima::new(n);
-        let mut matches = Minima::new(n);
+        suffix.reset(n);
+        matches.reset(n);
         // The distance row changes for a zero-length literal run. The
         // interval minima hold the positive-run price and D[i] checks
         // the zero-run alternative separately.
-        let mut hit = vec![[(0u32, 0u32); 2]; n + 1];
-        let mut choice = vec![0u32; n];
+        reset(hit, n + 1, [(0, 0); 2]);
+        reset(choice, n, 0);
         let mut ml = [0; 64];
         for (i, cost) in ml.iter_mut().enumerate() {
             *cost = prices.ml[i];
@@ -483,7 +582,7 @@ impl Finder<'_> {
                 i -= 1;
                 let mut score = [u32::MAX; 2];
                 let mut longest = Match::default();
-                self.matches(i, recent, SEARCH_DEPTH, next, |len, distance, _| {
+                self.matches(i, recent, self.depth, next, |len, distance, _| {
                     let (code, width) = distance_code(recent, distance);
                     let base = BIT * width
                         + if code >= ALIGNED {
@@ -575,6 +674,7 @@ impl Finder<'_> {
             });
             i = j + matched as usize;
         }
+        DP.set(scratch);
         result
     }
 }
@@ -584,10 +684,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefix_and_reused_scratch_match_a_fresh_index() {
+        let mut bytes: Vec<_> = (0..16384).map(|i| (i * 17 + i / 23) as u8).collect();
+        let start = 4000;
+        // Repeated windows straddle the join. Vary suffix length across
+        // power-of-two boundaries, then grow again on the same worker.
+        bytes.copy_within(start - 3..start + 8, start + 53);
+        let prefix = Index::prefix(&bytes[..start], 4096);
+        for size in [4096, 10000, 32, 3973, 4096] {
+            let input = &bytes[..start + size];
+            let indexed = Finder::new(input, start, Some(&prefix));
+            let fresh = Finder::new(input, start, None);
+            assert_eq!(indexed.index.prev, fresh.index.prev);
+            assert_eq!(indexed.index.short, fresh.index.short);
+            assert_eq!(indexed.index.pairs, fresh.index.pairs);
+        }
+    }
+
+    #[test]
     fn plz_two_byte_match_must_beat_the_inline_literal_price() {
         let mut raw: Vec<u8> = (0..32).collect();
         raw.extend([0, 1]);
-        let finder = Finder::new(&raw, 0);
+        let finder = Finder::new(&raw, 0, None);
         let seed = [Sequence {
             literals: 34,
             matched: 0,
@@ -617,7 +735,7 @@ mod tests {
     #[test]
     fn plz_matches_the_last_three_bytes() {
         let data = b"abc0123456789defghijklmnopqrstuvwxyzabc";
-        let finder = Finder::new(data, 0);
+        let finder = Finder::new(data, 0, None);
         let pos = data.len() - 3;
         let hit = finder.best(pos, RECENT, search_for(data));
         assert_eq!((hit.len, hit.distance), (3, pos));
@@ -626,7 +744,8 @@ mod tests {
     #[test]
     fn plz_suffix_minima_include_partial_groups_and_long_intervals() {
         let n = 513;
-        let mut minima = Minima::new(n);
+        let mut minima = Minima::default();
+        minima.reset(n);
         for start in (0..=n).rev() {
             let cost = ((start * 137 + start * start) % 89) as u32;
             minima.insert(start, cost);

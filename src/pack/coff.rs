@@ -9,6 +9,7 @@ use object::{
     pod,
     read::coff::{CoffFile, CoffHeader, ImageSymbol as _},
 };
+use rayon::prelude::*;
 use std::{collections::BTreeMap, ops::Range};
 
 const ANON_SIGNATURE: &[u8] = &[0, 0, 0xff, 0xff];
@@ -180,6 +181,79 @@ pub fn transform(bytes: &[u8], target: Target, policy: &Policy) -> Result<Option
     }
 }
 
+struct Section<'a> {
+    index: usize,
+    symbol: u32,
+    aux: Option<usize>,
+    raw: &'a [u8],
+    readonly: bool,
+    sorted: Vec<(usize, Field, &'a ImageRelocation)>,
+}
+
+struct SectionRecord {
+    bytes: Vec<u8>,
+    positions: Vec<usize>,
+    shuffle_saved: usize,
+}
+
+impl Section<'_> {
+    fn compress(&self, target: Target, policy: &Policy) -> Result<Option<SectionRecord>> {
+        let mut shuffle_saved = 0;
+        let raw = self.raw;
+        let readonly = self.readonly;
+        let sorted = &self.sorted;
+        let minimum = policy.section_min(target, readonly);
+        let saving = codec::DECODER_COST;
+        // Sparse pointers can stay as literals. Small or numerous gaps are
+        // cheaper as one stream with a separate array of native fields.
+        let tables = if sorted.iter().all(|r| r.1 == Field::Address) {
+            let mut offsets: Vec<_> = sorted.iter().map(|r| r.0).collect();
+            table_ranges(raw.len(), &mut offsets, minimum)
+        } else {
+            None
+        };
+        let mut positions = Vec::with_capacity(sorted.len());
+        let record = if let Some(tables) = tables {
+            let Some(record) = codec::record_with_literals(
+                raw,
+                readonly,
+                &tables,
+                saving,
+                policy.shuffle && sorted.is_empty(),
+            )?
+            else {
+                return Ok(None);
+            };
+            for &(offset, _, _) in sorted {
+                positions.push(record.literal_offset(offset)?);
+            }
+            shuffle_saved = record.shuffle_saved;
+            record.bytes
+        } else {
+            let fields: Vec<_> = sorted.iter().map(|r| (r.0, r.1)).collect();
+            let Some(mut record) = codec::relocated_record(
+                raw,
+                readonly,
+                &fields,
+                minimum,
+                saving,
+                SlotStorage::Coff,
+            )?
+            else {
+                return Ok(None);
+            };
+            positions.extend((0..sorted.len()).map(|n| record.slot_position + n * 8));
+            record.bytes.extend_from_slice(&record.slots);
+            record.bytes
+        };
+        Ok(Some(SectionRecord {
+            bytes: record,
+            positions,
+            shuffle_saved,
+        }))
+    }
+}
+
 fn rewrite<H: EditableHeader>(
     bytes: &[u8],
     target: Target,
@@ -249,11 +323,12 @@ fn rewrite<H: EditableHeader>(
     let mut records = Vec::new();
     let mut relocs = Vec::new();
     let mut aux_edits = Vec::new();
+    let mut candidates = Vec::new();
     for (i, anchor) in selected {
         let Some(symbol) = anchor.symbol else {
             continue;
         };
-        let sh = &mut headers[i];
+        let sh = &headers[i];
         let flags = sh.characteristics.get(LE);
         let comdat = flags & IMAGE_SCN_LNK_COMDAT;
         if comdat != 0 && anchor.selection != IMAGE_COMDAT_SELECT_NODUPLICATES {
@@ -264,15 +339,10 @@ fn rewrite<H: EditableHeader>(
             .coff_data(bytes)
             .ok()
             .context("COFF data extends beyond input")?;
-        let kind = if target.arm() {
-            IMAGE_REL_ARM64_ADDR64
-        } else {
-            IMAGE_REL_AMD64_ADDR64
-        };
         // Keep unresolved MinGW imports with their original data because
         // the toolchain may apply pseudo-relocations during initialization.
         let fixups = sh.coff_relocations(bytes)?;
-        if relocs.len() / 10 + fixups.len() + 1 >= 65535 {
+        if fixups.len() + 1 >= 65535 {
             continue;
         }
         let mut sorted = Vec::with_capacity(fixups.len());
@@ -302,50 +372,52 @@ fn rewrite<H: EditableHeader>(
             continue;
         }
         sorted.sort_unstable_by_key(|r| r.0);
-        let minimum = policy.section_min(target, readonly);
-        let saving = codec::DECODER_COST;
-        // Sparse pointers can stay as literals. Small or numerous gaps are
-        // cheaper as one stream with a separate array of native fields.
-        let tables = if sorted.iter().all(|r| r.1 == Field::Address) {
-            let mut offsets: Vec<_> = sorted.iter().map(|r| r.0).collect();
-            table_ranges(raw.len(), &mut offsets, minimum)
-        } else {
-            None
+        candidates.push(Section {
+            index: i,
+            symbol,
+            aux: anchor.aux,
+            raw,
+            readonly,
+            sorted,
+        });
+    }
+
+    // Keep the BTreeMap order through indexed parallel collection. The
+    // relocation budget and record offsets depend on earlier acceptances.
+    let compressed: Vec<_> = candidates
+        .par_iter()
+        .map(|c| c.compress(target, policy))
+        .collect();
+    let kind = if target.arm() {
+        IMAGE_REL_ARM64_ADDR64
+    } else {
+        IMAGE_REL_AMD64_ADDR64
+    };
+    for (section, result) in candidates.into_iter().zip(compressed) {
+        let Section {
+            index,
+            symbol,
+            aux,
+            raw,
+            readonly,
+            sorted,
+        } = section;
+        if relocs.len() / 10 + sorted.len() + 1 >= 65535 {
+            continue;
+        }
+        let Some(SectionRecord {
+            bytes: record,
+            positions,
+            shuffle_saved,
+        }) = result?
+        else {
+            continue;
         };
-        let mut positions = Vec::with_capacity(sorted.len());
-        let record = if let Some(tables) = tables {
-            let Some(record) = codec::record_with_literals(
-                raw,
-                readonly,
-                &tables,
-                saving,
-                policy.shuffle && sorted.is_empty(),
-            )?
-            else {
-                continue;
-            };
-            for &(offset, _, _) in &sorted {
-                positions.push(record.literal_offset(offset)?);
-            }
-            stats.shuffle_saved += record.shuffle_saved as u64;
-            record.bytes
-        } else {
-            let fields: Vec<_> = sorted.iter().map(|r| (r.0, r.1)).collect();
-            let Some(mut record) = codec::relocated_record(
-                raw,
-                readonly,
-                &fields,
-                minimum,
-                saving,
-                SlotStorage::Coff,
-            )?
-            else {
-                continue;
-            };
-            positions.extend((0..sorted.len()).map(|n| record.slot_position + n * 8));
-            record.bytes.extend_from_slice(&record.slots);
-            record.bytes
-        };
+        stats.shuffle_saved += shuffle_saved as u64;
+        stats.fixups += sorted.len() as u64;
+        let sh = &mut headers[index];
+        let flags = sh.characteristics.get(LE);
+        let comdat = flags & IMAGE_SCN_LNK_COMDAT;
         let pos = sh.pointer_to_raw_data.get(LE) as usize;
         ensure!(
             pos >= header_size && pos + raw.len() <= symbol_offset,
@@ -362,7 +434,6 @@ fn rewrite<H: EditableHeader>(
             relocs.extend_from_slice(&fixup.typ.get(LE).to_le_bytes());
         }
         stats.section(target, raw.len(), record.len(), true);
-        stats.fixups += fixups.len() as u64;
         records.extend_from_slice(&record);
 
         let mut alignment = flags & IMAGE_SCN_ALIGN_MASK;
@@ -385,7 +456,7 @@ fn rewrite<H: EditableHeader>(
                 | alignment
                 | comdat,
         );
-        if let Some(offset) = anchor.aux {
+        if let Some(offset) = aux {
             aux_edits.push((offset, size));
         }
     }
@@ -521,6 +592,94 @@ fn rewrite<H: EditableHeader>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_sections_keep_order_in_coff_and_bigobj() {
+        use crate::{
+            codec::encoder::Effort,
+            config::{Data, DebugFormat},
+        };
+        const N: usize = 4;
+        const LEN: usize = 16 * 1024;
+        let policy = Policy {
+            shuffle: false,
+            min_bytes: N * LEN,
+            group_readonly: true,
+            data: Data::Auto,
+            debug: DebugFormat::Off,
+            shared: false,
+            native_aot: false,
+            local_cpu_features: false,
+            gnu: false,
+            input_index: 0,
+            member_offset: 0,
+        };
+        for big in [false, true] {
+            let (header, stride) = if big {
+                (
+                    size_of::<AnonObjectHeaderBigobj>(),
+                    size_of::<ImageSymbolEx>(),
+                )
+            } else {
+                (size_of::<ImageFileHeader>(), size_of::<ImageSymbol>())
+            };
+            let data = header + N * IMAGE_SIZEOF_SECTION_HEADER;
+            let symbols = data + N * LEN;
+            let mut bytes = vec![0; symbols + N * stride];
+            if big {
+                let (h, _) = pod::from_bytes_mut::<AnonObjectHeaderBigobj>(&mut bytes).unwrap();
+                h.sig2.set(LE, u16::MAX);
+                h.version.set(LE, 2);
+                h.class_id = ANON_OBJECT_HEADER_BIGOBJ_CLASS_ID;
+                h.machine.set(LE, IMAGE_FILE_MACHINE_AMD64);
+                h.number_of_sections.set(LE, N as u32);
+                h.pointer_to_symbol_table.set(LE, symbols as u32);
+                h.number_of_symbols.set(LE, N as u32);
+            } else {
+                let (h, _) = pod::from_bytes_mut::<ImageFileHeader>(&mut bytes).unwrap();
+                h.machine.set(LE, IMAGE_FILE_MACHINE_AMD64);
+                h.number_of_sections.set(LE, N as u16);
+                h.pointer_to_symbol_table.set(LE, symbols as u32);
+                h.number_of_symbols.set(LE, N as u32);
+            }
+            for i in 0..N {
+                let at = data + i * LEN;
+                let section = header + i * IMAGE_SIZEOF_SECTION_HEADER;
+                let (sh, _) =
+                    pod::from_bytes_mut::<ImageSectionHeader>(&mut bytes[section..]).unwrap();
+                sh.name = *b".rdata\0\0";
+                sh.pointer_to_raw_data.set(LE, at as u32);
+                sh.size_of_raw_data.set(LE, LEN as u32);
+                sh.characteristics
+                    .set(LE, IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA);
+                bytes[at..at + LEN].fill(i as u8 + 1);
+                let symbol = symbols + i * stride;
+                bytes[symbol..symbol + 8].copy_from_slice(b".rdata\0\0");
+                bytes[symbol + 12] = i as u8 + 1;
+                bytes[symbol + stride - 2] = IMAGE_SYM_CLASS_STATIC;
+            }
+            bytes.extend(4u32.to_le_bytes());
+            let run = |jobs| {
+                Effort::Balanced.pool(jobs, false).unwrap().install(|| {
+                    let change = transform(&bytes, Target::WindowsX64, &policy)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(change.stats.assets, N as u64);
+                    change.bytes
+                })
+            };
+            let out = run(1);
+            assert_eq!(out, run(8));
+            let (records, _) = pod::from_bytes::<ImageSectionHeader>(&out[data..]).unwrap();
+            let relocations = records.coff_relocations(&*out).unwrap();
+            assert_eq!(relocations.len(), N);
+            for (i, relocation) in relocations.iter().enumerate() {
+                assert_eq!(relocation.symbol_table_index.get(LE), i as u32);
+                let offset = relocation.virtual_address.get(LE) as usize + codec::HEADER + 8;
+                assert_eq!(records.coff_data(&*out).unwrap()[offset + 1], i as u8 + 1);
+            }
+        }
+    }
 
     #[test]
     fn bigobj_keeps_wide_sections_and_symbol_indexes_in_objects_and_archives() {

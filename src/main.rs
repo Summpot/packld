@@ -24,6 +24,7 @@ fn main() {
             Target compiler drivers can be selected with CC_<target_triple>.\n\
             PACKLD_REAL_LINKER=program   PACKLD_FLAVOR=auto|cc|ld|msvc\n\
             PACKLD_ALGORITHM=plz         PACKLD_JOBS=number\n\
+            PACKLD_EFFORT=fast|balanced|max (default balanced)\n\
             PACKLD_DECODE_JOBS=auto|1..8 (PE startup, including the entry thread)\n\
             PACKLD_BCJ=auto|on|off       Try block-local branch compression\n\
             PACKLD_SHUFFLE=1|0           Try delta and byte shuffle for read-only tables\n\

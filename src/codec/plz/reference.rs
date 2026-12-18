@@ -37,7 +37,7 @@ pub(super) fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
     decode_with_history(input, size, &[])
 }
 
-pub(super) fn decode_with_history(input: &[u8], size: usize, history: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_with_history(input: &[u8], size: usize, history: &[u8]) -> Option<Vec<u8>> {
     if !(1..=1 << 20).contains(&size) || input.is_empty() || input.len() > 1 << 20 {
         return None;
     }

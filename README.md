@@ -111,7 +111,7 @@ With `PACKLD_DATA=auto`, ordinary read-only sections in one ELF or COFF object c
 
 Set `PACKLD_MIN_BYTES` to enforce a per-section threshold, including when setting it to `131072`. Use `PACKLD_DATA=marked` to select only `.packld` and `.packld.*` sections.
 
-By default, packld tries a second encoding for read-only data without relocations when the section length is a multiple of four. In each complete 1 KiB tile it takes consecutive little-endian 32-bit differences and groups their bytes into four columns. The predictor resets at each tile and any partial tile stays in its original order. Only blocks of at least 4 KiB are tested. The transformed block must beat both the ordinary encoding and the raw bytes after alignment. Set `PACKLD_SHUFFLE=0` to skip these trials.
+By default, packld samples up to eight tiles of read-only data without relocations when the section length is a multiple of four. Repeated bytes in consecutive differences trigger a second encoding. In each complete 1 KiB tile it takes consecutive little-endian 32-bit differences and groups their bytes into four columns. The predictor resets at each tile and any partial tile stays in its original order. Only blocks of at least 4 KiB are tested. The transformed block must beat both the ordinary encoding and the raw bytes after alignment. Set `PACKLD_SHUFFLE=0` to skip these trials.
 
 ### Tables containing relocations
 
@@ -138,7 +138,7 @@ Set `PACKLD_TRACE=1` to see selected data sections (`assets`), their original re
 
 With the default `PACKLD_CODE=auto`, the driver processes eligible images after a successful native link in the same invocation. This requires no linker plugin. It compresses machine code in independent 256 KiB blocks. PLZ uses a longer 1 MiB history when startup has only one decode job. Executables use a freestanding, zero-relocation PIC unpacker stub.
 
-Both `PACKLD_BCJ=auto` and `PACKLD_BCJ=on` try a block-local filter on every code block, including single-threaded images. It converts x86-64 relative calls and common RIP-relative references, or AArch64 `B`, `BL` and `ADRP` operands, to block-relative targets. The driver compares aligned sizes per block and keeps the original encoding on a tie. `PACKLD_BCJ=off` skips it. The trace reports the selected block count in `bcj_blocks` and the difference in padded payload bytes in `bcj_saved`. Only `code_saved` includes the final image layout and stub costs.
+Both `PACKLD_BCJ=auto` and `PACKLD_BCJ=on` try a block-local filter on every code block, including single-threaded images. It converts x86-64 relative calls and common RIP-relative references, or AArch64 `B`, `BL` and `ADRP` operands, to block-relative targets. The driver tries BCJ first and compares against ordinary compression when it changes few bytes or the result is unusually small or large. With `PACKLD_EFFORT=max` it compares both encodings on every changed block. Ties in aligned size favor the unfiltered block. `PACKLD_BCJ=off` skips it. The trace reports the selected block count in `bcj_blocks` and the padded bytes saved against the available unfiltered fallback in `bcj_saved`. That fallback is the literal block when ordinary compression was skipped. Only `code_saved` includes the final image layout and stub costs.
 
 Identical code folding follows the native linker's settings. packld does not change `/OPT:ICF` or `--icf` options.
 
@@ -155,7 +155,7 @@ packld keeps the native image if it cannot save at least 4 KiB after stub and al
 
 Set `PACKLD_LAZY_CODE=on` at link time to restore executable code in 32 KiB chunks. Startup restores all packed data and unwind tables, then the chunk containing the original entry point. If the entry is already native, the first compressed chunk supplies the history. Other chunks remain inaccessible until first use. The first call into a cold chunk pays the cost of restoring it.
 
-The runtime builds shared PLZ tables once. Each cold chunk can match the original entry bytes and an optional dictionary of up to 64 KiB trained on sequences that recur across chunks. The linker counts the compressed dictionary and padding when deciding whether to include it. Individual chunks keep local tables when they take less space. Tables and history remain read-only during fault handling.
+The runtime builds shared PLZ tables once. Each cold chunk can match the original entry bytes and an optional dictionary of up to 64 KiB trained on sequences that recur across chunks. The linker estimates dictionary savings from evenly spaced cold chunks and tries local tables for poorly compressed chunks, repeats and short tails. `PACKLD_EFFORT=max` compares complete plans with and without the dictionary, including padding, and tests local tables for every chunk. Tables and history remain read-only during fault handling.
 
 With `PACKLD_LAZY_CODE=prefetch`, one background thread also works through the remaining chunks. On Windows this thread starts at the executable entry point, after the loader has finished TLS callbacks. The application can start without waiting for the worker. If thread creation fails, demand paging continues.
 
@@ -180,7 +180,11 @@ If a linker order file or profile places frequently used functions first, set `P
 
 ## Configuration
 
-[Adaptive PLZ](src/codec/plz.md) is the only algorithm for static data and code. It has no compression levels. You can leave `PACKLD_ALGORITHM` unset or set it to `plz`. Only ELF DWARF sections use zlib, through the pure Rust backend of `flate2`, so standard debugging tools can read them.
+[Adaptive PLZ](src/codec/plz.md) is the only algorithm for static data and code. The `PACKLD_EFFORT` setting controls how much time the encoder spends searching. All settings use the same PLZ v5 format. You can leave `PACKLD_ALGORITHM` unset or set it to `plz`. Only ELF DWARF sections use zlib, through the pure Rust backend of `flate2`, so standard debugging tools can read them.
+
+`balanced` runs up to one backward parse and learns literal groups when fixed Order-1 tables are competitive. `fast` uses the initial parse and skips learned groups for individual blocks. `max` retains the 0.1.6 search with up to two backward parses and all eligible transform trials.
+
+With `PACKLD_TRACE=1`, both stages report `finder_ms`, `initial_parse_ms`, `reparse_ms`, `cluster_ms`, `rans_emit_ms`, `bcj_trial_ms`, `shuffle_trial_ms`, `dict_train_ms`, `shared_plan_ms` and `local_trials_ms`. These times include nested work and concurrent workers, so they can overlap. Use `prelink_ms` and `image_ms` for elapsed time.
 
 Compression settings apply at link time. Cargo can reuse an existing binary when only `PACKLD_*` variables change. Use a fresh target directory for each configuration when comparing builds.
 
@@ -193,6 +197,7 @@ For single-worker eager PE startup, the linker selects a compact stub when all b
 | `PACKLD_REAL_LINKER` | Automatic | Native linker or compiler driver executable |
 | `PACKLD_FLAVOR` | `auto` | `auto`, `cc`, `ld`, or `msvc` |
 | `PACKLD_ALGORITHM` | `plz` | Accepts only `plz` |
+| `PACKLD_EFFORT` | `balanced` | PLZ encoder search effort (`fast`, `balanced`, `max`) |
 | `PACKLD_JOBS` | CPUs (capped at 8) | Link-time worker threads (`1..=256`) |
 | `PACKLD_DECODE_JOBS` | `auto` | Windows code restoration limit including the entry thread (`auto` or `1..=8`) |
 | `PACKLD_BCJ` | `auto` | Try the filter on all eligible code (`auto` or `on`), or skip it (`off`) |

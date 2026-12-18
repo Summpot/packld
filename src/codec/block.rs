@@ -1,6 +1,11 @@
 //! Shared 8-byte block header and size comparison for data and code.
 //! Bit 31 of the stored length selects the stream's inverse transform.
 //! Literal blocks are always unfiltered.
+use super::{
+    encoder::{self, Effort},
+    plz,
+    shared::Prefix,
+};
 use std::borrow::Cow;
 
 const FILTERED: u32 = 1 << 31;
@@ -13,25 +18,18 @@ pub(crate) struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
-    pub fn local(input: &'a [u8], history: &[u8]) -> Self {
-        let raw = input.len();
-        debug_assert!(raw < FILTERED as usize);
-        let plain = super::plz::compress_with_history(input, raw, history);
-        let data = if plain.len().next_multiple_of(8) < raw.next_multiple_of(8) {
-            Cow::Owned(plain)
-        } else {
-            Cow::Borrowed(input)
-        };
-        Self {
-            data,
-            raw,
-            saved: 0,
-        }
+    pub fn local(input: &'a [u8], history: &[u8], prefix: Option<&Prefix<'_>>) -> Self {
+        let mut block = Self::literal(input);
+        block.select(
+            plz::compress_indexed(input, input.len(), history, prefix),
+            false,
+        );
+        block
     }
 
-    pub fn try_filtered(&mut self, input: &[u8], history: &[u8]) {
+    pub fn try_filtered(&mut self, input: &[u8], history: &[u8], prefix: Option<&Prefix<'_>>) {
         let limit = self.span() - 8;
-        let encoded = super::plz::compress_with_history(input, limit, history);
+        let encoded = plz::compress_indexed(input, limit, history, prefix);
         self.select(encoded, true);
     }
 
@@ -52,6 +50,7 @@ impl<'a> Block<'a> {
     }
 
     pub fn literal(input: &'a [u8]) -> Self {
+        debug_assert!(input.len() < FILTERED as usize);
         Self {
             data: Cow::Borrowed(input),
             raw: input.len(),
@@ -80,31 +79,96 @@ impl<'a> Block<'a> {
     }
 }
 
-pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
-    encode_with_history(input, filter, &[])
-}
-
-pub(crate) fn encode_with_history<'a>(
-    input: &'a [u8],
-    filter: Option<Filter>,
-    history: &[u8],
-) -> Block<'a> {
-    let mut local = Block::local(input, history);
-    if let Some(transform) = filter
+pub(super) fn encode_data(input: &[u8], shuffle: bool) -> Block<'_> {
+    let mut local = Block::local(input, &[], None);
+    if shuffle
+        && input.len() >= 4096
         && local.span() > 16
+        && (Effort::current() == Effort::Max || correlated(input))
     {
+        let _timer = encoder::SHUFFLE_TRIAL.time();
         let mut buf = input.to_vec();
-        if transform(&mut buf) {
-            local.try_filtered(&buf, history);
-        }
+        delta_shuffle(&mut buf);
+        local.try_filtered(&buf, &[], None);
     }
     local
+}
+
+// Sample up to eight tiles. Equal delta bytes capture both small steps
+// and progressions with large strides, even across wraparound.
+fn correlated(input: &[u8]) -> bool {
+    let tiles = input.as_chunks::<1024>().0;
+    let mut same = 0;
+    let mut total = 0;
+    for tile in tiles.iter().step_by(tiles.len().div_ceil(8).max(1)) {
+        let mut previous = 0u32;
+        let mut last = 0u32;
+        for word in tile.as_chunks::<4>().0 {
+            let value = u32::from_le_bytes(*word);
+            let delta = value.wrapping_sub(previous);
+            same += (delta ^ last)
+                .to_le_bytes()
+                .iter()
+                .filter(|&&b| b == 0)
+                .count();
+            total += 4;
+            previous = value;
+            last = delta;
+        }
+    }
+    same * 16 > total
+}
+
+pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
+    let Some(transform) = filter else {
+        return Block::local(input, &[], None);
+    };
+    if Effort::current() == Effort::Max {
+        let mut block = Block::local(input, &[], None);
+        if block.span() > 16 {
+            let _timer = encoder::BCJ_TRIAL.time();
+            let mut buf = input.to_vec();
+            if transform(&mut buf) {
+                block.try_filtered(&buf, &[], None);
+            }
+        }
+        return block;
+    }
+
+    let timer = encoder::BCJ_TRIAL.time();
+    let mut buf = input.to_vec();
+    if !transform(&mut buf) {
+        drop(timer);
+        return Block::local(input, &[], None);
+    }
+    let encoded = plz::compress_with_history(&buf, input.len(), &[]);
+    drop(timer);
+    // Sparse edits and extreme ratios include already repetitive code
+    // where normalization can destroy cheap matches. Count only enough
+    // changed bytes to cross the density threshold.
+    let threshold = input.len().div_ceil(256).max(8);
+    let compare = encoded.len() * 8 < input.len()
+        || encoded.len() * 8 > input.len() * 7
+        || input
+            .iter()
+            .zip(&buf)
+            .filter(|(a, b)| a != b)
+            .take(threshold)
+            .count()
+            < threshold;
+    let mut block = if compare {
+        Block::local(input, &[], None)
+    } else {
+        Block::literal(input)
+    };
+    block.select(encoded, true);
+    block
 }
 
 // Independent 1 KiB tiles bound the inverse's stack use. Gather the four
 // little-endian byte columns of successive u32 differences. Every tile
 // resets the predictor and the partial final tile stays unchanged.
-pub(super) fn delta_shuffle(bytes: &mut [u8]) -> bool {
+fn delta_shuffle(bytes: &mut [u8]) {
     for tile in bytes.as_chunks_mut::<1024>().0 {
         let original = *tile;
         let mut prev = 0u32;
@@ -117,5 +181,15 @@ pub(super) fn delta_shuffle(bytes: &mut [u8]) -> bool {
             }
         }
     }
-    bytes.len() >= 1024
+}
+
+#[cfg(test)]
+#[test]
+fn shuffle_sample_distinguishes_large_strides_from_noise() {
+    let mut bytes: Vec<_> = (0..4096u32)
+        .flat_map(|i| i.wrapping_mul(0x9e37_79b9).to_le_bytes())
+        .collect();
+    assert!(correlated(&bytes));
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    assert!(!correlated(&bytes));
 }

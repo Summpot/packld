@@ -1,5 +1,6 @@
 use crate::{
     args::{self, Input, Plan},
+    codec::encoder,
     config::{Code, Config, Data, DebugFormat, Flavor},
     image,
     pack::{self, Stats},
@@ -453,9 +454,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     let mut pdb = None;
     if !config.disabled && !plan.query {
         if !plan.inputs.is_empty() {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(config.jobs)
-                .build()?;
+            let pool = config.effort.pool(config.jobs, config.trace)?;
             let prepared = pool.install(|| {
                 plan.inputs
                     .par_iter()
@@ -596,7 +595,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     }
     if config.trace {
         eprintln!(
-            "packld: backend={:?} flavor={:?} codec=Plz jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} shuffle_saved={} bitcode={} prelink_ms={:.3}",
+            "packld: backend={:?} flavor={:?} codec=Plz jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} shuffle_saved={} bitcode={} prelink_ms={:.3}{}",
             cmd.get_program(),
             plan.flavor,
             config.jobs,
@@ -609,7 +608,8 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
             stats.fixups,
             stats.shuffle_saved,
             bitcode || plan.plugin,
-            start.elapsed().as_secs_f64() * 1000.0
+            start.elapsed().as_secs_f64() * 1000.0,
+            encoder::timings()
         );
     }
     #[cfg(windows)]
@@ -636,7 +636,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
                 && config.trace
             {
                 eprintln!(
-                    "packld: code_raw={} code_packed={} code_saved={} target={:?} code_prefix={} decode_jobs={} bcj_blocks={} bcj_saved={} parallel_assets={} plz_direct={} lazy_code={} lazy_chunks={} lazy_entry_chunk={} lazy_index_bytes={} image_ms={:.3}",
+                    "packld: code_raw={} code_packed={} code_saved={} target={:?} code_prefix={} decode_jobs={} bcj_blocks={} bcj_saved={} parallel_assets={} plz_direct={} lazy_code={} lazy_chunks={} lazy_entry_chunk={} lazy_index_bytes={} image_ms={:.3}{}",
                     code_stats.raw,
                     code_stats.packed,
                     code_stats.saved,
@@ -651,7 +651,8 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
                     code_stats.lazy.count,
                     code_stats.lazy.entry,
                     code_stats.lazy.index_size(),
-                    img_start.elapsed().as_secs_f64() * 1000.0
+                    img_start.elapsed().as_secs_f64() * 1000.0,
+                    encoder::timings()
                 );
             }
         }

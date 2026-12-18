@@ -109,9 +109,7 @@ pub fn pack_image(
         Ok(b) => b,
         Err(_) => return Ok(None),
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(config.jobs)
-        .build()?;
+    let pool = config.effort.pool(config.jobs, config.trace)?;
     let try_pack = |config: &Config| {
         if bytes.starts_with(b"MZ") {
             let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;

@@ -1,3 +1,4 @@
+use crate::codec::encoder::Effort;
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, ffi::OsString, str::FromStr};
 
@@ -64,6 +65,7 @@ pub struct Config {
     pub data: Data,
     pub debug: DebugFormat,
     pub min_bytes: Option<usize>,
+    pub effort: Effort,
     pub jobs: usize,
     pub decode_jobs: usize,
     pub code_prefix: usize,
@@ -127,6 +129,7 @@ impl Config {
                 data: Data::Off,
                 debug: DebugFormat::Off,
                 min_bytes: None,
+                effort: Effort::default(),
                 jobs: 1,
                 decode_jobs: 1,
                 code_prefix: 0,
@@ -167,6 +170,12 @@ impl Config {
             "off" => DebugFormat::Off,
             _ => bail!("PACKLD_DEBUG expects auto, zlib or off"),
         };
+        let effort = match value("PACKLD_EFFORT", "balanced")?.as_str() {
+            "fast" => Effort::Fast,
+            "balanced" => Effort::Balanced,
+            "max" => Effort::Max,
+            _ => bail!("PACKLD_EFFORT expects fast, balanced or max"),
+        };
         let jobs = number(
             "PACKLD_JOBS",
             std::thread::available_parallelism()
@@ -200,6 +209,7 @@ impl Config {
             data,
             debug,
             min_bytes,
+            effort,
             jobs,
             decode_jobs,
             code_prefix,

@@ -710,6 +710,7 @@ mod tests {
             lazy_code: crate::config::LazyCode::Off,
             data: Data::Auto,
             debug: DebugFormat::Auto,
+            effort: Default::default(),
             jobs: 1,
             decode_jobs: 1,
             code_prefix: 0,

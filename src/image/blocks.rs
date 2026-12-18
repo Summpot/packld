@@ -2,7 +2,11 @@
 //! bytes. The high bit of the stored size marks a filtered compressed block.
 use super::CODE_BLOCK_SIZE;
 use crate::{
-    codec::{self, Block, Filter, shared},
+    codec::{
+        self, Block, Filter,
+        encoder::{self, Effort},
+        shared,
+    },
     config::{Bcj, LazyCode},
     pack::Target,
 };
@@ -83,13 +87,13 @@ impl Records<'_> {
     }
 }
 
-fn records<'a>(raw: &[&'a [u8]], streams: &[&[u8]], dictionary: &[u8]) -> Records<'a> {
-    let history = [raw[0], dictionary].concat();
+fn records<'a>(raw: &[&'a [u8]], streams: &[&[u8]], history: &shared::Prefix<'_>) -> Records<'a> {
+    let dictionary = &history.bytes[raw[0].len()..];
     let mut inputs = streams
         .iter()
         .enumerate()
         .map(|(i, &bytes)| shared::Input {
-            prefix: if i == 0 { &[] } else { &history },
+            prefix: if i == 0 { &[] } else { history.bytes },
             bytes,
         })
         .collect::<Vec<_>>();
@@ -99,22 +103,37 @@ fn records<'a>(raw: &[&'a [u8]], streams: &[&[u8]], dictionary: &[u8]) -> Record
             bytes: dictionary,
         });
     }
-    let mut model = shared::encode(&inputs);
+    let mut model = shared::encode(&inputs, history);
     let mut dict = Vec::new();
     if !dictionary.is_empty() {
         let mut block = Block::literal(dictionary);
         block.select(model.blocks.pop().unwrap(), false);
         block.append_to(&mut dict);
     }
+    let local = |b: &'a [u8], input: &shared::Input<'_>| {
+        let _timer = encoder::LOCAL_TRIALS.time();
+        let mut block = Block::local(b, input.prefix, Some(history));
+        if input.bytes != b && block.span() > 16 {
+            let _trial = encoder::BCJ_TRIAL.time();
+            block.try_filtered(input.bytes, input.prefix, Some(history));
+        }
+        block
+    };
+    // A missing shared record (short tails, repeats), or one costing
+    // at least seven bits/byte, warrants a full independent trial.
+    let exhaustive = Effort::current() == Effort::Max;
     let mut parts = raw
         .par_iter()
         .zip(&inputs)
-        .map(|(&b, input)| {
-            let mut block = Block::local(b, input.prefix);
-            if input.bytes != b && block.span() > 16 {
-                block.try_filtered(input.bytes, input.prefix);
-            }
-            (block, true)
+        .zip(&model.blocks)
+        .map(|((&b, input), encoded)| {
+            let trial = exhaustive || encoded.is_empty() || encoded.len() * 8 >= b.len() * 7;
+            let block = if trial {
+                local(b, input)
+            } else {
+                Block::literal(b)
+            };
+            (block, trial)
         })
         .collect::<Vec<_>>();
     // Pay for a shared model only when the selected blocks recover its
@@ -127,6 +146,16 @@ fn records<'a>(raw: &[&'a [u8]], streams: &[&[u8]], dictionary: &[u8]) -> Record
         .sum();
     if dictionary.is_empty() && saved <= model.header.len().next_multiple_of(8) {
         model.header.clear();
+        // A discarded model must not turn an untried block into a raw copy.
+        parts
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, (block, tried))| {
+                if !*tried {
+                    *block = local(raw[i], &inputs[i]);
+                    *tried = true;
+                }
+            });
     } else {
         for (i, ((part, local), encoded)) in parts.iter_mut().zip(model.blocks).enumerate() {
             *local = !part.select(encoded, streams[i] != raw[i]);
@@ -163,12 +192,13 @@ pub(super) fn lazy(
     // Resolve references in a common coordinate system. The scan and
     // inverse remain bounded by the individual chunk, including its tail.
     let filtered = raw
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(i, &b)| {
             if bcj == Bcj::Off {
                 return None;
             }
+            let _timer = encoder::BCJ_TRIAL.time();
             let mut buf = b.to_vec();
             let at = layout.swap(i) * CHUNK;
             let changed = if target.arm() {
@@ -185,15 +215,26 @@ pub(super) fn lazy(
         .map(|(&b, f)| f.as_deref().unwrap_or(b))
         .collect::<Vec<_>>();
     let dictionary = shared::train(&streams[1..], DICTIONARY);
-    let mut plan = records(&raw, &streams, &[]);
-    let mut dictionary_size = 0;
-    if !dictionary.is_empty() {
-        let trained = records(&raw, &streams, &dictionary);
-        if trained.span() < plan.span() {
-            plan = trained;
-            dictionary_size = dictionary.len();
+    let plain = shared::Prefix::new(raw[0], CHUNK);
+    let (plan, dictionary_size) = if dictionary.is_empty() {
+        (records(&raw, &streams, &plain), 0)
+    } else {
+        let bytes = [raw[0], &dictionary].concat();
+        let trained = shared::Prefix::new(&bytes, CHUNK);
+        if Effort::current() == Effort::Max {
+            let a = records(&raw, &streams, &plain);
+            let b = records(&raw, &streams, &trained);
+            if b.span() < a.span() {
+                (b, dictionary.len())
+            } else {
+                (a, 0)
+            }
+        } else if trained.worthwhile(&plain, &streams[1..], &dictionary) {
+            (records(&raw, &streams, &trained), dictionary.len())
+        } else {
+            (records(&raw, &streams, &plain), 0)
         }
-    }
+    };
     let mut bytes = Vec::with_capacity(layout.index_size() + plan.span());
     let mut offset =
         layout.index_size() + plan.header.len().next_multiple_of(8) + plan.dictionary.len();
@@ -247,7 +288,7 @@ pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> P
     let block_size = if jobs == 1 { 1 << 20 } else { CODE_BLOCK_SIZE };
     let parts = input
         .par_chunks(block_size)
-        .map(|block| codec::encode_with_history(block, try_bcj.then_some(transform), &[]))
+        .map(|block| codec::encode_block(block, try_bcj.then_some(transform)))
         .collect::<Vec<_>>();
     let total = parts.iter().map(|b| b.span()).sum();
     let plz_direct = parts.iter().all(|b| b.plz_direct());
@@ -343,6 +384,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn eager_and_lazy_are_independent_of_worker_count() {
+        // Exercise distinct block sizes, a short entry chunk and dense
+        // branch targets. Keep the decoder job count constant.
+        let mut input = vec![0x90; CODE_BLOCK_SIZE + 8197];
+        for (i, bytes) in input.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            bytes[0] = 0xe8;
+            bytes[1..5].copy_from_slice(&(-(i as i32 * 64 + 5)).to_le_bytes());
+            bytes[5..7].copy_from_slice(&(i as u16 % 113).to_le_bytes());
+        }
+        for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
+            let run = |jobs| {
+                effort.pool(jobs, false).unwrap().install(|| {
+                    let eager = compress(&input, Target::WindowsX64, Bcj::Auto, 8);
+                    let lazy = lazy(
+                        &input,
+                        Target::WindowsX64,
+                        Bcj::Auto,
+                        LazyCode::On,
+                        CODE_BLOCK_SIZE,
+                    )
+                    .unwrap();
+                    assert_eq!(lazy.lazy.entry, 8);
+                    (eager.bytes, lazy.bytes)
+                })
+            };
+            assert_eq!(run(1), run(8), "{effort:?}");
+        }
+    }
+
+    #[test]
     fn plz_lazy_entry_and_relocation_ranges_are_random_access() {
         let input = vec![0xab; 2 * CHUNK + 37];
         let mut code = lazy(
@@ -396,7 +467,7 @@ mod tests {
             .collect();
         let repeated = [0x5a; 8192];
         chunks.push(&repeated);
-        let plan = records(&chunks, &chunks, &[]);
+        let plan = records(&chunks, &chunks, &shared::Prefix::new(chunks[0], 8192));
         assert!(plan.header.len() >= 256);
         assert!(plan.parts.iter().any(|(_, local)| !*local));
         let (tail, local) = plan.parts.last().unwrap();

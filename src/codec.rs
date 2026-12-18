@@ -2,9 +2,9 @@ mod block;
 mod plz;
 
 use anyhow::{Result, ensure};
-pub(crate) use block::{Block, Filter, encode_block, encode_with_history};
+pub(crate) use block::{Block, Filter, encode_block};
 use flate2::{Compression, write::ZlibEncoder};
-pub(crate) use plz::shared;
+pub(crate) use plz::{encoder, shared};
 use rayon::prelude::*;
 use std::{borrow::Cow, io::Write, ops::Range};
 
@@ -271,11 +271,7 @@ pub fn record_with_literals(
     let try_shuffle = shuffle && readonly && input.len().is_multiple_of(4);
     let parts = blocks
         .par_iter()
-        .map(|(_, data)| {
-            let filter =
-                (try_shuffle && data.len() >= 4096).then_some(block::delta_shuffle as Filter);
-            encode_block(data, filter)
-        })
+        .map(|(_, data)| block::encode_data(data, try_shuffle))
         .collect::<Vec<_>>();
     total += parts.iter().map(|b| b.span()).sum::<usize>();
     if input.len().saturating_sub(total) <= min_saving {

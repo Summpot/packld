@@ -1,5 +1,8 @@
 //! One Order-1 model for a group of independently addressable blocks.
-use super::{Finder, INITIAL, LANES, ORDER1, Prices, Rans, Sequence, Stream, contexts};
+use super::{
+    Effort, Finder, INITIAL, LANES, ORDER1, Prices, Rans, Sequence, Stream, contexts, encoder,
+    parse::Index,
+};
 use rayon::prelude::*;
 
 pub(crate) struct Group {
@@ -16,12 +19,16 @@ pub(crate) struct Input<'a> {
 }
 
 impl Input<'_> {
-    fn parse(&self, previous: Option<(&Prices, &[Sequence])>) -> Vec<Sequence> {
+    fn parse(
+        &self,
+        prefix: Option<&Index>,
+        previous: Option<(&Prices, &[Sequence])>,
+    ) -> Vec<Sequence> {
         if self.bytes.len() < 32 || self.bytes.iter().all(|&x| x == self.bytes[0]) {
             return Vec::new();
         }
         let input = [self.prefix, self.bytes].concat();
-        let finder = Finder::new(&input, self.prefix.len());
+        let finder = Finder::new(&input, self.prefix.len(), prefix);
         match previous {
             Some((prices, path)) => finder.reparse(prices, path),
             None => finder.parse(),
@@ -29,19 +36,71 @@ impl Input<'_> {
     }
 }
 
-pub(crate) fn encode(data: &[Input<'_>]) -> Group {
-    let mut paths: Vec<_> = data.par_iter().map(|b| b.parse(None)).collect();
+pub(crate) struct Prefix<'a> {
+    pub bytes: &'a [u8],
+    index: Index,
+}
+
+impl<'a> Prefix<'a> {
+    pub fn new(bytes: &'a [u8], chunk: usize) -> Self {
+        Self {
+            bytes,
+            index: Index::prefix(bytes, chunk),
+        }
+    }
+
+    pub(super) fn get(&self, bytes: &[u8]) -> Option<&Index> {
+        std::ptr::eq(bytes, self.bytes).then_some(&self.index)
+    }
+
+    // A first parse gives a cheap estimate in bits without training
+    // tables or reparsing. Charge seven bits per literal, a length pair,
+    // and the significant bits of each match distance.
+    fn estimate(&self, bytes: &[u8]) -> usize {
+        let path = Input {
+            prefix: self.bytes,
+            bytes,
+        }
+        .parse(Some(&self.index), None);
+        path.iter()
+            .map(|s| 7 * s.literals as usize + 7 + s.distance.ilog2() as usize)
+            .sum()
+    }
+
+    pub fn worthwhile(&self, plain: &Self, cold: &[&[u8]], dict: &[u8]) -> bool {
+        let samples = cold.len().min(if Effort::current() == Effort::Fast {
+            4
+        } else {
+            8
+        });
+        let (before, after) = (0..samples)
+            .into_par_iter()
+            .map(|i| {
+                let b = cold[(2 * i + 1) * cold.len() / (2 * samples)];
+                (plain.estimate(b), self.estimate(b))
+            })
+            .reduce(|| (0, 0), |(a, b), (c, d)| (a + c, b + d));
+        let cost = plain.estimate(dict).min(dict.len() * 8) + 8 * 40;
+        before.saturating_sub(after) * cold.len() > cost * samples
+    }
+}
+
+pub(crate) fn encode(data: &[Input<'_>], history: &Prefix<'_>) -> Group {
+    let _timer = encoder::SHARED_PLAN.time();
+    let prefix = |b: &Input<'_>| history.get(b.prefix);
+    let mut paths: Vec<_> = data.par_iter().map(|b| b.parse(prefix(b), None)).collect();
     if paths.iter().filter(|p| !p.is_empty()).count() < 2 {
         return Group {
             header: Vec::new(),
             blocks: vec![Vec::new(); data.len()],
         };
     }
-    for pass in 0..=2 {
+    let passes = Effort::current().passes();
+    for pass in 0..=passes {
         let mut all = Stream::default();
         let mut codes = Vec::new();
         let parts: Vec<_> = data
-            .iter()
+            .par_iter()
             .zip(&paths)
             .map(|(input, path)| {
                 let mut part = Stream {
@@ -53,14 +112,17 @@ pub(crate) fn encode(data: &[Input<'_>]) -> Group {
                 }
                 let bytes = [input.prefix, input.bytes].concat();
                 let seq = part.record(&bytes, path);
-                all.literals.extend_from_slice(&part.literals);
-                all.contexts.extend_from_slice(&part.contexts);
-                all.align.extend_from_slice(&part.align);
-                all.first.extend_from_slice(&part.first);
-                codes.extend_from_slice(&seq);
                 (part, seq)
             })
             .collect();
+        // Indexed collect preserves the stream order that cluster samples.
+        for (part, seq) in &parts {
+            all.literals.extend_from_slice(&part.literals);
+            all.contexts.extend_from_slice(&part.contexts);
+            all.align.extend_from_slice(&part.align);
+            all.first.extend_from_slice(&part.first);
+            codes.extend_from_slice(seq);
+        }
         let mut rans = Rans::new([INITIAL; LANES]);
         let ll = contexts::cluster(
             &all.first,
@@ -70,7 +132,7 @@ pub(crate) fn encode(data: &[Input<'_>]) -> Group {
         let group = contexts::cluster(&all.contexts, &all.literals, 16);
         let map = std::array::from_fn(|i| group[i] | ll[i] << 4);
         let (tables, models) = all.train_order1(&mut rans, &codes, &map);
-        if pass == 2 {
+        if pass == passes {
             let blocks = parts
                 .into_par_iter()
                 .zip(&paths)
@@ -78,6 +140,7 @@ pub(crate) fn encode(data: &[Input<'_>]) -> Group {
                     if path.is_empty() {
                         return Vec::new();
                     }
+                    let _timer = encoder::RANS_EMIT.time();
                     let mut lit = Rans::new([INITIAL; LANES]);
                     part.emit_order1(&mut lit, &seq, path, &map, &tables, &models);
                     part.finish(ORDER1, seq.len(), &[], Rans::new([INITIAL; LANES]), lit)
@@ -96,7 +159,7 @@ pub(crate) fn encode(data: &[Input<'_>]) -> Group {
                     return Vec::new();
                 }
                 let prices = Prices::new(&tables, &models, ORDER1, path, map);
-                input.parse(Some((&prices, path)))
+                input.parse(prefix(input), Some((&prices, path)))
             })
             .collect();
     }
@@ -107,6 +170,7 @@ pub(crate) fn encode(data: &[Input<'_>]) -> Group {
 // coverage across chunks instead. Hash collisions and the folded mask
 // only affect ranking. The dictionary always contains actual input bytes.
 pub(crate) fn train(chunks: &[&[u8]], limit: usize) -> Vec<u8> {
+    let _timer = encoder::DICT_TRAIN.time();
     const STEP: usize = 256;
     const WINDOW: usize = 8;
     let size = chunks.iter().map(|b| b.len()).sum::<usize>();
@@ -202,7 +266,7 @@ mod tests {
                 bytes: &other,
             },
         ];
-        let group = encode(&inputs);
+        let group = encode(&inputs, &Prefix::new(&history, cold.len()));
         assert!(!group.header.is_empty());
         for i in [3, 1, 0, 2] {
             let mut encoded = group.blocks[i].clone();

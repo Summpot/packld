@@ -3,6 +3,9 @@
 
 #[path = "plz/contexts.rs"]
 mod contexts;
+#[path = "plz/encoder.rs"]
+pub(crate) mod encoder;
+use encoder::Effort;
 #[path = "plz/parse.rs"]
 mod parse;
 #[path = "plz/phrases.rs"]
@@ -427,6 +430,7 @@ impl Stream {
         parsed: &[Sequence],
         estimate: bool,
     ) -> (Candidate, Option<Prices>) {
+        let _timer = encoder::RANS_EMIT.time();
         let sequences = self.record(input, parsed);
         let (mut seq, mut tables) = Rans::staged(&sequences, &self.align);
         let mut dict = Vec::new();
@@ -477,13 +481,22 @@ impl Stream {
         }
         let mut map = [0; 256];
         if self.literals.len() >= 1024 && dict.is_empty() {
-            let runs: Vec<_> = sequences.iter().map(|s| s[0]).collect();
-            let ll = contexts::cluster(&self.first, &runs, 4);
+            let effort = Effort::current();
+            let learn_runs = || {
+                let runs: Vec<_> = sequences.iter().map(|s| s[0]).collect();
+                contexts::cluster(&self.first, &runs, 4)
+            };
+            let ll = if effort == Effort::Max {
+                learn_runs()
+            } else {
+                [0; 256]
+            };
+            let baseline = seq.size() + lit.size();
             // Both maps index the actual predecessor, including the last
             // byte of a match. Compare high bits with learned groups using
             // the complete header and refill stream of each candidate.
             let fixed = std::array::from_fn(|p| (p as u8) >> (8 - ORDER_BITS));
-            let mut compare = |group: [u8; 256]| {
+            let mut compare = |group: [u8; 256], ll: [u8; 256]| {
                 let trial_map = std::array::from_fn(|p| group[p] | (ll[p] << 4));
                 let mut order = Rans::new([INITIAL; LANES]);
                 let (seq_models, models) = self.train_order1(&mut order, &sequences, &trial_map);
@@ -495,7 +508,8 @@ impl Stream {
                     &seq_models,
                     &models,
                 );
-                if order.size() < seq.size() + lit.size() {
+                let size = order.size();
+                if size < seq.size() + lit.size() {
                     mode = ORDER1;
                     seq = Rans::new(order.states);
                     lit = order;
@@ -503,13 +517,24 @@ impl Stream {
                     tables = seq_models;
                     byte_tables = models;
                 }
+                size
             };
-            compare(fixed);
-            compare(contexts::cluster(
-                &self.contexts,
-                &self.literals,
-                1 << ORDER_BITS,
-            ));
+            // A fixed row trial includes the map and escape-table costs.
+            // Give learned rows 3% headroom to recover a small deficit.
+            let size = compare(fixed, ll);
+            if effort == Effort::Max
+                || (effort == Effort::Balanced && size <= baseline + baseline / 32)
+            {
+                let ll = if effort == Effort::Max {
+                    ll
+                } else {
+                    learn_runs()
+                };
+                compare(
+                    contexts::cluster(&self.contexts, &self.literals, 1 << ORDER_BITS),
+                    ll,
+                );
+            }
         }
         let delta = mode == DELTA;
         let prices = estimate.then(|| Prices::new(&tables, &byte_tables, mode, parsed, map));
@@ -576,6 +601,15 @@ pub(super) fn direct(encoded: &[u8]) -> bool {
 // The finder can match the prefix, but neither parse emits it. Every
 // independent chunk starts with the same recent-distance state.
 pub(super) fn compress_with_history(input: &[u8], limit: usize, history: &[u8]) -> Vec<u8> {
+    compress_indexed(input, limit, history, None)
+}
+
+pub(super) fn compress_indexed(
+    input: &[u8],
+    limit: usize,
+    history: &[u8],
+    prefix: Option<&shared::Prefix<'_>>,
+) -> Vec<u8> {
     assert!(input.len() + history.len() <= 1 << 20);
     if input.len() <= 2 {
         return input.to_vec();
@@ -597,7 +631,8 @@ pub(super) fn compress_with_history(input: &[u8], limit: usize, history: &[u8]) 
         joined = [history, input].concat();
         &joined
     };
-    let finder = Finder::new(bytes, history.len());
+    let finder = Finder::new(bytes, history.len(), prefix.and_then(|p| p.get(history)));
+    let passes = Effort::current().passes();
     let literals = || {
         vec![Sequence {
             literals: input.len() as u32,
@@ -610,7 +645,7 @@ pub(super) fn compress_with_history(input: &[u8], limit: usize, history: &[u8]) 
     }
     let initial = finder.parse();
     let runs = initial.len();
-    let (mut best, prices) = stream().encode(bytes, &initial, true);
+    let (mut best, prices) = stream().encode(bytes, &initial, passes > 0);
     if runs <= 1 || (runs * 8 >= input.len() && best.bytes.len() * 32 <= input.len()) {
         return best.bytes;
     }
@@ -631,14 +666,16 @@ pub(super) fn compress_with_history(input: &[u8], limit: usize, history: &[u8]) 
     }
     // Freeze the model during each backwards pass. Reprice from the
     // actual serialized parse, including the new recent-distance history.
-    let mut prices = prices.unwrap();
+    let Some(mut prices) = prices else {
+        return best.bytes;
+    };
     let mut previous = initial;
-    for pass in 0..2 {
+    for pass in 0..passes {
         let parsed = finder.reparse(&prices, &previous);
         if parsed == previous {
             break;
         }
-        let (candidate, updated) = stream().encode(bytes, &parsed, pass == 0);
+        let (candidate, updated) = stream().encode(bytes, &parsed, pass + 1 < passes);
         if candidate.prefer(&best) {
             best = candidate;
         }
@@ -652,7 +689,7 @@ pub(super) fn compress_with_history(input: &[u8], limit: usize, history: &[u8]) 
 
 #[cfg(test)]
 #[path = "plz/reference.rs"]
-mod reference;
+pub(crate) mod reference;
 
 #[cfg(test)]
 pub(super) fn try_decompress(input: &[u8], size: usize) -> Option<Vec<u8>> {

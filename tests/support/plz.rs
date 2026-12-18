@@ -8,6 +8,83 @@ fn compress(input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn all_efforts_round_trip_local_and_shared_history_in_rust_and_c() {
+    use plz::{
+        encoder::{self, Effort},
+        shared::{self, Input, Prefix},
+    };
+    let mut seed = 0x5501u32;
+    let entry: Vec<_> = (0..8192)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let dict: Vec<_> = entry.iter().rev().copied().collect();
+    let history = [entry.as_slice(), &dict].concat();
+    let cold = [&entry[37..], &dict[..4096], &entry[..97]].concat();
+    let tail = [&dict[117..], &entry[..333]].concat();
+    let inputs = [
+        Input {
+            prefix: &[],
+            bytes: &entry,
+        },
+        Input {
+            prefix: &entry,
+            bytes: &dict,
+        },
+        Input {
+            prefix: &history,
+            bytes: &cold,
+        },
+        Input {
+            prefix: &history,
+            bytes: &tail,
+        },
+    ];
+    let mut local = Vec::new();
+    let mut shared_cases = Vec::new();
+    for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
+        effort.pool(2, true).unwrap().install(|| {
+            let raw = cold.repeat(2);
+            let packed = compress(&raw);
+            assert!(packed.len() < raw.len());
+            assert_eq!(plz::decompress(&packed, raw.len()), raw);
+            case(&mut local, &raw, &packed, true);
+            let indexed = Prefix::new(&history, cold.len());
+            let plain = Prefix::new(&entry, cold.len());
+            assert!(indexed.worthwhile(&plain, &[&cold, &tail], &dict));
+            let g = shared::encode(&inputs, &indexed);
+            assert!(!g.header.is_empty());
+            for (input, block) in inputs.iter().zip(&g.blocks).rev() {
+                let mut full = block.clone();
+                full.splice(12..12, g.header.iter().copied());
+                let decoded =
+                    plz::reference::decode_with_history(&full, input.bytes.len(), input.prefix)
+                        .unwrap();
+                assert_eq!(decoded, input.bytes);
+                for len in [
+                    input.bytes.len(),
+                    block.len(),
+                    g.header.len(),
+                    input.prefix.len(),
+                ] {
+                    shared_cases.extend((len as u32).to_le_bytes());
+                }
+                shared_cases.extend(&g.header);
+                shared_cases.extend(block);
+                shared_cases.extend(input.prefix);
+                shared_cases.extend(input.bytes);
+            }
+        });
+        let stats = encoder::timings();
+        assert!(stats.contains("shared_plan_ms=") && !stats.contains("finder_ms=0.000"));
+    }
+    check(false, local);
+    super::decode::check_shared(shared_cases);
+}
+
+#[test]
 fn plz_rust_and_c_decoders_agree() {
     let mut batch = Vec::new();
     let mut seed = 0x1234_5678u32;

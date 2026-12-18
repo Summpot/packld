@@ -120,6 +120,7 @@ fn cxx(root: &Path, output: &Path) -> Command {
 fn plz_rejects_unsupported_algorithms_and_debug_formats() {
     let dir = tempfile::tempdir().unwrap();
     for (key, value, expected) in [
+        ("PACKLD_EFFORT", "slow", "expects fast, balanced or max"),
         ("PACKLD_ALGORITHM", "zstd", "expects plz"),
         ("PACKLD_ALGORITHM", "misa77", "expects plz"),
         ("PACKLD_DEBUG", "zstd", "expects auto, zlib or off"),
@@ -522,6 +523,20 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
         }
         let log = run(cmd.arg("branches.o"));
         let trace = String::from_utf8_lossy(&log.stderr);
+        for field in [
+            "finder_ms=",
+            "initial_parse_ms=",
+            "reparse_ms=",
+            "cluster_ms=",
+            "rans_emit_ms=",
+            "bcj_trial_ms=",
+            "shuffle_trial_ms=",
+            "dict_train_ms=",
+            "shared_plan_ms=",
+            "local_trials_ms=",
+        ] {
+            assert_eq!(trace.matches(field).count(), 2, "{trace}");
+        }
         assert!(trace.contains("bcj_blocks="), "{trace}");
         assert!(trace.contains("shuffle_saved="), "{trace}");
         assert_eq!(trace.contains("shuffle_saved=0 "), mode == "off", "{trace}");
