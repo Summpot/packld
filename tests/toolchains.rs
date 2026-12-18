@@ -511,6 +511,8 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
             .env("PACKLD_SHUFFLE", if mode == "off" { "0" } else { "1" })
             .env("PACKLD_BCJ", mode);
         if MSVC {
+            // Include the 64 KiB uniform table in the parallel batch.
+            cmd.env("PACKLD_MIN_BYTES", "65536");
             cmd.args([
                 "/nologo",
                 "/guard:no",
@@ -550,6 +552,75 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
             "{trace}"
         );
         run(&mut program(exe(root, "branches"), root));
+    }
+}
+
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+#[test]
+fn pe_zero_fill_preserves_rip_relative_bcj_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // One interposed asset would put every LEA beyond the signed 25-bit
+    // window. Keep .text native so we can inspect the linker's displacements.
+    fs::write(
+        root.join("layout.s"),
+        r#"
+        .text
+        .globl main
+        main: xorl %eax, %eax
+              retq
+        .ascii "BCJprobe"
+        .rept 64
+        leaq near_data(%rip), %rax
+        .endr
+        .section .rdata,"dr"
+        near_data: .long 42
+        .section .packld,"dr"
+        .fill 16777216,1,0x42
+    "#,
+    )
+    .unwrap();
+    run(program("clang", root).args(["-c", "layout.s", "-o", "layout.obj"]));
+    let link = find_msvc_tools::find_tool("x86_64", "link.exe").unwrap();
+    for linker in [link.path(), Path::new("lld-link.exe")] {
+        for mode in ["off", "auto"] {
+            run(program(PACKLD, root)
+                .env("PACKLD_REAL_LINKER", linker)
+                .env("PACKLD_CODE", "off")
+                .env("PACKLD_DATA", mode)
+                .args([
+                    "/nologo",
+                    "/defaultlib:libcmt",
+                    "/defaultlib:kernel32",
+                    "/out:layout.exe",
+                    "layout.obj",
+                ]));
+            let bytes = fs::read(root.join("layout.exe")).unwrap();
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            let text = file.section_by_name(".text").unwrap();
+            let ro = file.section_by_name(".rdata").unwrap();
+            assert_eq!(
+                ro.address(),
+                (text.address() + text.size()).next_multiple_of(4096)
+            );
+            if mode == "auto" {
+                assert!(file.section_by_name(".pkld").unwrap().address() > ro.address());
+                assert!(file.section_by_name(".data").unwrap().size() >= 1 << 24);
+            }
+            let code = text.data().unwrap();
+            let start = code.windows(8).position(|w| w == b"BCJprobe").unwrap() + 8;
+            let eligible = code[start..start + 64 * 7]
+                .as_chunks::<7>()
+                .0
+                .iter()
+                .filter(|op| {
+                    assert_eq!(op[..3], [0x48, 0x8d, 0x05]);
+                    let disp = i32::from_le_bytes(op[3..].try_into().unwrap());
+                    (-(1 << 24)..1 << 24).contains(&disp)
+                })
+                .count();
+            assert_eq!(eligible, 64, "{linker:?} {mode}");
+        }
     }
 }
 
@@ -658,6 +729,8 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
         let log = run(program(PACKLD, root)
             .env("PACKLD_TRACE", "1")
             .env("PACKLD_ALGORITHM", "plz")
+            // Exercise both records, including the 131071-byte table.
+            .env("PACKLD_MIN_BYTES", "65536")
             .env("PACKLD_DECODE_JOBS", jobs)
             .env("PACKLD_CODE_PREFIX", requested)
             .args([
