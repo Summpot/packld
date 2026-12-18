@@ -14,10 +14,28 @@ typedef struct {
     PkChunkIndex index[];
 } PkChunks;
 
+#ifdef PACKLD_PLZ_PE
+// Bit 0 requests the legacy full sweep, bit 1 a priority background
+// pass. Higher bits count logical IDs after the hot prefix length.
+typedef struct {
+    uint32_t hot, ids[];
+} PkPriority;
+
+static const PkPriority *pk_priority(const PkChunks *c) {
+    return (const PkPriority *)(c->index + c->count + 1);
+}
+#endif
+
 typedef struct {
     size_t length;
     PkPlzModel model;
     uint8_t bytes[PK_HEAD];
+#ifdef PACKLD_PLZ_PE
+    const PkChunks *chunks;
+    uint8_t *code;
+    const uint16_t *slots;
+    uint64_t slide;
+#endif
 } PkHistory;
 
 static inline uint32_t pk_swap(const PkChunks *c, uint32_t i) {
@@ -75,9 +93,21 @@ static void pk_decode_chunk_prepared(const PkChunks *c, uint32_t i, uint8_t *out
 static void pk_init_history(const PkChunks *c, size_t raw, size_t len, PkHistory *h) {
     if (len < sizeof(*c) || c->raw != raw || raw <= PK_CHUNK ||
         c->count != (raw + PK_CHUNK - 1) / PK_CHUNK || c->entry >= c->count ||
-        c->dictionary > PK_DICTIONARY || c->prefetch > 1)
+        c->dictionary > PK_DICTIONARY)
         __builtin_trap();
     size_t index = sizeof(*c) + (c->count + 1) * sizeof(PkChunkIndex);
+#ifdef PACKLD_PLZ_PE
+    uint32_t count = c->prefetch >> 2;
+    if (count) {
+        index += 8 * (1 + count / 2);
+        const PkPriority *p = pk_priority(c);
+        if (count >= c->count || index > len || p->hot > count) __builtin_trap();
+        for (uint32_t i = 0; i < count; ++i)
+            if (!p->ids[i] || p->ids[i] >= c->count) __builtin_trap();
+    }
+#else
+    if (c->prefetch > 1) __builtin_trap();
+#endif
     size_t dict = index + ((c->tables + (size_t)7) & ~(size_t)7);
     if (dict > len || pk_record(c, 0) < dict ||
         c->index[c->count].offset != len || c->index[0].reloc)

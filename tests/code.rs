@@ -86,6 +86,147 @@ fn plz_lazy_pe_faults_threads_tls_unwind_debugger_and_prefetch() {
 
 #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
 #[test]
+fn plz_lazy_pe_record_hot_and_bounded_prefetch() {
+    use std::{io::Read, process::Stdio};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cl = find_msvc_tools::find_tool("x86_64", "cl.exe").unwrap();
+    let command = |program: &std::ffi::OsStr| {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(root);
+        for (key, value) in cl.env() {
+            if key != "PATH" {
+                cmd.env(key, value);
+            }
+        }
+        cmd
+    };
+    let clang = env::var_os("PACKLD_CLANG").unwrap_or_else(|| "clang".into());
+    assert!(
+        command(&clang)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-ffreestanding",
+                "-O2",
+                "-c"
+            ])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_profile.c"))
+            .args(["-o", "profile.obj"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let exe = root.join("profile.exe");
+    assert!(
+        cl.to_command()
+            .current_dir(root)
+            .args(["/nologo", "/O2", "/MT"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_dump.c"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let link = |mode: &str, jobs: &str, budget: Option<&str>, record: bool| {
+        let mut cmd = command(packld().as_os_str());
+        if record {
+            cmd.env("PACKLD_RECORD_PROFILE", "1");
+        } else {
+            cmd.env("PACKLD_STARTUP_PROFILE", "order.txt")
+                .env("PACKLD_HOT_EAGER", "128K");
+        }
+        if let Some(cap) = budget {
+            cmd.env("PACKLD_PREFETCH_BUDGET", cap);
+        }
+        let output = cmd
+            .env("PACKLD_TRACE", "1")
+            .env("PACKLD_LAZY_CODE", mode)
+            .env("PACKLD_DECODE_JOBS", jobs)
+            .args([
+                "/nologo",
+                "/entry:start",
+                "/subsystem:console",
+                "/nodefaultlib",
+                "/guard:no",
+                "/opt:noref,noicf",
+                "/out:profile.exe",
+                "profile.obj",
+                "kernel32.lib",
+            ])
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && trace.contains(&format!(
+                    "lazy_code={mode} lazy_chunks=128 lazy_entry_chunk=0 "
+                ))
+                && trace.contains(&format!("decode_jobs={jobs} ")),
+            "{output:?}"
+        );
+        assert_wx(&exe, true);
+        let bytes = fs::read(&exe).unwrap();
+        let pe = PeFile64::parse(bytes.as_slice()).unwrap();
+        for section in pe.section_table().iter() {
+            let size = section.virtual_size.get(LE);
+            match section.raw_name() {
+                b".pkmeta" => assert_eq!(size, if record { 832 } else { 320 }),
+                b".pkstub" => {
+                    // Allow for compiler variation, but keep the stub within two pages.
+                    eprintln!("x64 lazy stub {size} bytes");
+                    assert!(size <= 8192);
+                }
+                _ => {}
+            }
+        }
+    };
+    let run = |arg| {
+        let out = Command::new(&exe).arg(arg).output().unwrap();
+        assert!(out.status.success(), "{arg}: {out:?}");
+    };
+    link("on", "1", None, true);
+    let mut recording = Command::new(&exe)
+        .arg("R")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0];
+    recording
+        .stdout
+        .take()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"R");
+    let dump = Command::new(root.join("lazy_dump.exe"))
+        .arg(recording.id().to_string())
+        .output()
+        .unwrap();
+    assert!(recording.wait().unwrap().success());
+    assert!(dump.status.success(), "{dump:?}");
+    let order = String::from_utf8(dump.stdout).unwrap();
+    assert_eq!(
+        order.lines().collect::<Vec<_>>(),
+        ["119", "47", "98", "33", "102", "7", "65"]
+    );
+    fs::write(root.join("order.txt"), &order).unwrap();
+    link("on", "1", None, false);
+    run("H");
+    fs::write(
+        root.join("order.txt"),
+        format!("# startup\n0\n128\nbad\n0xffffffff\n119 # duplicate\n{order}"),
+    )
+    .unwrap();
+    link("prefetch", "4", Some("65537"), false);
+    for _ in 0..5 {
+        run("B");
+    }
+    link("prefetch", "4", None, false);
+    run("F");
+}
+
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+#[test]
 fn plz_lazy_pe_pool_prefetch_fault_budget_and_parallel_assets() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

@@ -7,10 +7,10 @@ use crate::{
         encoder::{self, Effort},
         shared,
     },
-    config::{Bcj, LazyCode},
+    config::{Bcj, LazyCode, Startup},
     pack::Target,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 pub(crate) const CHUNK: usize = 32 * 1024;
@@ -22,6 +22,8 @@ pub(crate) struct LazyLayout {
     pub mode: LazyCode,
     pub count: usize,
     pub entry: usize,
+    pub hot: usize,
+    priority: usize,
 }
 
 impl LazyLayout {
@@ -29,7 +31,12 @@ impl LazyLayout {
         if self.count == 0 {
             0
         } else {
-            CHUNKS_HEADER + 8 * (self.count + 1)
+            let extra = if self.priority == 0 {
+                0
+            } else {
+                8 * (1 + self.priority / 2)
+            };
+            CHUNKS_HEADER + 8 * (self.count + 1) + extra
         }
     }
 
@@ -62,6 +69,75 @@ impl LazyLayout {
             }
         }
         Ok(words)
+    }
+}
+
+// In PE the optional words following the index are the hot prefix length
+// and logical chunk IDs in first-touch order. Leave the legacy 0/1 flags
+// and table offset alone for plain demand paging and unbounded sweeps.
+struct Priority {
+    ids: Vec<usize>,
+    hot: usize,
+    sweep: bool,
+}
+
+impl Priority {
+    fn flags(&self) -> usize {
+        // runtime/lazy.h reserves bits 0 and 1 for a full sweep and a
+        // background priority pass respectively.
+        (self.ids.len() << 2)
+            | (usize::from(self.ids.len() > self.hot) << 1)
+            | usize::from(self.sweep)
+    }
+
+    fn new(layout: LazyLayout, base: usize, size: usize, startup: &Startup) -> Result<Self> {
+        let prefetch = layout.mode == LazyCode::Prefetch;
+        let sweep = prefetch && startup.prefetch_bytes.is_none();
+        let mut ids = Vec::new();
+        if let Some(path) = &startup.profile {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading PACKLD_STARTUP_PROFILE {path:?}"))?;
+            let mut seen = vec![false; layout.count];
+            for line in text.trim_start_matches('\u{feff}').lines() {
+                let token = line.split('#').next().unwrap().trim();
+                let id = if let Some(hex) = token
+                    .strip_prefix("0x")
+                    .or_else(|| token.strip_prefix("0X"))
+                {
+                    usize::from_str_radix(hex, 16)
+                        .ok()
+                        .and_then(|rva| rva.checked_sub(base))
+                        .filter(|&off| off < size)
+                        .map(|off| layout.swap(off / CHUNK))
+                } else {
+                    token.parse().ok()
+                };
+                if let Some(i) = id
+                    && i != 0
+                    && i < layout.count
+                    && !seen[i]
+                {
+                    seen[i] = true;
+                    ids.push(i);
+                }
+            }
+        }
+        let hot_limit = startup
+            .hot_bytes
+            .map_or(if prefetch { 0 } else { ids.len() }, |b| b / CHUNK);
+        let background = if prefetch {
+            startup.prefetch_bytes.map_or(ids.len(), |b| b / CHUNK)
+        } else {
+            0
+        };
+        let limit = (hot_limit + background).min(layout.count - 1);
+        if startup.profile.is_none() {
+            ids.extend(1..=limit);
+        } else {
+            ids.truncate(limit);
+        }
+        let hot = hot_limit.min(ids.len());
+        Ok(Self { ids, hot, sweep })
     }
 }
 
@@ -175,7 +251,19 @@ pub(super) fn lazy(
     mode: LazyCode,
     entry: usize,
 ) -> Result<Payload> {
-    let layout = LazyLayout {
+    lazy_with_startup(input, target, bcj, mode, entry, 0, &Startup::default())
+}
+
+pub(super) fn lazy_with_startup(
+    input: &[u8],
+    target: Target,
+    bcj: Bcj,
+    mode: LazyCode,
+    entry: usize,
+    base: usize,
+    startup: &Startup,
+) -> Result<Payload> {
+    let mut layout = LazyLayout {
         mode,
         count: input.len().div_ceil(CHUNK),
         entry: if entry < input.len() {
@@ -183,7 +271,11 @@ pub(super) fn lazy(
         } else {
             0
         },
+        ..Default::default()
     };
+    let priority = Priority::new(layout, base, input.len(), startup)?;
+    layout.hot = priority.hot;
+    layout.priority = priority.ids.len();
     let chunk = |i| {
         let off = layout.swap(i) * CHUNK;
         &input[off..(off + CHUNK).min(input.len())]
@@ -244,7 +336,7 @@ pub(super) fn lazy(
         input.len(),
         layout.entry,
         layout.count,
-        usize::from(mode == LazyCode::Prefetch),
+        priority.flags(),
         plan.header.len(),
         dictionary_size,
     ] {
@@ -260,6 +352,13 @@ pub(super) fn lazy(
         bytes.extend_from_slice(&u32::try_from(word)?.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
         offset += span;
+    }
+    if layout.priority != 0 {
+        bytes.extend_from_slice(&u32::try_from(layout.hot)?.to_le_bytes());
+        for i in priority.ids {
+            bytes.extend_from_slice(&u32::try_from(i)?.to_le_bytes());
+        }
+        bytes.resize(layout.index_size(), 0);
     }
     bytes.extend_from_slice(&plan.header);
     bytes.resize(bytes.len().next_multiple_of(8), 0);
@@ -382,6 +481,56 @@ fn arm_bl_at(bytes: &mut [u8], bias: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_rvas_respect_prefix_entry_swap_and_short_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.txt");
+        let base = 0x3000;
+        let size = 4 * CHUNK + 7;
+        let layout = LazyLayout {
+            mode: LazyCode::Prefetch,
+            count: 5,
+            entry: 2,
+            ..Default::default()
+        };
+        // Physical 2 is the entry, physical 0 is now logical 2.
+        std::fs::write(
+            &path,
+            "\u{feff}0x13000\n0X3001\n2\n0x2fff\n0x23007\n3\n0x23006 # last byte\n1\n",
+        )
+        .unwrap();
+        let mut startup = Startup {
+            profile: Some(path.into_os_string()),
+            hot_bytes: Some(2 * CHUNK + 5),
+            prefetch_bytes: Some(CHUNK),
+            ..Default::default()
+        };
+        let plan = Priority::new(layout, base, size, &startup).unwrap();
+        assert_eq!(plan.ids, [2, 3, 4]);
+        assert_eq!(plan.hot, 2);
+        assert_eq!(plan.flags(), 3 << 2 | 2);
+        startup.prefetch_bytes = None;
+        let plan = Priority::new(layout, base, size, &startup).unwrap();
+        assert_eq!(plan.ids, [2, 3, 4, 1]);
+        assert_eq!(plan.flags(), 4 << 2 | 3);
+        startup.profile = None;
+        startup.hot_bytes = None;
+        assert_eq!(
+            Priority::new(layout, base, size, &startup).unwrap().flags(),
+            1
+        );
+        startup.prefetch_bytes = Some(CHUNK - 1);
+        assert_eq!(
+            Priority::new(layout, base, size, &startup).unwrap().flags(),
+            0
+        );
+        startup.prefetch_bytes = Some(2 * CHUNK);
+        assert_eq!(
+            Priority::new(layout, base, size, &startup).unwrap().ids,
+            [1, 2]
+        );
+    }
 
     #[test]
     fn eager_and_lazy_are_independent_of_worker_count() {

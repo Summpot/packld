@@ -164,7 +164,37 @@ With `PACKLD_LAZY_CODE=prefetch`, one background thread also works through the r
 
 Startup restores all chunks eagerly when a debugger is present or the handler cannot be installed. Linux also falls back if tracing status is unavailable, the signal disposition or alternate stack is already in use, or the kernel page size cannot divide 32 KiB. Shared libraries, single-chunk images, ELF loads without a demonstrably code-only suffix and PE relocations crossing chunk boundaries retain eager restoration.
 
-`PACKLD_TRACE=1` reports the selected `lazy_code`, chunk count in `lazy_chunks`, physical index of logical chunk zero in `lazy_entry_chunk`, and `lazy_index_bytes` including the end marker. Chunk numbers are relative to the compressed suffix after `code_prefix`.
+`PACKLD_TRACE=1` reports the selected `lazy_code`, chunk count in `lazy_chunks`, physical index of logical chunk zero in `lazy_entry_chunk`, and `lazy_index_bytes` including the end marker and any priority list. Chunk numbers are relative to the compressed suffix after `code_prefix`.
+
+### Profile-guided Windows startup
+
+For a GUI, collect a profile just after the first frame. In a 64-bit Visual Studio developer command prompt, build the standalone reader once and set the recording options before linking your application.
+
+```bat
+cl /nologo /O2 tests\fixtures\c\lazy_dump.c
+set PACKLD_LAZY_CODE=on
+set PACKLD_RECORD_PROFILE=1
+```
+
+Relink with packld and run the application without a debugger. While it is still running, substitute its process ID for `1234` and run `lazy_dump.exe 1234 > startup.txt` in that prompt. Recording uses the first successful fault claim for each chunk. Only recording builds reserve a log in `.pkmeta` (four bytes per non-entry chunk). The reader takes a snapshot with `ReadProcessMemory`. The executable opens no profile files and imports no extra functions. A snapshot taken during concurrent faults stops at the first unpublished slot.
+
+Then relink with the same code layout and prefix. For example, these settings restore the first 32 profiled chunks before application startup and up to 64 more on a background thread.
+
+```bat
+set PACKLD_RECORD_PROFILE=
+set PACKLD_LAZY_CODE=prefetch
+set PACKLD_STARTUP_PROFILE=startup.txt
+set PACKLD_HOT_EAGER=1M
+set PACKLD_PREFETCH_BUDGET=2M
+```
+
+The profile is UTF-8 text, one decimal logical chunk ID or hexadecimal code RVA (such as `0x42100`) per line. The linker subtracts the compressed code base from RVAs and swaps the physical entry chunk with chunk zero. It keeps first occurrences in file order and skips comments starting with `#`, invalid lines, out-of-range values and the entry chunk. Regenerate the profile when the code layout changes.
+
+Both budgets count uncompressed bytes beyond the entry chunk and round down to whole 32 KiB chunks. `K` and `M` mean KiB and MiB. A bounded pass stops at the end of the profile even if budget remains. Without a profile, explicit budgets use ascending logical IDs. The limits apply to proactive restoration. Application demand can still bring in any cold chunk.
+
+- In `on` mode, a supplied profile defaults to entirely eager. Set `PACKLD_HOT_EAGER` to limit it. There is no background pass.
+- In `prefetch` mode, the eager budget defaults to zero. The worker processes the remaining profile in order. **Omitting `PACKLD_PREFETCH_BUDGET` requests a full sweep** after the priority pass and releases the handler and scratch pool. Set it to `0` to disable the background pass. A bounded pass leaves the handler installed and untouched pages inaccessible.
+- Hot chunks share the startup workers with data and assets. Each active decoder reuses a 128 KiB buffer. All helpers finish before the application runs. TLS callbacks, exports and `PACKLD_DECODE_JOBS=1` keep startup serial. ELF keeps its existing lazy and prefetch behavior.
 
 ### Eager startup cost
 
@@ -206,6 +236,10 @@ For single-worker eager PE startup, the linker selects a compact stub when all b
 | `PACKLD_SHUFFLE` | `1` | Try 32-bit delta encoding and byte shuffle on eligible read-only data |
 | `PACKLD_CODE_PREFIX` | `0` | Minimum native prefix in bytes for executable code |
 | `PACKLD_LAZY_CODE` | `off` | PLZ executable code restoration at startup (`off`), on first use (`on`), or on first use with one background worker (`prefetch`) |
+| `PACKLD_STARTUP_PROFILE` | unset | Windows lazy startup order file |
+| `PACKLD_HOT_EAGER` | profile in `on`, zero in `prefetch` | Windows eager prefix budget in bytes, K or M |
+| `PACKLD_PREFETCH_BUDGET` | full sweep | Windows background budget in bytes, K or M, independent of the eager prefix |
+| `PACKLD_RECORD_PROFILE` | `0` | Record Windows first touches in memory with `on` and no profile or budgets |
 | `PACKLD_CODE` | `auto` | `auto` or `off` for executable code compression |
 | `PACKLD_DATA` | `auto` | `auto`, `marked`, or `off` for pre-link data compression |
 | `PACKLD_MIN_BYTES` | Unset | Use the automatic 128 KiB budget, or set a per-section minimum of at least 4096 bytes |

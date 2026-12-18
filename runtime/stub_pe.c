@@ -81,6 +81,10 @@ typedef struct {
     uint32_t count;
     uint32_t asset_len;
     uint32_t asset_pos;
+#ifdef PACKLD_PLZ_LAZY
+    PkMeta *meta;
+    uint32_t next;
+#endif
     uint64_t cursor[96]; // PE section limit, enforced by the packer
 } PkQueue;
 
@@ -107,6 +111,10 @@ static void pk_assets(PkQueue *q) {
     }
 }
 
+#ifdef PACKLD_PLZ_LAZY
+static void pk_drain_hot(PkQueue *);
+#endif
+
 static uint32_t PK_MS_ABI pk_worker(void *arg) {
     PkQueue *q = arg;
     pk_assets(q);
@@ -127,10 +135,18 @@ static uint32_t PK_MS_ABI pk_worker(void *arg) {
             if (__atomic_compare_exchange_n(
                     &q->cursor[i], &cur, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
                 uint8_t *out = q->base + s->target_rva + s->native_prefix;
+#ifdef PACKLD_PLZ_LAZY
+                // Lazy code uses its own queue. Data sections never use BCJ.
+                pk_unpack_blocks(out + written, block.raw, src, block.span, pk_unshuffle);
+#else
                 pk_unpack_block(out + written, src, block, pk_unbcj);
+#endif
             }
         }
     }
+#ifdef PACKLD_PLZ_LAZY
+    pk_drain_hot(q);
+#endif
     return 0;
 }
 
@@ -179,6 +195,7 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     // drain both queues even if no helper can be started.
     PkQueue q = {
 #ifdef PACKLD_PLZ_LAZY
+        .meta = meta,
         .sections = sections + 1, .payload = payload, .base = base,
         .count = cfg->section_count - 1,
 #else
@@ -188,6 +205,9 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
         .assets = base + cfg->assets_rva,
         .asset_len = cfg->assets_len,
     };
+#ifdef PACKLD_PLZ_LAZY
+    pk_start_paging(cfg, meta, (const PkChunks *)payload, code);
+#endif
     void *handles[PK_MAX_JOBS - 1];
     unsigned count = 0;
     for (unsigned i = 1; i < n; ++i) {
@@ -254,7 +274,8 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
             __builtin_trap();
     }
 #ifdef PACKLD_PLZ_LAZY
-    pk_start_paging(cfg, meta);
+    if (!meta->debugger_present()) meta->handler = meta->add_handler(1, pk_veh);
+    if (!meta->handler) pk_prefetch(meta);
 #else
     meta->flush_icache(CURRENT_PROCESS, base + code->target_rva, code->map_size);
     // Unlocked pages leave the working set even when VirtualUnlock reports
@@ -285,7 +306,7 @@ PK_MS_ABI uintptr_t packld_pe_tls(void *module) {
         }
     }
 #ifdef PACKLD_PLZ_LAZY
-    if (!module && meta->handler && pk_chunks(cfg)->prefetch) {
+    if (!module && meta->handler && (pk_chunks(cfg)->prefetch & 3)) {
         void *thread = meta->create_thread(NULL, 0, pk_prefetch, meta, 0, NULL);
         if (thread) meta->close_handle(thread);
     }

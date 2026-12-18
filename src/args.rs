@@ -708,6 +708,7 @@ mod tests {
             shuffle: true,
             code: Code::Auto,
             lazy_code: crate::config::LazyCode::Off,
+            startup: Default::default(),
             data: Data::Auto,
             debug: DebugFormat::Auto,
             effort: Default::default(),

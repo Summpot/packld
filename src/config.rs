@@ -60,6 +60,7 @@ pub struct Config {
     pub flavor: Option<Flavor>,
     pub code: Code,
     pub lazy_code: LazyCode,
+    pub startup: Startup,
     pub bcj: Bcj,
     pub shuffle: bool,
     pub data: Data,
@@ -72,6 +73,34 @@ pub struct Config {
     pub deterministic: bool,
     pub trace: bool,
     pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Startup {
+    pub profile: Option<OsString>,
+    pub hot_bytes: Option<usize>,
+    pub prefetch_bytes: Option<usize>,
+    pub record: bool,
+}
+
+fn budget(key: &str) -> Result<Option<usize>> {
+    let s = value(key, "")?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let (digits, scale) = match s.as_bytes().last() {
+        Some(b'k' | b'K') => (&s[..s.len() - 1], 1024),
+        Some(b'm' | b'M') => (&s[..s.len() - 1], 1024 * 1024),
+        _ => (s.as_str(), 1),
+    };
+    let bytes = digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .with_context(|| {
+            format!("{key} expects bytes or an integer with K or M suffix, got {s:?}")
+        })?;
+    Ok(Some(bytes))
 }
 
 fn value(key: &str, default: &str) -> Result<String> {
@@ -124,6 +153,7 @@ impl Config {
                 trace,
                 code: Code::Off,
                 lazy_code: LazyCode::Off,
+                startup: Startup::default(),
                 bcj: Bcj::Off,
                 shuffle: false,
                 data: Data::Off,
@@ -152,6 +182,20 @@ impl Config {
             "prefetch" => LazyCode::Prefetch,
             _ => bail!("PACKLD_LAZY_CODE expects off, on or prefetch"),
         };
+        let startup = Startup {
+            profile: env::var_os("PACKLD_STARTUP_PROFILE").filter(|v| !v.is_empty()),
+            hot_bytes: budget("PACKLD_HOT_EAGER")?,
+            prefetch_bytes: budget("PACKLD_PREFETCH_BUDGET")?,
+            record: flag("PACKLD_RECORD_PROFILE", false)?,
+        };
+        ensure!(
+            !startup.record
+                || (lazy_code == LazyCode::On
+                    && startup.profile.is_none()
+                    && startup.hot_bytes.is_none()
+                    && startup.prefetch_bytes.is_none()),
+            "PACKLD_RECORD_PROFILE requires PACKLD_LAZY_CODE=on without a profile or budgets"
+        );
         let bcj = match value("PACKLD_BCJ", "auto")?.as_str() {
             "auto" => Bcj::Auto,
             "on" => Bcj::On,
@@ -204,6 +248,7 @@ impl Config {
             flavor,
             code,
             lazy_code,
+            startup,
             bcj,
             shuffle: flag("PACKLD_SHUFFLE", true)?,
             data,
