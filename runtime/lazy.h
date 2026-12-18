@@ -54,12 +54,18 @@ static void pk_decode_record(uint8_t *out, size_t len, size_t history,
     if (b.filtered) pk_unbcj_at(out, len, bias);
 }
 
-static void pk_decode_chunk(const PkChunks *c, uint32_t i, uint8_t *out, size_t len,
-                            const PkHistory *h) {
+// Right-align the actual (possibly short) history immediately before output.
+// PLZ starts both its output and literal cursors at or above out, and inverse
+// BCJ receives only [out, out + len). The prefix survives every decode.
+static void pk_prepare_scratch(uint8_t *scratch, const PkHistory *h) {
+    uint8_t *out = scratch + PK_HEAD;
+    memcpy(out - h->length, h->bytes, h->length);
+}
+
+static void pk_decode_chunk_prepared(const PkChunks *c, uint32_t i, uint8_t *out, size_t len,
+                                     const PkHistory *h) {
     size_t off = pk_record(c, i);
-    size_t history = h->length;
-    if (history) memcpy(out - history, h->bytes, history);
-    pk_decode_record(out, len, history, (const uint8_t *)c + off,
+    pk_decode_record(out, len, h->length, (const uint8_t *)c + off,
                      pk_record(c, i+1) - off, c->index[i].offset & 1 ? NULL : &h->model,
                      pk_chunk_offset(c, i));
 }
@@ -84,7 +90,7 @@ static void pk_init_history(const PkChunks *c, size_t raw, size_t len, PkHistory
     if (c->tables && !pk_plz_prepare(&h->model, base + index, c->tables)) __builtin_trap();
     size_t entry = pk_chunk_len(c, 0);
     h->length = 0;
-    pk_decode_chunk(c, 0, h->bytes, entry, h);
+    pk_decode_chunk_prepared(c, 0, h->bytes, entry, h);
     h->length = entry + c->dictionary;
     size_t span = pk_record(c, 0) - dict;
     if (c->dictionary) {
@@ -97,7 +103,9 @@ static void pk_init_history(const PkChunks *c, size_t raw, size_t len, PkHistory
 }
 
 // The winner publishes RX pages before the release store. A waiter can
-// arrive after publication if the OS has already queued its fault.
+// arrive after publication if the OS has already queued its fault. Only
+// wait on the same chunk. Keep the VEH and signal paths free of scheduler
+// calls, including when the winner is in the middle of publishing RX.
 static int pk_claim(uint8_t *state) {
     uint8_t expected = 0;
     if (__atomic_compare_exchange_n(state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))

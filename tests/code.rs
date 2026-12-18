@@ -86,6 +86,90 @@ fn plz_lazy_pe_faults_threads_tls_unwind_debugger_and_prefetch() {
 
 #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
 #[test]
+fn plz_lazy_pe_pool_prefetch_fault_budget_and_parallel_assets() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cl = find_msvc_tools::find_tool("x86_64", "cl.exe").unwrap();
+    let command = |program: &std::ffi::OsStr| {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(root);
+        for (key, value) in cl.env() {
+            if key != "PATH" {
+                cmd.env(key, value);
+            }
+        }
+        cmd
+    };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_stress.c");
+    let clang = env::var_os("PACKLD_CLANG").unwrap_or_else(|| "clang".into());
+    assert!(
+        command(&clang)
+            .args(["--target=x86_64-pc-windows-msvc", "-O2", "-c"])
+            .arg(source)
+            .args(["-o", "stress.obj"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut baseline = 0;
+    let mut fallback = 0;
+    for mode in ["on", "prefetch"] {
+        let exe = root.join(format!("{mode}.exe"));
+        let link = command(packld().as_os_str())
+            .env("PACKLD_TRACE", "1")
+            .env("PACKLD_LAZY_CODE", mode)
+            .env("PACKLD_DECODE_JOBS", "4")
+            .args([
+                "/nologo",
+                "/guard:no",
+                "/defaultlib:libcmt",
+                "/defaultlib:kernel32",
+                "stress.obj",
+            ])
+            .arg(format!("/out:{mode}.exe"))
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&link.stderr);
+        assert!(
+            link.status.success()
+                && trace.contains(&format!("lazy_code={mode} "))
+                && trace.contains("decode_jobs=4 ")
+                && trace.contains("parallel_assets=26 "),
+            "{link:?}"
+        );
+        assert_wx(&exe, true);
+        for _ in 0..5 {
+            let run = Command::new(&exe).arg(mode).output().unwrap();
+            assert!(run.status.success(), "{mode}: {run:?}");
+        }
+        // Prefetch may finish before main. Use the identical on-demand
+        // image's startup count as the baseline for both measurements.
+        let measure = |arg| {
+            let run = Command::new(&exe).args([mode, arg]).output().unwrap();
+            assert!(run.status.success(), "{mode} {arg}: {run:?}");
+            let counts = String::from_utf8(run.stdout).unwrap();
+            let (before, after) = counts.trim().split_once(' ').unwrap();
+            (
+                before.parse::<u32>().unwrap(),
+                after.parse::<u32>().unwrap(),
+            )
+        };
+        let (before, total) = measure("measure");
+        if mode == "on" {
+            baseline = before;
+            let (start, end) = measure("fallback");
+            fallback = end - start;
+        }
+        let faults = total.saturating_sub(baseline);
+        eprintln!("{mode} page faults above startup: {faults}, one-shot: {fallback}");
+        // Eight destination pages per chunk plus generous startup noise.
+        // Require at least eight fewer faults per chunk than one-shot.
+        assert!(faults < 128 * 22 && faults + 128 * 8 < fallback);
+    }
+}
+
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+#[test]
 fn pe_sections_restore_pointers_unwind_and_page_protections() {
     use object::{Object, ObjectSection};
     let tmp = TempDir::new().unwrap();

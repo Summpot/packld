@@ -24,6 +24,12 @@ typedef struct {
     uintptr_t info[15];
 } PkException;
 typedef int32_t(PK_MS_ABI *PkHandler)(PkException **);
+
+#define PK_LAZY_POOL 4
+typedef struct {
+    uintptr_t owner;
+    uint8_t *scratch;
+} PkScratchSlot;
 #endif
 
 typedef struct {
@@ -50,6 +56,7 @@ typedef struct {
     void *handler;
     PkHistory *history;
     uint32_t restored, faults;
+    PkScratchSlot pool[PK_LAZY_POOL];
     uint8_t states[];
 #endif
 } PkMeta;
@@ -160,9 +167,7 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     const PkRestoreSection *sections = (const PkRestoreSection *)(payload + cfg->payload_size);
     const PkRestoreSection *code = sections;
     uint32_t old;
-#ifdef PACKLD_PLZ_LAZY
-    const uint32_t first = 1;
-#elif defined(PACKLD_STUB_SINGLE)
+#ifdef PACKLD_STUB_SINGLE
     const uint32_t first = 0;
 #else
     const uint32_t first = 1;
@@ -173,8 +178,13 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     // A parallel image can still start on one CPU. The entry thread must
     // drain both queues even if no helper can be started.
     PkQueue q = {
+#ifdef PACKLD_PLZ_LAZY
+        .sections = sections + 1, .payload = payload, .base = base,
+        .count = cfg->section_count - 1,
+#else
         .sections = sections, .payload = payload, .base = base,
         .count = cfg->section_count,
+#endif
         .assets = base + cfg->assets_rva,
         .asset_len = cfg->assets_len,
     };
@@ -194,7 +204,7 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     for (uint32_t i = first; i < cfg->section_count; ++i) {
         const PkRestoreSection *s = &sections[i];
         uint8_t *out = base + s->target_rva + s->native_prefix;
-#if defined(PACKLD_PLZ_LAZY) || defined(PACKLD_STUB_SINGLE)
+#ifdef PACKLD_STUB_SINGLE
         pk_prepare(meta, base, s);
         pk_unpack_blocks(out, s->raw_size, payload + s->payload_off, s->payload_size, pk_unbcj);
 #endif
@@ -224,7 +234,7 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
             __builtin_memcpy_inline(base + rva, &value, sizeof(value));
         }
     }
-#if !defined(PACKLD_PLZ_LAZY) && !defined(PACKLD_STUB_SINGLE)
+#ifndef PACKLD_STUB_SINGLE
     const uint32_t *span = (const uint32_t *)(sections + cfg->section_count);
     for (uint32_t i = 0; i < cfg->seal_count; ++i, span += 2) {
         if (!meta->virtual_protect(base + span[0], span[1], PAGE_READONLY, &old))

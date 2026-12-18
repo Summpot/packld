@@ -79,8 +79,10 @@ static void pk_load_chunk(PkElfPages *p, uint32_t i) {
     uint8_t *scratch = pk_mmap(NULL, head + n, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS);
     uint8_t *out = scratch + head;
-    if (i) pk_decode_chunk(c, i, out, n, &p->history);
-    else memcpy(out, p->history.bytes, n);
+    if (i) {
+        pk_prepare_scratch(scratch, &p->history);
+        pk_decode_chunk_prepared(c, i, out, n, &p->history);
+    } else memcpy(out, p->history.bytes, n);
     pk_flush_icache((uintptr_t)out, n);
     pk_mprotect(out, n, PROT_READ | PROT_EXEC);
     intptr_t dst = pk_syscall6(SYS_MREMAP, (uintptr_t)out, n, n,
@@ -212,10 +214,11 @@ static void pk_start_paging(uintptr_t *sp, uint8_t *target, uint8_t *payload, si
         uint8_t *scratch = pk_mmap(NULL, PK_HEAD + PK_CHUNK, PROT_READ | PROT_WRITE,
                                    MAP_PRIVATE | MAP_ANONYMOUS);
         memcpy(target + pk_chunk_offset(c, 0), p->history.bytes, pk_chunk_len(c, 0));
+        pk_prepare_scratch(scratch, &p->history);
         for (uint32_t i = 1; i < c->count; ++i) {
-            uint8_t *out = scratch + PK_HEAD;
             size_t n = pk_chunk_len(c, i);
-            pk_decode_chunk(c, i, out, n, &p->history);
+            uint8_t *out = scratch + PK_HEAD;
+            pk_decode_chunk_prepared(c, i, out, n, &p->history);
             memcpy(target + pk_chunk_offset(c, i), out, n);
         }
         pk_munmap(scratch, PK_HEAD + PK_CHUNK);

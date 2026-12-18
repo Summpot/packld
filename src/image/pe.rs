@@ -256,12 +256,14 @@ pub fn pack(
     let lazy = config.lazy_code != LazyCode::Off
         && u16_le(bytes, coff_off + 18) & IMAGE_FILE_DLL == 0
         && text_bytes.len() > blocks::CHUNK;
-    let decode_jobs = if lazy
-        || !orig_tls_cbs.is_empty()
+    let decode_jobs = if !orig_tls_cbs.is_empty()
         || u16_le(bytes, coff_off + 18) & IMAGE_FILE_DLL != 0
         || dir(0).0 != 0
     {
         1
+    } else if lazy {
+        // Only the Stage A batch uses workers. Its size is independent of .text.
+        config.decode_jobs
     } else {
         // Amortize thread startup across at least four full blocks per job.
         config
@@ -273,6 +275,11 @@ pub fn pack(
         assets::find(bytes, &sections, image_base).unwrap_or_default()
     } else {
         assets::Batch::default()
+    };
+    let decode_jobs = if lazy {
+        decode_jobs.min(assets.count.max(1))
+    } else {
+        decode_jobs
     };
 
     // Collect existing IMAGE_IMPORT_DESCRIPTORs (20 bytes each, excluding null terminator).
@@ -375,8 +382,8 @@ pub fn pack(
     for desc in &plan.descriptors {
         desc.append_to(&mut pkdata);
     }
-    // The eager worker stub reads the sealing spans after the descriptors.
-    // The compact and lazy stubs never claim a CRT batch.
+    // Parallel stubs (eager and lazy) read the sealing spans after the descriptors.
+    // The compact single-worker stub never claims a CRT batch.
     for &(rva, len) in &assets.seals {
         pkdata.extend_from_slice(&rva.to_le_bytes());
         pkdata.extend_from_slice(&len.to_le_bytes());
@@ -470,9 +477,8 @@ pub fn pack(
         put_u32(&mut pkmeta, 4, imp_dir_off.try_into()?);
     }
     if lazy {
-        // PkMeta includes the VEH handle, immutable history pointer and
-        // two counts. Mutable byte states are outside the read-only index.
-        pkmeta.resize(align_up(128 + chunks.count, 8), 0);
+        // PkMeta has four (owner, scratch) slots after the lazy counters.
+        pkmeta.resize(align_up(192 + chunks.count, 8), 0);
         if tls_cb_field_file_off.is_some()
             && pkmeta.len() % PAGE_SIZE + 8 * (2 + orig_tls_cbs.len()) > PAGE_SIZE
         {
