@@ -11,7 +11,7 @@ typedef struct __attribute__((packed)) {
     uint32_t payload_size, section_count, reloc_count;
     uint64_t preferred_base;
     uint32_t reloc_rva, decode_jobs;
-    uint32_t assets_rva, assets_len, assets_output_rva, assets_output_len;
+    uint32_t assets_rva, assets_len, seal_count, assets_trim_len;
 } PackldStubConfig;
 _Static_assert(sizeof(PackldStubConfig) == 60, "PE stub configuration");
 

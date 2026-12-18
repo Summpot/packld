@@ -13,6 +13,7 @@ pub(super) struct Plan {
     pub payload: Vec<u8>,
     pub descriptors: Vec<RestoreSection>,
     pub direct: bool,
+    decode_jobs: usize,
     target: Target,
 }
 
@@ -22,7 +23,7 @@ impl Plan {
         prefix: usize,
         code: blocks::Payload,
         target: Target,
-        single: bool,
+        decode_jobs: usize,
     ) -> Self {
         Self {
             descriptors: vec![RestoreSection {
@@ -36,7 +37,8 @@ impl Plan {
                 filter_kind: 0,
             }],
             payload: code.bytes,
-            direct: single && code.plz_direct,
+            direct: decode_jobs == 1 && code.plz_direct,
+            decode_jobs,
             target,
         }
     }
@@ -105,7 +107,8 @@ impl Plan {
                     } else {
                         original
                     };
-                    let compressed = blocks::compress(input, self.target, Bcj::Off, 1);
+                    let compressed =
+                        blocks::compress(input, self.target, Bcj::Off, self.decode_jobs);
                     let last = stop == end;
                     let removed = if last {
                         remaining.raw_size - prefix

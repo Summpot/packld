@@ -553,6 +553,79 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
     }
 }
 
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+#[test]
+fn eager_pe_mixed_assets_unwind_and_trim_sources() {
+    use object::{LittleEndian as LE, read::pe::PeFile64};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut state = 17u32;
+    let noise: Vec<_> = (0..32768)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect();
+    fs::write(root.join("noise.bin"), noise).unwrap();
+    run(program("clang", root)
+        .args(["-O2", "-c"])
+        .arg(source("eager_pe.c"))
+        .args(["-o", "eager.obj"]));
+    for (name, jobs, delay) in [("mixed", "2", false), ("delay", "1", true)] {
+        let exe = format!("{name}.exe");
+        let mut cmd = program(PACKLD, root);
+        cmd.env("PACKLD_TRACE", "1")
+            .env("PACKLD_DATA", "marked")
+            .env("PACKLD_DECODE_JOBS", jobs)
+            .args([
+                "/nologo",
+                "/guard:no",
+                "/dynamicbase",
+                "/defaultlib:libcmt",
+                "kernel32.lib",
+                "version.lib",
+                "psapi.lib",
+                "eager.obj",
+            ])
+            .arg(format!("/out:{exe}"));
+        if delay {
+            cmd.args(["/delayload:version.dll", "delayimp.lib"]);
+        }
+        let log = run(&mut cmd);
+        let trace = String::from_utf8_lossy(&log.stderr);
+        let batch = if delay { 0 } else { 3 };
+        assert!(
+            trace.contains(&format!("parallel_assets={batch} ")),
+            "{trace}"
+        );
+        let bytes = fs::read(root.join(&exe)).unwrap();
+        let file = PeFile64::parse(bytes.as_slice()).unwrap();
+        let section = |name| file.section_by_name(name).unwrap();
+        assert_eq!(section(".pkld").data().unwrap()[0], u8::from(!delay));
+        assert!(section(".text").data().unwrap().is_empty());
+        assert_eq!(
+            file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+                .is_some(),
+            delay
+        );
+        if !delay {
+            assert!(section(".pdata").data().unwrap().is_empty());
+            assert!(section(".rdata").data().unwrap().len() < 256 * 1024);
+        }
+        let meta = section(".pkmeta").data().unwrap();
+        let trim = u32::from_le_bytes(meta[4..8].try_into().unwrap());
+        let imports = file
+            .data_directory(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)
+            .unwrap();
+        let data = section(".pkdata").address() - file.relative_address_base();
+        assert_eq!(
+            data + u64::from(trim),
+            u64::from(imports.virtual_address.get(LE))
+        );
+        run(&mut program(root.join(&exe), root));
+    }
+}
+
 #[cfg(target_env = "msvc")]
 #[test]
 fn pe_decode_jobs_respect_tls_and_native_prefix() {
@@ -653,12 +726,13 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
         let expected = [
             "VirtualProtect",
             "FlushInstructionCache",
+            "VirtualUnlock",
             "CreateThread",
             "WaitForSingleObject",
             "CloseHandle",
             "GetProcessAffinityMask",
         ];
-        assert_eq!(imports, &expected[..if cap > 1 { 6 } else { 2 }]);
+        assert_eq!(imports, &expected[..if cap > 1 { 7 } else { 3 }]);
         run(&mut program(root.join(&exe), root));
     }
 }

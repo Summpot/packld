@@ -192,6 +192,10 @@ packld_pe_tls:
     add rdx, r12
     mov r8d, [r14+12]
     call [rbx+16]
+    // PkMeta.trim_len stops at the page containing the import directory.
+    mov rcx, r13
+    mov edx, [rbx+4]
+    call [rbx+24]
     mov byte ptr [rbx], 2
 .Lwait:
     cmp dword ptr [rbx], 2
