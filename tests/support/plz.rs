@@ -8,6 +8,59 @@ fn compress(input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn plz_budgets_staged_literals_across_efforts_and_workers() {
+    use plz::encoder::Effort;
+    use rayon::prelude::*;
+
+    // Vary how often the next byte stays in the same group of 16.
+    // The weak dependency barely repays the Order-1 header. The strong
+    // one saves enough bytes to keep inline literals at every effort.
+    let inputs = [102, 156].map(|strength| {
+        let mut seed = 1u32;
+        let mut prev = 0;
+        (0..16384)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                prev = if seed >> 24 < strength {
+                    (prev & 48) | (seed as u8 & 15)
+                } else {
+                    seed as u8 & 63
+                };
+                prev
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut batch = Vec::new();
+    let mut spans = Vec::new();
+    for effort in [Effort::Max, Effort::Balanced, Effort::Fast] {
+        let encode = |jobs| {
+            effort
+                .pool(jobs, false)
+                .unwrap()
+                .install(|| inputs.par_iter().map(|v| compress(v)).collect::<Vec<_>>())
+        };
+        let blocks = encode(1);
+        assert_eq!(blocks, encode(8));
+        assert_eq!(
+            blocks[0][0],
+            if effort == Effort::Max { 0x55 } else { 0x50 }
+        );
+        assert_eq!(blocks[1][0], 0x55);
+        spans.push(blocks[0].len().next_multiple_of(8));
+        for (raw, packed) in inputs.iter().zip(blocks) {
+            assert_eq!(plz::decompress(&packed, raw.len()), *raw);
+            case(&mut batch, raw, &packed, true);
+        }
+    }
+    assert!(spans[0] < spans[1] && spans[1] <= spans[0] + spans[0] / 80);
+    assert!(spans[0] < spans[2] && spans[2] <= spans[0] + spans[0] * 3 / 200);
+    check(false, batch.clone());
+    check(true, batch);
+}
+
+#[test]
 fn all_efforts_round_trip_local_and_shared_history_in_rust_and_c() {
     use plz::{
         encoder::{self, Effort},

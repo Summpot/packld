@@ -184,7 +184,9 @@ If a linker order file or profile places frequently used functions first, set `P
 
 [Adaptive PLZ](src/codec/plz.md) is the only algorithm for static data and code. The `PACKLD_EFFORT` setting controls how much time the encoder spends searching. All settings use the same PLZ v5 format. You can leave `PACKLD_ALGORITHM` unset or set it to `plz`. Only ELF DWARF sections use zlib, through the pure Rust backend of `flate2`, so standard debugging tools can read them.
 
-`balanced` runs up to one backward parse and learns literal groups when fixed Order-1 tables are competitive. `fast` uses the initial parse and skips learned groups for individual blocks. `max` retains the 0.1.6 search with up to two backward parses and all eligible transform trials.
+`balanced` runs up to one backward parse and learns literal groups when fixed Order-1 tables are competitive. `fast` uses the initial parse and skips learned groups for individual blocks. `max` runs up to two backward parses, tries all eligible transforms and chooses the smallest candidate.
+
+For independently encoded blocks, `balanced` and `fast` can spend up to 1.25% and 1.5% respectively over the smallest eight-byte-aligned PLZ stream to reduce decode time. The encoder estimates work from sequence counts, table setup, literal mode and Order-1 escapes. When staged literals would cost too much space, `balanced` can keep more symbols in the primary Order-1 tables to avoid extra lookups. These decisions use integer counts and are independent of worker scheduling.
 
 With `PACKLD_TRACE=1`, both stages report `finder_ms`, `initial_parse_ms`, `reparse_ms`, `cluster_ms`, `rans_emit_ms`, `bcj_trial_ms`, `shuffle_trial_ms`, `dict_train_ms`, `shared_plan_ms` and `local_trials_ms`. These times include nested work and concurrent workers, so they can overlap. Use `prelink_ms` and `image_ms` for elapsed time.
 

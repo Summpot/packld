@@ -46,6 +46,17 @@ impl Effort {
         }
     }
 
+    // Bound the total trade across all modes and parses of this block.
+    pub(super) fn candidate_limit(self, smallest: usize) -> usize {
+        let span = smallest.next_multiple_of(8);
+        let extra = match self {
+            Self::Fast => span * 3 / 200,
+            Self::Balanced => span / 80,
+            Self::Max => return smallest,
+        };
+        span + extra / 8 * 8
+    }
+
     pub(super) fn depth(self) -> usize {
         match self {
             Self::Fast => 32,

@@ -305,6 +305,16 @@ impl Stream {
         sequences: &[SequenceCode],
         map: &[u8; 256],
     ) -> (Models, Models) {
+        self.order1_models(rans, sequences, map, false)
+    }
+
+    fn order1_models(
+        &self,
+        rans: &mut Rans,
+        sequences: &[SequenceCode],
+        map: &[u8; 256],
+        dense: bool,
+    ) -> (Models, Models) {
         rans.header.extend_from_slice(map);
         let runs: Vec<_> = self.first.iter().map(|&p| map[p as usize] >> 4).collect();
         let tables = rans.sequences(sequences, &self.align, &runs);
@@ -320,7 +330,10 @@ impl Stream {
             for b in 0..255 {
                 // A short stream has fewer chances to repay a row entry.
                 // Large streams retain symbols worth half a slot or more.
-                let rare = if self.literals.len() < 32768 {
+                let rare = if dense {
+                    // A quarter slot and two occurrences buy fewer serial escapes.
+                    u64::from(row[b]) * 1024 < u64::from(total) || row[b] < 2
+                } else if self.literals.len() < 32768 {
                     row[b] * 160 < total || row[b] < 8
                 } else {
                     u64::from(row[b]) * 512 < u64::from(total) || row[b] < 3
@@ -345,7 +358,8 @@ impl Stream {
         map: &[u8; 256],
         tables: &[Table],
         models: &[Table],
-    ) {
+    ) -> usize {
+        let mut escapes = 0;
         let mut end = self.literals.len();
         let mut align = self.align.as_slice();
         for (i, (item, &codes)) in parsed.iter().zip(sequences).enumerate().rev() {
@@ -354,6 +368,7 @@ impl Stream {
                 let row = &models[(map[self.contexts[end] as usize] & 15) as usize];
                 let b = self.literals[end] as usize;
                 if b == 255 || row[b].1 == 0 {
+                    escapes += 1;
                     rans.emit(3, LITERAL_LOG, models.last().unwrap()[b]);
                     rans.emit(3, 8, row[255]);
                 } else {
@@ -364,6 +379,7 @@ impl Stream {
             rans.sequence(codes, tables, &mut align, run as usize);
         }
         debug_assert!(align.is_empty() && end == 0);
+        escapes
     }
 
     fn record(&mut self, input: &[u8], parsed: &[Sequence]) -> Vec<SequenceCode> {
@@ -429,7 +445,8 @@ impl Stream {
         input: &[u8],
         parsed: &[Sequence],
         estimate: bool,
-    ) -> (Candidate, Option<Prices>) {
+        candidates: &mut Candidates,
+    ) -> Option<Prices> {
         let _timer = encoder::RANS_EMIT.time();
         let sequences = self.record(input, parsed);
         let (mut seq, mut tables) = Rans::staged(&sequences, &self.align);
@@ -453,35 +470,42 @@ impl Stream {
             });
         }
 
-        let fixed = 12 + dict.len() * 2 + seq.size() + self.extras.len() + 4 * LANES;
-        let span = |lit: &Rans| (fixed + lit.size()).next_multiple_of(8);
-        let (mut lit, mut byte_tables) = seq.literals(&self.literals, DIRECT);
+        let effort = Effort::current();
+        // Each match, even a two-byte one, runs the sequence loop. Phrases
+        // save entropy symbols but still have to expand all their matches.
+        let sequence_work = 6 * sequences.len() + 2 * symbols + self.align.len();
+        let n = self.literals.len();
+        let fixed = 28 + self.extras.len() + 2 * dict.len();
+        let mut baseline = usize::MAX;
         let mut mode = DIRECT;
-        for kind in [POSITION, PREVIOUS, DELTA] {
-            if kind != DELTA && self.literals.len() < 256 {
+        let mut byte_tables = Vec::new();
+        for kind in [DIRECT, POSITION, PREVIOUS, DELTA] {
+            if matches!(kind, POSITION | PREVIOUS) && n < 256 {
                 continue;
             }
-            let residual = kind == DELTA;
-            let bytes = if residual {
+            let bytes = if kind == DELTA {
                 &self.residuals
             } else {
                 &self.literals
             };
-            let (trial, models) = seq.literals(bytes, kind);
-            let penalty = if residual {
-                (bytes.len() / 16).min(span(&lit) / 40)
-            } else {
-                0
-            };
-            if span(&trial) + penalty < span(&lit) {
-                lit = trial;
-                byte_tables = models;
+            let (lit, models) = seq.literals(bytes, kind);
+            let size = seq.size() + lit.size();
+            if size < baseline {
+                baseline = size;
                 mode = kind;
+                byte_tables = models;
             }
+            let work =
+                sequence_work + literal_work(kind, n, 0, seq.header.len() + lit.header.len());
+            candidates.add(fixed + size, work, || {
+                self.finish(kind, tokens, &dict, &seq, lit)
+            });
         }
+        // Price the next parse from the smallest model. A speed preference
+        // must not suppress a competitive learned map or change its prices.
+        let mut smallest = baseline;
         let mut map = [0; 256];
-        if self.literals.len() >= 1024 && dict.is_empty() {
-            let effort = Effort::current();
+        if n >= 1024 && dict.is_empty() {
             let learn_runs = || {
                 let runs: Vec<_> = sequences.iter().map(|s| s[0]).collect();
                 contexts::cluster(&self.first, &runs, 4)
@@ -491,16 +515,15 @@ impl Stream {
             } else {
                 [0; 256]
             };
-            let baseline = seq.size() + lit.size();
             // Both maps index the actual predecessor, including the last
             // byte of a match. Compare high bits with learned groups using
             // the complete header and refill stream of each candidate.
-            let fixed = std::array::from_fn(|p| (p as u8) >> (8 - ORDER_BITS));
-            let mut compare = |group: [u8; 256], ll: [u8; 256]| {
-                let trial_map = std::array::from_fn(|p| group[p] | (ll[p] << 4));
+            let high_bits = std::array::from_fn(|p| (p as u8) >> (8 - ORDER_BITS));
+            let mut compare = |trial_map: [u8; 256], dense| {
                 let mut order = Rans::new([INITIAL; LANES]);
-                let (seq_models, models) = self.train_order1(&mut order, &sequences, &trial_map);
-                self.emit_order1(
+                let (seq_models, models) =
+                    self.order1_models(&mut order, &sequences, &trial_map, dense);
+                let escapes = self.emit_order1(
                     &mut order,
                     &sequences,
                     parsed,
@@ -509,19 +532,25 @@ impl Stream {
                     &models,
                 );
                 let size = order.size();
-                if size < seq.size() + lit.size() {
+                if size < smallest {
+                    smallest = size;
                     mode = ORDER1;
-                    seq = Rans::new(order.states);
-                    lit = order;
                     map = trial_map;
                     tables = seq_models;
                     byte_tables = models;
                 }
-                size
+                let work =
+                    sequence_work + literal_work(ORDER1, n, escapes, order.header.len() - 256);
+                candidates.add(fixed + size, work, || {
+                    self.finish(ORDER1, tokens, &[], Rans::new(order.states), order)
+                });
+                (size, escapes)
             };
             // A fixed row trial includes the map and escape-table costs.
             // Give learned rows 3% headroom to recover a small deficit.
-            let size = compare(fixed, ll);
+            let combine =
+                |group: [u8; 256], ll: [u8; 256]| std::array::from_fn(|p| group[p] | (ll[p] << 4));
+            let (size, _) = compare(combine(high_bits, ll), false);
             if effort == Effort::Max
                 || (effort == Effort::Balanced && size <= baseline + baseline / 32)
             {
@@ -530,20 +559,35 @@ impl Stream {
                 } else {
                     learn_runs()
                 };
-                compare(
+                let learned = combine(
                     contexts::cluster(&self.contexts, &self.literals, 1 << ORDER_BITS),
                     ll,
                 );
+                let (size, escapes) = compare(learned, false);
+                // On code, staging can cost 4–6%. Try a denser primary
+                // table on the final pass when escapes are frequent.
+                if effort == Effort::Balanced
+                    && !estimate
+                    && n >= 32768
+                    && size < baseline
+                    && escapes * 32 >= n
+                {
+                    compare(learned, true);
+                }
             }
         }
-        let delta = mode == DELTA;
-        let prices = estimate.then(|| Prices::new(&tables, &byte_tables, mode, parsed, map));
-        let out = self.finish(mode, tokens, &dict, seq, lit);
-        let work = symbols + sequences.len() + self.literals.len() * (1 + usize::from(delta));
-        (Candidate { bytes: out, work }, prices)
+        estimate.then(|| Prices::new(&tables, &byte_tables, mode, parsed, map))
     }
 
-    fn finish(&self, mode: u8, tokens: usize, dict: &[u16], seq: Rans, lit: Rans) -> Vec<u8> {
+    fn finish(
+        &self,
+        mode: u8,
+        tokens: usize,
+        dict: &[u16],
+        seq: impl std::borrow::Borrow<Rans>,
+        lit: Rans,
+    ) -> Vec<u8> {
+        let seq = seq.borrow();
         let mut out =
             Vec::with_capacity(28 + self.extras.len() + seq.size() + lit.size() + dict.len() * 2);
         out.push(mode);
@@ -562,7 +606,7 @@ impl Stream {
             .words
             .into_iter()
             .rev()
-            .chain(seq.words.into_iter().rev())
+            .chain(seq.words.iter().rev().copied())
         {
             out.extend_from_slice(&word.to_le_bytes());
         }
@@ -573,23 +617,69 @@ impl Stream {
     }
 }
 
+// Relative costs calibrated on 256 KiB Winc and Argus blocks with the
+// x86-64 PE stub. SIMD staging costs about half as much per byte as the
+// predecessor chain. An escape adds a branch and a dependent lookup.
+// Table setup scales with both encoded frequencies and expanded slots.
+// The ten sequence tables have the same slot count in every candidate.
+fn literal_work(mode: u8, n: usize, escapes: usize, header: usize) -> usize {
+    let (cost, slots) = match mode {
+        ORDER1 => (4, 16 * 256 + 512),
+        DELTA => (4, 512), // SIMD followed by scalar prediction
+        POSITION | PREVIOUS => (2, 4 * 512),
+        _ => (2, 512),
+    };
+    cost * n + 6 * escapes + 3 * header + slots / 2
+}
+
 struct Candidate {
     bytes: Vec<u8>,
-    work: usize,
+    score: usize,
 }
 
 impl Candidate {
-    // If two encodings are within 1/128 of each other, a reduction
-    // of at least 1/8 in decode operations takes priority over size.
     fn prefer(&self, other: &Self) -> bool {
-        let a = self.bytes.len().next_multiple_of(8);
-        let b = other.bytes.len().next_multiple_of(8);
-        if a.abs_diff(b) <= a.min(b) / 128
-            && self.work.abs_diff(other.work) * 8 >= self.work.max(other.work)
+        (self.score, self.bytes.len()) < (other.score, other.bytes.len())
+    }
+}
+
+#[derive(Default)]
+struct Candidates(Vec<Candidate>);
+
+impl Candidates {
+    fn add(&mut self, size: usize, work: usize, encode: impl FnOnce() -> Vec<u8>) {
+        // A later parse can lower the size floor. Keep smaller alternatives
+        // and apply one budget to the whole block, never to successive pairs.
+        let smallest = self.0.iter().map(|c| c.bytes.len()).fold(size, usize::min);
+        let limit = Effort::current().candidate_limit(smallest);
+        // Require a meaningful gain even inside the budget. One extra
+        // aligned byte should pay for more than an escape.
+        let score = work + 8 * size.next_multiple_of(8);
+        if size > limit
+            || self
+                .0
+                .iter()
+                .any(|c| c.bytes.len() <= size && c.score <= score)
         {
-            return self.work < other.work;
+            return;
         }
-        (a, self.work, self.bytes.len()) < (b, other.work, other.bytes.len())
+        self.0
+            .retain(|c| c.bytes.len() <= limit && (c.bytes.len() < size || c.score < score));
+        let bytes = encode();
+        debug_assert_eq!(bytes.len(), size);
+        self.0.push(Candidate { bytes, score });
+    }
+
+    fn smallest(&self) -> usize {
+        self.0.iter().map(|c| c.bytes.len()).min().unwrap()
+    }
+
+    fn select(self) -> Vec<u8> {
+        self.0
+            .into_iter()
+            .reduce(|a, b| if b.prefer(&a) { b } else { a })
+            .unwrap()
+            .bytes
     }
 }
 
@@ -640,34 +730,34 @@ pub(super) fn compress_indexed(
             distance: 1,
         }]
     };
+    let mut candidates = Candidates::default();
     if finder.sparse() {
-        return stream().encode(bytes, &literals(), false).0.bytes;
+        stream().encode(bytes, &literals(), false, &mut candidates);
+        return candidates.select();
     }
     let initial = finder.parse();
     let runs = initial.len();
-    let (mut best, prices) = stream().encode(bytes, &initial, passes > 0);
-    if runs <= 1 || (runs * 8 >= input.len() && best.bytes.len() * 32 <= input.len()) {
-        return best.bytes;
+    let prices = stream().encode(bytes, &initial, passes > 0, &mut candidates);
+    let initial_size = candidates.smallest();
+    if runs <= 1 || (runs * 8 >= input.len() && initial_size * 32 <= input.len()) {
+        return candidates.select();
     }
     // A literal-only alternative avoids matches that cost more than the
     // information they replace, particularly for small alphabets.
-    if best.bytes.len() * 4 >= input.len() && runs * 64 >= input.len() {
-        let (candidate, _) = stream().encode(bytes, &literals(), false);
-        if candidate.prefer(&best) {
-            if candidate.bytes.len() * 16 < best.bytes.len() * 15 {
-                return candidate.bytes;
-            }
-            best = candidate;
+    if initial_size * 4 >= input.len() && runs * 64 >= input.len() {
+        stream().encode(bytes, &literals(), false, &mut candidates);
+        if candidates.smallest() * 16 < initial_size * 15 {
+            return candidates.select();
         }
     }
-    if best.bytes.len() > limit * 2 || (runs * 256 < input.len() && best.bytes.len() >= input.len())
-    {
-        return best.bytes;
+    let size = candidates.smallest();
+    if size > limit * 2 || (runs * 256 < input.len() && size >= input.len()) {
+        return candidates.select();
     }
     // Freeze the model during each backwards pass. Reprice from the
     // actual serialized parse, including the new recent-distance history.
     let Some(mut prices) = prices else {
-        return best.bytes;
+        return candidates.select();
     };
     let mut previous = initial;
     for pass in 0..passes {
@@ -675,16 +765,13 @@ pub(super) fn compress_indexed(
         if parsed == previous {
             break;
         }
-        let (candidate, updated) = stream().encode(bytes, &parsed, pass + 1 < passes);
-        if candidate.prefer(&best) {
-            best = candidate;
-        }
+        let updated = stream().encode(bytes, &parsed, pass + 1 < passes, &mut candidates);
         if let Some(next) = updated {
             prices = next;
             previous = parsed;
         }
     }
-    best.bytes
+    candidates.select()
 }
 
 #[cfg(test)]
@@ -699,6 +786,23 @@ pub(super) fn try_decompress(input: &[u8], size: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(super) fn decompress(input: &[u8], size: usize) -> Vec<u8> {
     try_decompress(input, size).expect("invalid PLZ stream")
+}
+
+#[cfg(test)]
+#[test]
+fn plz_decode_budget_tracks_the_smallest_parse() {
+    // 8000 bytes leaves 100 bytes in Balanced, or 96 after alignment.
+    // The fastest stream fits against the middle parse only.
+    for sizes in [[8097, 8096, 8000], [8000, 8096, 8097]] {
+        let mut candidates = Candidates::default();
+        for size in sizes {
+            let work = (8100 - size) * 100;
+            candidates.add(size, work, || vec![0; size]);
+        }
+        assert_eq!(candidates.select().len(), 8096);
+    }
+    assert_eq!(Effort::Max.candidate_limit(7999), 7999);
+    assert_eq!(Effort::Fast.candidate_limit(7999), 8120);
 }
 
 #[cfg(test)]
