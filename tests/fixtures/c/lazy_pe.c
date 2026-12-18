@@ -106,9 +106,13 @@ int main(int argc, char **argv) {
     const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)(base + __ImageBase.e_lfanew);
     const IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
     const BYTE *meta = NULL;
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+    DWORD chunks = 0;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (!memcmp(s[i].Name, ".pkmeta", 7)) meta = base + s[i].VirtualAddress;
-    if (!meta) return 8;
+        if (!memcmp(s[i].Name, ".pkdata", 7))
+            chunks = ((const DWORD *)(base + s[i].VirtualAddress))[2];
+    }
+    if (!meta || chunks < 8) return 8;
     if (!prefetch && !debug) {
         const BYTE *history = *(const BYTE *const *)(meta + 112);
         if (!history || protection(history) != PAGE_READONLY) return 12;
@@ -117,6 +121,12 @@ int main(int argc, char **argv) {
         void *volatile *handler = (void *volatile *)(meta + 104);
         for (int i = 0; i < 5000 && *handler; ++i) Sleep(1);
         if (*handler) return 9;
+    }
+    if (debug || prefetch) {
+        if (*(void *const *)(meta + 112) || *(const DWORD *)(meta + 120) != chunks) return 13;
+        if (debug && *(const DWORD *)(meta + 124)) return 14;
+        for (DWORD i = 0; i < chunks; ++i)
+            if (meta[192 + i] != 2) return 15;
     }
     if (protection(untouched) != (debug || prefetch ? PAGE_EXECUTE_READ : PAGE_NOACCESS)) return 10;
     for (DWORD i = 0; i < nt->OptionalHeader.SizeOfImage; i += 4096)

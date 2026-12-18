@@ -24,6 +24,12 @@ typedef struct {
     uintptr_t info[15];
 } PkException;
 typedef int32_t(PK_MS_ABI *PkHandler)(PkException **);
+
+#define PK_LAZY_POOL 4
+typedef struct {
+    uintptr_t owner;
+    uint8_t *scratch;
+} PkScratchSlot;
 #endif
 
 typedef struct {
@@ -47,6 +53,7 @@ typedef struct {
     void *handler;
     PkHistory *history;
     uint32_t restored, faults;
+    PkScratchSlot pool[PK_LAZY_POOL];
     uint8_t states[];
 #endif
 } PkMeta;
@@ -142,9 +149,7 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     const PkRestoreSection *sections = (const PkRestoreSection *)(payload + cfg->payload_size);
     const PkRestoreSection *code = sections;
     uint32_t old;
-#ifdef PACKLD_PLZ_LAZY
-    const uint32_t first = 1;
-#elif defined(PACKLD_STUB_SINGLE)
+#ifdef PACKLD_STUB_SINGLE
     const uint32_t first = 0;
 #else
     const uint32_t first = 1;
@@ -152,9 +157,11 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     // A parallel image can still start on one CPU. The entry thread must
     // drain both queues even if no helper can be started.
     PkQueue q = {
+#ifndef PACKLD_PLZ_LAZY
         .src = payload + code->payload_off,
         .out = base + code->target_rva + code->native_prefix,
         .src_len = code->payload_size, .out_size = code->raw_size,
+#endif
         .assets = base + cfg->assets_rva,
         .asset_len = cfg->assets_len,
     };
