@@ -262,7 +262,7 @@ pub fn pack(
     {
         1
     } else if lazy {
-        // Only the Stage A batch uses workers. Its size is independent of .text.
+        // Limit by the actual asset and hot chunk counts below.
         config.decode_jobs
     } else {
         // Amortize thread startup across at least four full blocks per job.
@@ -275,11 +275,6 @@ pub fn pack(
         assets::find(bytes, &sections, image_base).unwrap_or_default()
     } else {
         assets::Batch::default()
-    };
-    let decode_jobs = if lazy {
-        decode_jobs.min(assets.count.max(1))
-    } else {
-        decode_jobs
     };
 
     // Collect existing IMAGE_IMPORT_DESCRIPTORs (20 bytes each, excluding null terminator).
@@ -305,17 +300,24 @@ pub fn pack(
     }
 
     let code = if lazy {
-        blocks::lazy(
+        blocks::lazy_with_startup(
             text_bytes,
             target,
             config.bcj,
             config.lazy_code,
             entry_rva.wrapping_sub(text.virtual_addr + prefix),
+            text.virtual_addr + prefix,
+            &config.startup,
         )?
     } else {
         blocks::compress(text_bytes, target, config.bcj, decode_jobs)
     };
     let chunks = code.lazy;
+    let decode_jobs = if lazy {
+        decode_jobs.min(assets.count.max(chunks.hot).max(1))
+    } else {
+        decode_jobs
+    };
     let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
     let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs);
     let mut layout = if section_align == PAGE_SIZE
@@ -479,6 +481,13 @@ pub fn pack(
     if lazy {
         // PkMeta has four (owner, scratch) slots after the lazy counters.
         pkmeta.resize(align_up(192 + chunks.count, 8), 0);
+        if config.startup.record {
+            // The eager trim length is unused by the lazy stub. A nonzero
+            // offset selects an aligned first-touch log after the states.
+            let offset = pkmeta.len();
+            put_u32(&mut pkmeta, 4, offset.try_into()?);
+            pkmeta.resize(align_up(offset + 4 * (chunks.count - 1), 8), 0);
+        }
         if tls_cb_field_file_off.is_some()
             && pkmeta.len() % PAGE_SIZE + 8 * (2 + orig_tls_cbs.len()) > PAGE_SIZE
         {
