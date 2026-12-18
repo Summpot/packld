@@ -310,7 +310,7 @@ pub fn pack(
     };
     let chunks = code.lazy;
     let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
-    let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs == 1);
+    let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs);
     let mut layout = if section_align == PAGE_SIZE
         && file_align <= PAGE_SIZE
         && let Some(ranges) =
@@ -375,10 +375,18 @@ pub fn pack(
     for desc in &plan.descriptors {
         desc.append_to(&mut pkdata);
     }
+    // The eager worker stub reads the sealing spans after the descriptors.
+    // The compact and lazy stubs never claim a CRT batch.
+    for &(rva, len) in &assets.seals {
+        pkdata.extend_from_slice(&rva.to_le_bytes());
+        pkdata.extend_from_slice(&len.to_le_bytes());
+    }
     pkdata.extend_from_slice(&chunk_replay);
     let relocs_off = pkdata.len();
     pkdata.extend_from_slice(&replay);
-    pkdata.resize(align_up(pkdata.len(), 8), 0);
+    // Only eager payloads, descriptors and replay gaps expire at entry.
+    // Keep all loader-visible tables on separate pages from that prefix.
+    pkdata.resize(align_up(pkdata.len(), if lazy { 8 } else { PAGE_SIZE }), 0);
 
     let imp_dir_off = pkdata.len();
     let new_imp_dir_size = orig_imports.len() + 20 + 20;
@@ -401,13 +409,11 @@ pub fn pack(
         b"RemoveVectoredExceptionHandler\0",
         b"IsDebuggerPresent\0",
     ];
-    let imports = if lazy {
-        &imports[..]
-    } else if decode_jobs > 1 {
-        &imports[..6]
-    } else {
-        &imports[..2]
-    };
+    let mut imports = imports.to_vec();
+    if !lazy {
+        imports.truncate(if decode_jobs > 1 { 6 } else { 2 });
+        imports.insert(2, b"VirtualUnlock\0");
+    }
     let ilt_off = pkdata.len();
     pkdata.resize(ilt_off + (imports.len() + 1) * 8, 0);
 
@@ -458,8 +464,11 @@ pub fn pack(
     };
 
     let pkmeta_rva = align_up(pkdata_rva + pkdata_vsize_est, section_align);
-    // State + padding, then the null-terminated IAT. Unused slots stay zero.
+    // State + eager trim length, then the null-terminated IAT.
     let mut pkmeta = vec![0u8; 8 + (imports.len() + 1) * 8];
+    if !lazy {
+        put_u32(&mut pkmeta, 4, imp_dir_off.try_into()?);
+    }
     if lazy {
         // PkMeta includes the VEH handle, immutable history pointer and
         // two counts. Mutable byte states are outside the read-only index.
@@ -547,8 +556,8 @@ pub fn pack(
             decode_jobs as u32,
             assets.rva,
             assets.len,
-            assets.output_rva,
-            assets.output_len,
+            assets.seals.len().try_into()?,
+            assets.trim_len,
         ];
         for (i, value) in extra.into_iter().enumerate() {
             put_u32(&mut pkstub, stub.cfg_offset + 36 + 4 * i, value);
@@ -561,7 +570,10 @@ pub fn pack(
     let new_hdr_end = sec_table_off + new_sec_count * 40;
     let first_data_off = align_up(new_hdr_end.max(size_of_headers), file_align);
 
+    // Each restore descriptor owns a distinct section of the final layout.
+    // The worker stub reserves one block cursor per possible PE section.
     if new_sec_count > 96
+        || plan.descriptors.len() > num_sections
         || first_data_off > sections[0].virtual_addr
         || pkmeta_rva + pkmeta.len() + section_align > u32::MAX as usize
     {

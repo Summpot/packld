@@ -6,7 +6,8 @@ typedef unsigned char byte;
 
 #ifdef _WIN32
 __declspec(dllimport) int __stdcall VirtualProtect(void *, size_t, unsigned long, unsigned long *);
-// The PE image pass may hand the complete read-only stream to the entry
+__declspec(dllimport) int __stdcall VirtualUnlock(void *, size_t);
+// The PE image pass may hand the complete independent stream to the entry
 // workers. The low bit is set only in the resulting image, never in an object.
 // Keep this marker in sync with src/image/pe/assets.rs.
 #define PK_DATA_V1 UINT64_C(0x315441444c4b5000)
@@ -120,8 +121,18 @@ static void unpack(uintptr_t pos, uintptr_t end) {
 
 #ifdef _WIN32
 static int initialize(void) {
-    if (first != (PK_DATA_V1 | 1)) {
-        unpack((uintptr_t)&first + 8, (uintptr_t)&last);
+    uintptr_t start = (uintptr_t)&first;
+    uintptr_t end = (uintptr_t)&last;
+    if (first == (PK_DATA_V1 | 1)) {
+        // Checking the marker faulted the first page back in.
+        VirtualUnlock((void *)start, 4096);
+    } else {
+        unpack(start + 8, end);
+        // In a CRT-only image the linker can merge input sections. Trim
+        // only complete pages contained between our two sentinels.
+        start = (start + 4095) & ~(uintptr_t)4095;
+        end = (end + 8) & ~(uintptr_t)4095;
+        if (end > start) VirtualUnlock((void *)start, end - start);
     }
     return 0;
 }

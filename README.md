@@ -170,9 +170,11 @@ Startup restores all chunks eagerly when a debugger is present or the handler ca
 
 The default `PACKLD_LAZY_CODE=off` restores all compressed code before the application runs. A smaller file can still start more slowly from a warm file cache because the native loader only needs to bring in pages the application touches.
 
-On Windows the entry thread shares the blocks with up to seven helper threads. The link step allows one job per full MiB of compressed-region **input** (before compression), with a minimum of one. The startup code also respects the process affinity mask. Each worker builds its PLZ tables on the stack. If a thread cannot start, the other threads finish the queue. All helpers exit before relocation and the transition to executable pages.
+On Windows the entry thread shares code, data and unwind blocks with up to seven helper threads. The link step allows one job per full MiB of code selected for compression, with a minimum of one. The startup code also respects the process affinity mask. Each worker builds its PLZ tables on the stack. If a thread cannot start, the other threads finish the queue. After the helpers exit, the entry thread reconstructs the exception table, replays relocations and sets final page protections.
 
-On the MSVC path, a parallel executable can also restore read-only data on the same workers. The driver checks that at least two records with no data fixups cover the entire output section in disjoint page-aligned ranges. After all workers finish, the entry thread seals the section read-only in one call. The trace reports the record count as `parallel_assets`. In all other cases the usual data initializer handles the entire stream.
+On the MSVC path, a parallel executable can also restore read-only and writable Stage A records on the same workers. The driver checks that at least two records with no data fixups cover the entire output section in disjoint page-aligned ranges. The entry thread seals each contiguous run of read-only pages in one call. The trace reports the record count as `parallel_assets`. In all other cases the usual data initializer handles the entire stream.
+
+After eager restoration, the Windows stub calls `VirtualUnlock` on consumed source pages to trim the working set. The import directory and lookup tables start on a separate page. The compressed bytes remain mapped and can be paged back in.
 
 Images with TLS callbacks or exports use a single job. This keeps thread creation and waits out of loader callbacks. ELF startup remains single-threaded. Set `PACKLD_DECODE_JOBS=1` **when linking** to disable startup parallelism. The trace shows the image's job limit as `decode_jobs`. Changing `PACKLD_JOBS` only affects the build.
 
