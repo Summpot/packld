@@ -2,7 +2,7 @@ pub mod archive;
 mod coff;
 mod elf;
 
-use crate::config::{Data, DebugFormat};
+use crate::config::Data;
 use anyhow::{Result, ensure};
 
 include!(concat!(env!("OUT_DIR"), "/ranges.rs"));
@@ -116,7 +116,6 @@ pub struct Policy {
     pub min_bytes: usize,
     pub group_readonly: bool,
     pub data: Data,
-    pub debug: DebugFormat,
     pub shared: bool,
     pub native_aot: bool,
     pub local_cpu_features: bool,
@@ -171,7 +170,6 @@ pub struct Stats {
     pub assets: u64,
     pub fixups: u64,
     pub shuffle_saved: u64,
-    pub dwarf: u64,
     pub members: u64,
     pub raw: u64,
     pub packed: u64,
@@ -179,15 +177,11 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn section(&mut self, target: Target, before: usize, after: usize, data: bool) {
+    fn section(&mut self, target: Target, before: usize, after: usize) {
         self.target = Some(target);
         self.raw += before as u64;
         self.packed += after as u64;
-        if data {
-            self.assets += 1;
-        } else {
-            self.dwarf += 1;
-        }
+        self.assets += 1;
     }
 
     pub fn merge(&mut self, other: Self) -> Result<()> {
@@ -203,7 +197,6 @@ impl Stats {
         self.assets += other.assets;
         self.fixups += other.fixups;
         self.shuffle_saved += other.shuffle_saved;
-        self.dwarf += other.dwarf;
         self.members += other.members;
         self.keep.extend(other.keep);
         Ok(())
@@ -247,28 +240,25 @@ pub fn possible<'a>(
     magic: &[u8],
     policy: &Policy,
 ) -> bool {
+    if policy.data == Data::Off || size < policy.min_bytes {
+        return false;
+    }
     match Target::detect(magic) {
         Some(target) if target.windows() => {
-            policy.data != Data::Off
-                && size >= policy.min_bytes
-                && coff::possible(input, offset, size, magic, target, policy)
+            coff::possible(input, offset, size, magic, target, policy)
         }
-        Some(target) => {
-            size >= 4096
-                && (policy.debug != DebugFormat::Off
-                    || (policy.data != Data::Off && size >= policy.min_bytes))
-                && elf::possible(input, offset, size, target, policy)
-        }
+        Some(target) => elf::possible(input, offset, size, target, policy),
         None => false,
     }
 }
 
 pub fn object(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
+    if policy.data == Data::Off || bytes.len() < policy.min_bytes {
+        return Ok(None);
+    }
     match Target::detect(bytes) {
         Some(Target::LinuxX64 | Target::LinuxArm64) => elf::transform(bytes, policy),
-        Some(target @ (Target::WindowsX64 | Target::WindowsArm64))
-            if bytes.len() >= policy.min_bytes && policy.data != Data::Off =>
-        {
+        Some(target @ (Target::WindowsX64 | Target::WindowsArm64)) => {
             coff::transform(bytes, target, policy)
         }
         _ => Ok(None),

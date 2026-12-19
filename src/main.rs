@@ -29,8 +29,8 @@ fn main() {
             PACKLD_SHUFFLE=1|0           Try delta and byte shuffle for read-only tables\n\
             PACKLD_CODE_PREFIX=bytes     Keep a native prefix of the code section\n\
             PACKLD_CODE=auto|off         PACKLD_DATA=auto|marked|off\n\
-            PACKLD_MIN_BYTES=number      PACKLD_DEBUG=auto|zlib|off\n\
-            PACKLD_DETERMINISTIC=1       PACKLD_TRACE=1 PACKLD_DISABLE=1\n\
+            PACKLD_MIN_BYTES=number      PACKLD_DETERMINISTIC=1\n\
+            PACKLD_TRACE=1               PACKLD_DISABLE=1\n\
             Unset PACKLD_MIN_BYTES to group read-only tables by object (128 KiB).",
             env!("CARGO_PKG_VERSION")
         );

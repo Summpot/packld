@@ -117,12 +117,11 @@ fn cxx(root: &Path, output: &Path) -> Command {
 }
 
 #[test]
-fn plz_rejects_unsupported_algorithms_and_debug_formats() {
+fn plz_rejects_unsupported_algorithms() {
     let dir = tempfile::tempdir().unwrap();
     for (key, value, expected) in [
         ("PACKLD_ALGORITHM", "zstd", "expects plz"),
         ("PACKLD_ALGORITHM", "misa77", "expects plz"),
-        ("PACKLD_DEBUG", "zstd", "expects auto, zlib or off"),
     ] {
         let out = program(PACKLD, dir.path())
             .env(key, value)
@@ -1175,11 +1174,11 @@ fn thin_archive_keeps_relative_members_and_lazy_extraction() {
 }
 
 #[test]
-fn elf_debug_sections_are_independent_of_the_decoder_budget() {
+fn elf_threshold_preserves_debug_sections() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     // Two 64 KiB tables qualify together. An explicit per-section
-    // threshold excludes them without changing DWARF compression.
+    // threshold excludes them while leaving DWARF sections untouched.
     let mut noise = vec![0u8; 48 * 1024];
     blake3::Hasher::new().finalize_xof().fill(&mut noise);
     let init = format!("{noise:?}");
@@ -1217,17 +1216,17 @@ fn elf_debug_sections_are_independent_of_the_decoder_budget() {
                 .env("PACKLD_FLAVOR", "ld")
                 .env("PACKLD_REAL_LINKER", "ld.lld")
                 .env("PACKLD_TRACE", "1")
-                .env("PACKLD_DEBUG", "zlib")
                 .args(["-m", emulation, "-shared", "budget.o", "-o", "budget.so"]));
             let trace = String::from_utf8_lossy(&link.stderr);
-            assert!(
-                trace.contains(&format!("assets={count} ")) && !trace.contains("dwarf=0 "),
-                "{trace}"
-            );
+            assert!(trace.contains(&format!("assets={count} ")), "{trace}");
             let bytes = fs::read(root.join("budget.so")).unwrap();
             let file = object::File::parse(bytes.as_slice()).unwrap();
             let debug = file.section_by_name(".debug_info").unwrap();
-            assert!(debug.compressed_file_range().unwrap().uncompressed_size > debug.size());
+            let object::SectionFlags::Elf { sh_flags } = debug.flags() else {
+                panic!("expected ELF")
+            };
+            assert_eq!(sh_flags & u64::from(object::elf::SHF_COMPRESSED), 0);
+            assert!(debug.size() > 0);
             assert_eq!(file.section_by_name("packld_assets").is_some(), count != 0);
             if count == 0 {
                 let data = file.section_by_name(".rodata").unwrap().data().unwrap();
@@ -1255,30 +1254,22 @@ fn elf_dwarf_and_user_supplied_linker_options() {
     .unwrap();
     run(program("clang", root).args(["-g", "-c", "types.c", "-o", "types.o"]));
     let original = fs::read(root.join("types.o")).unwrap();
-    for format in ["auto", "zlib", "off"] {
+    for compress in [false, true] {
         let mut cmd = program(PACKLD, root);
         cmd.args(["types.o", "-o", "types"])
             .env("PACKLD_TRACE", "1");
-        if format == "off" {
-            cmd.env("PACKLD_DEBUG", "zlib")
-                .arg("-Wl,--compress-debug-sections=none");
-        } else {
-            cmd.env("PACKLD_DEBUG", format);
+        if compress {
+            cmd.arg("-Wl,--compress-debug-sections=zlib");
         }
-        let log = run(&mut cmd);
-        let log = String::from_utf8_lossy(&log.stderr);
-        assert_eq!(log.contains("dwarf=0 "), format == "off", "{log}");
+        run(&mut cmd);
         let binary = fs::read(root.join("types")).unwrap();
         let file = object::File::parse(binary.as_slice()).unwrap();
         let info = file.section_by_name(".debug_info").unwrap();
         let object::SectionFlags::Elf { sh_flags } = info.flags() else {
             panic!("expected ELF")
         };
-        assert_eq!(
-            sh_flags & u64::from(elf::SHF_COMPRESSED) != 0,
-            format != "off"
-        );
-        if format != "off" {
+        assert_eq!(sh_flags & u64::from(elf::SHF_COMPRESSED) != 0, compress);
+        if compress {
             let tag = u32::from_le_bytes(info.data().unwrap()[..4].try_into().unwrap());
             assert_eq!(tag, elf::ELFCOMPRESS_ZLIB);
         }
@@ -1416,7 +1407,6 @@ fn mutable_data_marked_only_and_nested_responses() {
             .arg("-o")
             .arg(&output)
             .env("PACKLD_TRACE", "1")
-            .env("PACKLD_DEBUG", "off")
             .env("PACKLD_ALGORITHM", "plz")
             .env("PACKLD_DATA", mode);
         let log = run(&mut cmd);

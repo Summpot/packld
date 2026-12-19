@@ -1,6 +1,6 @@
 use crate::{
     args::Plan,
-    config::{Config, DebugFormat, Flavor},
+    config::{Config, Flavor},
 };
 use std::{
     env,
@@ -86,7 +86,6 @@ fn musl_ld_args(args: &[OsString]) -> Option<Vec<OsString>> {
 }
 
 // Resolve the self-contained fallback before indexing inputs for staging.
-// rust-lld builds without zlib cannot read compressed DWARF objects.
 pub(super) fn rust_linker(
     plan: &mut Plan,
     config: &Config,
@@ -114,11 +113,6 @@ pub(super) fn rust_linker(
     } else {
         return None;
     };
-    if Path::new(cmd.get_program()).file_stem() == Some(OsStr::new("rust-lld"))
-        && plan.policy.debug == DebugFormat::Auto
-    {
-        plan.policy.debug = DebugFormat::Off;
-    }
     Some(cmd)
 }
 

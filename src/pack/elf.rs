@@ -3,7 +3,7 @@
 use super::{Changed, Policy, Stats, Target};
 use crate::{
     codec::{self, Field, RelocatedRecord, SlotStorage},
-    config::{Data, DebugFormat},
+    config::Data,
 };
 use anyhow::{Context, Result, ensure};
 use object::{
@@ -187,38 +187,27 @@ fn encode(
     }))
 }
 
-#[derive(Clone, Copy)]
-enum Payload {
-    Debug,
-    Data { readonly: bool },
-}
-
-fn payload(sh: &Sh, target: Target, policy: &Policy) -> Option<Payload> {
+fn data_section(sh: &Sh, target: Target, policy: &Policy) -> Option<bool> {
     let size = sh.sh_size.get(LE) as usize;
-    if sh.sh_type.get(LE) != SHT_PROGBITS || size < 4096 {
+    if policy.data == Data::Off
+        || sh.sh_type.get(LE) != SHT_PROGBITS
+        || size < policy.section_min(target, true)
+    {
         return None;
     }
     let flags = sh.sh_flags.get(LE);
-    let readonly = flags & u64::from(SHF_WRITE) == 0;
-    if policy.debug != DebugFormat::Off
-        && flags & u64::from(SHF_ALLOC | SHF_COMPRESSED | SHF_EXCLUDE) == 0
-    {
-        Some(Payload::Debug)
-    } else if policy.data != Data::Off
-        && flags & u64::from(SHF_ALLOC) != 0
+    if flags & u64::from(SHF_ALLOC) != 0
         && flags & !u64::from(SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN) == 0
-        // A .data.rel.ro input is writable until relocation. Its name is
-        // available only to the full parser, so use the lower bound here.
-        && size >= policy.section_min(target, true)
     {
-        Some(Payload::Data { readonly })
+        // A .data.rel.ro input is writable until relocation. Its name is
+        // available only to the full parser, so use the lower bound above.
+        Some(flags & u64::from(SHF_WRITE) == 0)
     } else {
         None
     }
 }
 
-/// Check only fixed-size headers. A possible debug section always needs a
-/// complete inspection, even if the data candidates miss the object budget.
+/// Check only fixed-size headers before reading or staging an object.
 pub(super) fn possible<'a>(
     input: impl object::read::ReadRef<'a>,
     offset: usize,
@@ -239,22 +228,18 @@ pub(super) fn possible<'a>(
     };
     let mut remaining = policy.min_bytes;
     for sh in sections {
-        match payload(sh, target, policy) {
-            Some(Payload::Debug) => return true,
-            Some(Payload::Data { .. }) => {
-                remaining = remaining.saturating_sub(sh.sh_size.get(LE) as usize);
-                if remaining == 0 {
-                    return true;
-                }
+        if data_section(sh, target, policy).is_some() {
+            remaining = remaining.saturating_sub(sh.sh_size.get(LE) as usize);
+            if remaining == 0 {
+                return true;
             }
-            None => {}
         }
     }
     false
 }
 
 pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
-    if bytes.len() < 4096 || (policy.debug == DebugFormat::Off && bytes.len() < policy.min_bytes) {
+    if policy.data == Data::Off || bytes.len() < policy.min_bytes {
         return Ok(None);
     }
     let file = ElfFile64::<LE>::parse(bytes)?;
@@ -276,7 +261,6 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     {
         return Ok(None);
     }
-    let mut debug = vec![];
     let mut candidates = vec![];
     let mut relocated = vec![Relocations::None; table.len()];
     let mut early = false;
@@ -293,33 +277,24 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             SHT_PREINIT_ARRAY => early = true,
             _ => {}
         }
-        let Some(kind) = payload(sh, target, policy) else {
+        let Some(readonly) = data_section(sh, target, policy) else {
             continue;
         };
         let name = table.section_name(LE, sh)?;
         let size = sh.sh_size.get(LE) as usize;
-        match kind {
-            Payload::Debug if name.starts_with(b".debug_") && !name.ends_with(b".dwo") => {
-                debug.push(idx.0);
-            }
-            Payload::Data { readonly } => {
-                let is_relro = policy.data == Data::Auto && relro(name);
-                let readonly = readonly || is_relro;
-                if size < policy.section_min(target, readonly)
-                    || !(is_relro || policy.eligible(name, size))
-                {
-                    continue;
-                }
-                candidates.push(Candidate {
-                    index: idx.0,
-                    size,
-                    symbol: None,
-                    exposed: false,
-                    readonly,
-                });
-            }
-            _ => {}
+        let is_relro = policy.data == Data::Auto && relro(name);
+        let readonly = readonly || is_relro;
+        if size < policy.section_min(target, readonly) || !(is_relro || policy.eligible(name, size))
+        {
+            continue;
         }
+        candidates.push(Candidate {
+            index: idx.0,
+            size,
+            symbol: None,
+            exposed: false,
+            readonly,
+        });
     }
     candidates.retain(|c| !matches!(relocated[c.index], Relocations::Unsupported));
     if candidates
@@ -365,42 +340,27 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
         }
     }
     candidates.retain(|c| !early && c.symbol.is_some() && !c.exposed);
-    if debug.is_empty() && candidates.is_empty() {
+    if candidates.is_empty() {
         return Ok(None);
     }
 
-    let mut headers: Vec<Sh> = table.iter().copied().collect();
-    let mut changes = HashMap::<usize, Vec<u8>>::new();
-    let mut stats = Stats::default();
-    for i in debug {
-        let sh = &mut headers[i];
-        let raw = sh.data(LE, bytes)?;
-        if let Some(compressed) = codec::dwarf(raw, sh.sh_addralign.get(LE))? {
-            stats.section(target, raw.len(), compressed.len(), false);
-            sh.sh_flags
-                .set(LE, sh.sh_flags.get(LE) | u64::from(SHF_COMPRESSED));
-            sh.sh_addralign.set(LE, 8);
-            changes.insert(i, compressed);
-        }
-    }
-
     let mut assets = Vec::new();
-    let mut budget = Stats::default();
+    let mut stats = Stats::default();
     for c in candidates {
         let relocs = relocated[c.index];
         if let Some(asset) = encode(c, relocs, &file, bytes, target, policy)? {
             let packed = asset.record.bytes.len() + asset.record.slots.len();
-            budget.section(target, asset.candidate.size, packed, true);
-            budget.fixups += asset.fixups.len() as u64;
-            budget.shuffle_saved += asset.shuffle_saved as u64;
+            stats.section(target, asset.candidate.size, packed);
+            stats.fixups += asset.fixups.len() as u64;
+            stats.shuffle_saved += asset.shuffle_saved as u64;
             assets.push(asset);
         }
     }
-    if policy.worthwhile(budget.raw, budget.packed) {
-        stats.merge(budget)?;
-    } else {
-        assets.clear();
+    if !policy.worthwhile(stats.raw, stats.packed) {
+        return Ok(None);
     }
+    let mut headers: Vec<Sh> = table.iter().copied().collect();
+    let mut changes = HashMap::<usize, Vec<u8>>::new();
     let mut records = Vec::new();
     let mut relas = Vec::new();
     let mut slots = Vec::new();
@@ -460,9 +420,6 @@ pub fn transform(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
             .set(LE, sh.sh_flags.get(LE) | u64::from(SHF_WRITE));
         sh.sh_addralign.set(LE, sh.sh_addralign.get(LE).max(align));
         sh.sh_size.set(LE, (c.size as u64).next_multiple_of(align));
-    }
-    if stats.target.is_none() {
-        return Ok(None);
     }
     if !records.is_empty() {
         let index = headers.len();

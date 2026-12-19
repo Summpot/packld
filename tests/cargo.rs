@@ -181,7 +181,7 @@ fn cross_linkers_rust_only() {
     let link = run(cmd.env("PACKLD_TRACE", "1"));
     let trace = String::from_utf8_lossy(&link.stderr);
     assert!(
-        trace.contains("rust-lld") && trace.contains("assets=1 dwarf=0"),
+        trace.contains("rust-lld") && trace.contains("assets=1 "),
         "{trace}"
     );
     #[cfg(target_os = "linux")]

@@ -3,10 +3,9 @@ mod plz;
 
 use anyhow::{Result, ensure};
 pub(crate) use block::{encode_block, encode_split3};
-use flate2::{Compression, write::ZlibEncoder};
 pub(crate) use plz::encoder;
 use rayon::prelude::*;
-use std::{borrow::Cow, io::Write, ops::Range};
+use std::{borrow::Cow, ops::Range};
 
 const BLOCK: usize = 1 << 20;
 pub const HEADER: usize = 24;
@@ -300,26 +299,9 @@ pub fn record_with_literals(
     Ok(Some(record))
 }
 
-pub fn dwarf(input: &[u8], alignment: u64) -> Result<Option<Vec<u8>>> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(input)?;
-    let compressed = enc.finish()?;
-    if HEADER + compressed.len() >= input.len() {
-        return Ok(None);
-    }
-    let mut out = Vec::with_capacity(HEADER + compressed.len());
-    out.extend_from_slice(&object::elf::ELFCOMPRESS_ZLIB.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(input.len() as u64).to_le_bytes());
-    out.extend_from_slice(&alignment.to_le_bytes());
-    out.extend_from_slice(&compressed);
-    Ok(Some(out))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     fn unpack(record: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -543,19 +525,5 @@ mod tests {
             assert!(encode(&fields, covered, saved - 1, storage).is_some());
             assert!(encode(&fields, covered + 1, 0, storage).is_none());
         }
-    }
-
-    #[test]
-    fn dwarf_header_and_round_trip() {
-        let raw = vec![13; 17000];
-        let data = dwarf(&raw, 16).unwrap().unwrap();
-        assert_eq!(&data[..4], &object::elf::ELFCOMPRESS_ZLIB.to_le_bytes());
-        assert_eq!(&data[8..16], &(raw.len() as u64).to_le_bytes());
-        assert_eq!(&data[16..24], &16u64.to_le_bytes());
-        let mut out = vec![];
-        flate2::read::ZlibDecoder::new(&data[24..])
-            .read_to_end(&mut out)
-            .unwrap();
-        assert_eq!(out, raw);
     }
 }

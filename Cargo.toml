@@ -3,7 +3,7 @@ name = "packld"
 version = "0.1.8"
 edition = "2024"
 rust-version = "1.89"
-description = "A Rust linker driver for static data, DWARF and executable code compression on Linux and Windows"
+description = "A Rust linker driver for static data and executable code compression on Linux and Windows"
 repository = "https://github.com/Summpot/packld"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -20,7 +20,6 @@ include = [
 anyhow = "1"
 blake3 = "1"
 find-msvc-tools = "0.1"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "pe", "archive", "std", "unaligned"] }
 rayon = "1.11"
 tempfile = "3"

@@ -121,7 +121,7 @@ def main():
             parser.error(f"Missing driver {value}")
         drivers[key] = Path(found).resolve()
     env = {k: v for k, v in os.environ.items() if not k.startswith("PACKLD_")}
-    env.update(PACKLD_CODE="off", PACKLD_DEBUG="off", PACKLD_TRACE="1",
+    env.update(PACKLD_CODE="off", PACKLD_TRACE="1",
                PACKLD_FLAVOR="msvc" if MSVC else "cc", PACKLD_JOBS=str(opts.jobs))
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
     drivers_sha256 = {name: hashlib.sha256(path.read_bytes()).hexdigest()

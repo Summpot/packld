@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn sparse_reads_batch_short_members_and_detect_embedded_bitcode() {
-        use crate::config::{Data, DebugFormat};
+        use crate::config::Data;
         use std::io::Cursor;
 
         struct Meter<'a> {
@@ -337,7 +337,6 @@ mod tests {
             min_bytes: 128 * 1024,
             group_readonly: true,
             data: Data::Auto,
-            debug: DebugFormat::Auto,
             shared: false,
             native_aot: false,
             local_cpu_features: false,

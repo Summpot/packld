@@ -257,7 +257,7 @@ Use Python 3.10+, Clang and LLVM's archive tools. On Windows the benchmark uses 
 python benchmarks/prelink.py --packld path/to/packld --baseline path/to/reference --mib 64 --jobs 8 --rounds 7 --output prelink.json
 ```
 
-The benchmark reuses identical objects, disables image and DWARF compression, warms up each driver once and alternates their order. It runs each result and checks repeated SHA-256 digests. Times are medians in milliseconds. `prelink_ms` ends before the native linker starts. `link_ms` includes the native linker and driver cleanup. On Windows, `peak_mib` measures only the packld process's peak working set.
+The benchmark reuses identical objects, disables image compression, warms up each driver once and alternates their order. It runs each result and checks repeated SHA-256 digests. Times are medians in milliseconds. `prelink_ms` ends before the native linker starts. `link_ms` includes the native linker and driver cleanup. On Windows, `peak_mib` measures only the packld process's peak working set.
 
 | Workload | Input | What it measures |
 | --- | --- | --- |

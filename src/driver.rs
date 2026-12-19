@@ -1,7 +1,7 @@
 use crate::{
     args::{self, Input, Plan},
     codec::encoder,
-    config::{Code, Config, Data, DebugFormat, Flavor},
+    config::{Code, Config, Data, Flavor},
     image,
     pack::{self, Stats},
     response,
@@ -112,13 +112,6 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
             extra.push(linker_arg(plan.flavor, "--no-insert-timestamp"));
         }
     }
-    if !plan.mingw
-        && plan.flavor != Flavor::Msvc
-        && plan.policy.debug != DebugFormat::Off
-        && (stats.dwarf > 0 || plan.policy.debug != DebugFormat::Auto)
-    {
-        extra.push(linker_arg(plan.flavor, "--compress-debug-sections=zlib"));
-    }
     args.extend(extra);
 }
 
@@ -149,9 +142,7 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
     let stable_path = config.deterministic && plan.flavor == Flavor::Msvc && rustc_temporary(path);
-    let mut skip = plan.policy.debug == DebugFormat::Off
-        && (plan.policy.data == Data::Off || len < plan.policy.min_bytes as u64)
-        || len < 4096;
+    let mut skip = plan.policy.data == Data::Off || len < plan.policy.min_bytes as u64;
     let policy = pack::Policy {
         input_index: input.index,
         ..plan.policy
@@ -204,7 +195,7 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
     file.read_to_end(&mut buf)?;
     let thin = buf.starts_with(b"!<thin>\n");
     if thin
-        && (plan.policy.debug != DebugFormat::Off || plan.policy.data != Data::Off)
+        && plan.policy.data != Data::Off
         && let Some(archive) = pack::materialize_thin(&buf, path)?
     {
         buf = archive;
@@ -585,14 +576,13 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     }
     if config.trace {
         eprintln!(
-            "packld: backend={:?} flavor={:?} codec=Plz jobs={} inputs={} members={} assets={} dwarf={} raw={} packed={} fixups={} shuffle_saved={} bitcode={} prelink_ms={:.3}{}",
+            "packld: backend={:?} flavor={:?} codec=Plz jobs={} inputs={} members={} assets={} raw={} packed={} fixups={} shuffle_saved={} bitcode={} prelink_ms={:.3}{}",
             cmd.get_program(),
             plan.flavor,
             config.jobs,
             plan.inputs.len(),
             stats.members,
             stats.assets,
-            stats.dwarf,
             stats.raw,
             stats.packed,
             stats.fixups,

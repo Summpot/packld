@@ -1,10 +1,10 @@
 # packld
 
-packld is a Rust linker driver for Linux and Windows that compresses embedded data, ELF DWARF debug sections, and executable machine code during a standard link. Configure it as a Cargo `linker` or pass it via `-fuse-ld=packld` from C or C++. The output is an ordinary ELF or PE executable or shared library with no Cargo subcommand or post-link hook.
+packld is a Rust linker driver for Linux and Windows that compresses embedded data and executable machine code during a standard link. Configure it as a Cargo `linker` or pass it via `-fuse-ld=packld` from C or C++. The output is an ordinary ELF or PE executable or shared library with no Cargo subcommand or post-link hook.
 
 | Stage | Scope | Mechanism | Runtime W^X |
 | --- | --- | --- | --- |
-| Pre-link (Stage A) | Large `.rodata`, `.rdata`, `.data`, ELF `.data.rel.ro`, `.packld*`, and ELF `.debug_*` | Parallel fixed-block PLZ compression on objects and static archives, with standard zlib `SHF_COMPRESSED` for ELF DWARF | Restores data to non-executable pages and seals read-only ranges (`mprotect(PROT_READ)` / `VirtualProtect(PAGE_READONLY)`) |
+| Pre-link (Stage A) | Large `.rodata`, `.rdata`, `.data`, ELF `.data.rel.ro`, and `.packld*` | Parallel fixed-block PLZ compression on objects and static archives | Restores data to non-executable pages and seals read-only ranges (`mprotect(PROT_READ)` / `VirtualProtect(PAGE_READONLY)`) |
 | Image (Stage B) | PE `.text`, `.rdata`, x64 `.pdata` and initialized `.data`, ELF executable and read-only loads | Independent PLZ blocks | Restores into `RW` pages, then seals code `RX` and read-only data `R` |
 
 No `RWX` section or segment is ever created on disk or in memory.
@@ -93,7 +93,7 @@ cargo zigbuild --release --target aarch64-unknown-linux-musl
 
 Zig and cargo-zigbuild can supply the Linux and MinGW toolchains. For an ordinary cross build without a matching compiler, packld can also call an installed `cargo-zigbuild` for the final link. Use `cargo zigbuild` when dependencies need Zig to compile C or C++ or when specifying a glibc version. Rust's self-contained musl executables keep data compression with their standard startup objects. Custom entry points and bare `-nostartfiles` still disable it.
 
-For pure Rust static musl executables, the default `cargo build` configuration can use the Rust toolchain alone. With no matching cross compiler or Clang/LLD pair, packld can pass rustc's standard self-contained link directly to `rust-lld`. In this mode, `PACKLD_DEBUG=auto` leaves DWARF uncompressed because some bundled linkers omit zlib. Custom compiler flags or native dependencies may require the target C toolchain.
+For pure Rust static musl executables, the default `cargo build` configuration can use the Rust toolchain alone. With no matching cross compiler or Clang/LLD pair, packld can pass rustc's standard self-contained link directly to `rust-lld`. Custom compiler flags or native dependencies may require the target C toolchain.
 
 To select an executable explicitly, use `CC_aarch64_unknown_linux_gnu` (or `CC_aarch64-unknown-linux-gnu`) for a single target. The generated Zig linker takes priority during `cargo zigbuild`. `PACKLD_REAL_LINKER` overrides automatic selection for every invocation. Set `PACKLD_TRACE=1` and force a fresh link to check the chosen `backend`, compressed `assets` and optional `code_saved` diagnostics.
 
@@ -134,7 +134,7 @@ Rust GUI executables using `/SUBSYSTEM:WINDOWS` with `/ENTRY:mainCRTStartup` run
 
 For ordinary archives of 8 MiB or more, packld checks member and section headers before reading candidate bodies. When a member changes, packld updates the archive indexes and streams unchanged ranges into a private staging file. The original archive and its symbol order stay intact.
 
-Set `PACKLD_TRACE=1` to see selected data sections (`assets`), their original relocation count (`fixups`), changed members (`members`), the combined data and DWARF byte counts (`raw` and `packed`), bytes saved by the data transform inside accepted blocks (`shuffle_saved`), and time spent before the native link (`prelink_ms`). These counts include prepared archive members even if the native linker never extracts them. Cached builds may skip linking. Set `PACKLD_CODE=off` to [measure pre-link data compression](benchmarks/README.md#pre-link-data-and-archive-costs) in isolation.
+Set `PACKLD_TRACE=1` to see selected data sections (`assets`), their original relocation count (`fixups`), changed members (`members`), the pre-link byte counts (`raw` and `packed`), bytes saved by the data transform inside accepted blocks (`shuffle_saved`), and time spent before the native link (`prelink_ms`). These counts include prepared archive members even if the native linker never extracts them. Cached builds may skip linking. Set `PACKLD_CODE=off` to [measure pre-link data compression](benchmarks/README.md#pre-link-data-and-archive-costs) in isolation.
 
 ## How code compression works
 
@@ -147,7 +147,7 @@ Identical code folding follows the native linker's settings. packld does not cha
 - On **Windows x86-64 and ARM64** (MSVC and GNU), packld reserves zero-filled space at the original addresses of packed code and data. It keeps pages containing loader tables, the IAT, TLS storage and loader-written fields native. A late table can divide `.rdata` into several sections with separate native prefixes. On x86-64 the exception table uses deltas between function starts and unwind records, plus each function's length. The stub in `.pkstub` (`RX`) reads the section descriptors and compressed blocks in `.pkdata` (`R`), using `.pkmeta` (`RW`) for imports and initialization state. It restores the sections, replays base relocations and seals code `RX` and read-only data `R` before the first user TLS callback. Initialized `.data` remains writable.
 - On **Linux x86-64 and AArch64** (glibc and musl, PIE and non-PIE), packld keeps the pages needed for loader metadata and REL, RELA, RELR and PLT relocation writes, including writes that cross a page boundary. Entry-driven images can pack both the executable load and a separate read-only load containing constants and unwind records. The executable load ends at the last file-backed page. A separate non-executable load reserves the rest of its address range, and the expanded program headers have a read-only mapping above the original image. The stub restores each suffix at its original virtual address on private `RW` pages, seals read-only data `R`, flushes the instruction cache on AArch64 and seals code `RX` before transferring control to the original entry point.
 
-The ELF loader can run preinitializers before reaching the entry point. Data and code compression can run together when the sole dynamic preinitializer is packld's own. The driver uses the two link-time address differences in `.packld.early` to locate the initializer and decoder even in stripped executables, and keeps both input code sections native. Additional callbacks, unresolved code boundaries, defined dynamic IFUNCs, `IRELATIVE` relocations or unrecognized dynamic relocation formats disable image compression. Pre-link data and DWARF compression remain available.
+The ELF loader can run preinitializers before reaching the entry point. Data and code compression can run together when the sole dynamic preinitializer is packld's own. The driver uses the two link-time address differences in `.packld.early` to locate the initializer and decoder even in stripped executables, and keeps both input code sections native. Additional callbacks, unresolved code boundaries, defined dynamic IFUNCs, `IRELATIVE` relocations or unrecognized dynamic relocation formats disable image compression. Pre-link data compression remains available.
 
 Shared library code compression requires the Native AOT SDK's library startup objects. On Windows the DLL uses the single-threaded PE startup path. On Linux the library retains a zero entry point. A linked `DT_INIT` function restores code before calling the CRT initializer. For AotAnywhere's Zig links without `DT_INIT`, packld verifies that its initializer is the first entry of `DT_INIT_ARRAY`. Libraries with a custom initializer or an unrecognized startup layout keep their native code.
 
@@ -171,7 +171,7 @@ If a linker order file or profile places frequently used functions first, set `P
 
 ## Configuration
 
-[Adaptive PLZ](src/codec/plz.md) is the only algorithm for static data and code. You can leave `PACKLD_ALGORITHM` unset or set it to `plz`. Only ELF DWARF sections use zlib, through the pure Rust backend of `flate2`, so standard debugging tools can read them.
+[Adaptive PLZ](src/codec/plz.md) is the only algorithm for static data and code. You can leave `PACKLD_ALGORITHM` unset or set it to `plz`. Debug sections are left to the native linker; pass standard linker flags such as `-Wl,--compress-debug-sections=zstd` or `-Wl,--compress-debug-sections=zlib` directly if you want compressed DWARF.
 
 PLZ adjusts its search depth to the block size and skips backward parsing when matches are sparse. A second backward pass runs only if the first saves enough bytes. The encoder samples data for correlated changes before trying delta shuffle, and separates x86-64 code into instruction, normalized target, and displacement streams (with BCJ filtering for AArch64).
 
@@ -198,7 +198,6 @@ Each executable carries the unified PLZ decoder, which builds its 14.25 KiB tabl
 | `PACKLD_CODE` | `auto` | `auto` or `off` for executable code compression |
 | `PACKLD_DATA` | `auto` | `auto`, `marked`, or `off` for pre-link data compression |
 | `PACKLD_MIN_BYTES` | Unset | Use the automatic 128 KiB budget, or set a per-section minimum of at least 4096 bytes |
-| `PACKLD_DEBUG` | `auto` | `auto`, `zlib` or `off` for ELF DWARF compression |
 | `PACKLD_DETERMINISTIC` | `1` | Reproducible PE timestamps, non-incremental linking, and stable PDB staging. Zig MinGW links use the existing `SOURCE_DATE_EPOCH` or zero. |
 | `PACKLD_TRACE` | `0` | Print pre-link and image compression diagnostics to stderr |
 | `PACKLD_DISABLE` | `0` | Bypass all transformations |

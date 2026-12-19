@@ -442,7 +442,7 @@ fn rewrite<H: EditableHeader>(
             relocs.extend_from_slice(&fixup.symbol_table_index.get(LE).to_le_bytes());
             relocs.extend_from_slice(&fixup.typ.get(LE).to_le_bytes());
         }
-        stats.section(target, raw.len(), record.len(), true);
+        stats.section(target, raw.len(), record.len());
         records.extend_from_slice(&record);
 
         let mut alignment = flags & IMAGE_SCN_ALIGN_MASK;
@@ -606,10 +606,7 @@ mod tests {
 
     #[test]
     fn independent_sections_keep_order_in_coff_and_bigobj() {
-        use crate::{
-            codec::encoder,
-            config::{Data, DebugFormat},
-        };
+        use crate::{codec::encoder, config::Data};
         const N: usize = 4;
         const LEN: usize = 16 * 1024;
         let policy = Policy {
@@ -617,7 +614,6 @@ mod tests {
             min_bytes: N * LEN,
             group_readonly: true,
             data: Data::Auto,
-            debug: DebugFormat::Off,
             shared: false,
             native_aot: false,
             local_cpu_features: false,
@@ -712,10 +708,7 @@ mod tests {
 
     #[test]
     fn bigobj_keeps_wide_sections_and_symbol_indexes_in_objects_and_archives() {
-        use crate::{
-            config::{Data, DebugFormat},
-            pack,
-        };
+        use crate::{config::Data, pack};
         use std::io::Write;
 
         // The section number and the GNU root must both exceed 16 bits.
@@ -772,7 +765,6 @@ mod tests {
             min_bytes: 128 * 1024,
             group_readonly: true,
             data: Data::Auto,
-            debug: DebugFormat::Off,
             shared: false,
             native_aot: false,
             local_cpu_features: false,

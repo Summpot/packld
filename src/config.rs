@@ -28,13 +28,6 @@ pub enum Bcj {
     Off,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DebugFormat {
-    Auto,
-    Zlib,
-    Off,
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
     pub real: Option<OsString>,
@@ -43,7 +36,6 @@ pub struct Config {
     pub bcj: Bcj,
     pub shuffle: bool,
     pub data: Data,
-    pub debug: DebugFormat,
     pub min_bytes: Option<usize>,
     pub jobs: usize,
     pub decode_jobs: usize,
@@ -105,7 +97,6 @@ impl Config {
                 bcj: Bcj::Off,
                 shuffle: false,
                 data: Data::Off,
-                debug: DebugFormat::Off,
                 min_bytes: None,
                 jobs: 1,
                 decode_jobs: 1,
@@ -134,12 +125,6 @@ impl Config {
             "marked" => Data::Marked,
             "off" => Data::Off,
             _ => bail!("PACKLD_DATA expects auto, marked or off"),
-        };
-        let debug = match value("PACKLD_DEBUG", "auto")?.as_str() {
-            "auto" => DebugFormat::Auto,
-            "zlib" => DebugFormat::Zlib,
-            "off" => DebugFormat::Off,
-            _ => bail!("PACKLD_DEBUG expects auto, zlib or off"),
         };
         let jobs = number(
             "PACKLD_JOBS",
@@ -171,7 +156,6 @@ impl Config {
             bcj,
             shuffle: flag("PACKLD_SHUFFLE", true)?,
             data,
-            debug,
             min_bytes,
             jobs,
             decode_jobs,

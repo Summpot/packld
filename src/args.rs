@@ -1,4 +1,4 @@
-use crate::config::{Code, Config, Data, DebugFormat, Flavor};
+use crate::config::{Code, Config, Data, Flavor};
 use crate::pack::Policy;
 use std::{
     ffi::{OsStr, OsString},
@@ -379,7 +379,6 @@ impl Plan {
     ) -> Self {
         let msvc = flavor == Flavor::Msvc;
         let mut data = config.data;
-        let mut debug = if msvc { DebugFormat::Off } else { config.debug };
         let mut query = args.is_empty();
         let mut plugin = false;
         let mut shared = false;
@@ -396,9 +395,6 @@ impl Plan {
         let mut only_static = false;
         let mut states = Vec::new();
         let mut i = 0;
-        if mingw {
-            debug = DebugFormat::Off;
-        }
         while i < args.len() {
             let arg = if flavor == Flavor::Cc {
                 operand(&args[i])
@@ -537,9 +533,6 @@ impl Plan {
                         if matches!(next, "-shared" | "--shared" | "-dll") {
                             shared = true;
                         }
-                        if next.starts_with("--compress-debug-sections") {
-                            debug = DebugFormat::Off;
-                        }
                     }
                     i += 2;
                     continue;
@@ -562,7 +555,6 @@ impl Plan {
                                 only_static = state;
                             }
                         }
-                        "-s" | "--strip-all" | "-S" | "--strip-debug" => debug = DebugFormat::Off,
                         "-nostartfiles" if flavor == Flavor::Cc && !forwarded => {
                             no_startfiles = true
                         }
@@ -575,9 +567,6 @@ impl Plan {
                             || opt.starts_with("--oformat=") =>
                         {
                             custom = true
-                        }
-                        _ if opt.starts_with("--compress-debug-sections") => {
-                            debug = DebugFormat::Off
                         }
                         _ if opt.starts_with("-flto") || opt.starts_with("-plugin-opt") => {
                             plugin = true
@@ -670,7 +659,6 @@ impl Plan {
         let policy = Policy {
             shuffle: config.shuffle,
             data,
-            debug,
             shared,
             native_aot,
             local_cpu_features: native_aot && shared && !msvc && local_cpu_features(args),
@@ -709,7 +697,6 @@ mod tests {
             shuffle: true,
             code: Code::Auto,
             data: Data::Auto,
-            debug: DebugFormat::Auto,
             jobs: 1,
             decode_jobs: 1,
             code_prefix: 0,
@@ -1105,8 +1092,6 @@ mod tests {
             assert_eq!(plan.policy.data, Data::Off, "{opt}");
         }
         assert!(Plan::parse(&args(&["-S"]), Flavor::Cc, &config()).query);
-        let strip = Plan::parse(&args(&["-S"]), Flavor::Ld, &config());
-        assert!(!strip.query);
-        assert_eq!(strip.policy.debug, DebugFormat::Off);
+        assert!(!Plan::parse(&args(&["-S"]), Flavor::Ld, &config()).query);
     }
 }
