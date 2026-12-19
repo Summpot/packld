@@ -659,9 +659,17 @@ fn eager_pe_mixed_assets_unwind_and_trim_sources() {
         .args(["-O2", "-c"])
         .arg(source("eager_pe.c"))
         .args(["-o", "eager.obj"]));
-    for (name, jobs, delay) in [("mixed", "2", false), ("delay", "1", true)] {
+    for (name, jobs, delay, backend) in [
+        ("mixed", "2", false, None),
+        ("mixed-lld", "2", false, Some("lld-link")),
+        ("delay", "1", true, None),
+        ("delay-lld", "1", true, Some("lld-link")),
+    ] {
         let exe = format!("{name}.exe");
         let mut cmd = program(PACKLD, root);
+        if let Some(real) = backend {
+            cmd.env("PACKLD_REAL_LINKER", real);
+        }
         cmd.env("PACKLD_TRACE", "1")
             .env("PACKLD_DATA", "marked")
             .env("PACKLD_DECODE_JOBS", jobs)
@@ -735,15 +743,22 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
             .arg(source("pe_code.c"))
             .args(["-o", obj]));
     }
-    for (obj, jobs, requested, prefix, cap) in [
-        ("plain.obj", "auto", "0", 0, 8),
-        ("plain.obj", "2", "1048575", 1048576, 2),
-        ("plain.obj", "1", "0", 0, 1),
-        ("tls.obj", "8", "1048576", 1048576, 1),
+    for (obj, jobs, requested, prefix, cap, backend) in [
+        ("plain.obj", "auto", "0", 0, 8, None),
+        ("plain.obj", "auto", "0", 0, 8, Some("lld-link")),
+        ("plain.obj", "2", "1048575", 1048576, 2, None),
+        ("plain.obj", "1", "0", 0, 1, None),
+        ("tls.obj", "8", "1048576", 1048576, 1, None),
+        ("tls.obj", "8", "1048576", 1048576, 1, Some("lld-link")),
     ] {
         // Windows can still have the preceding executable mapped after it exits.
-        let exe = format!("rows-{obj}-{jobs}.exe");
-        let log = run(program(PACKLD, root)
+        let suffix = backend.map_or("", |_| "-lld");
+        let exe = format!("rows-{obj}-{jobs}{suffix}.exe");
+        let mut cmd = program(PACKLD, root);
+        if let Some(real) = backend {
+            cmd.env("PACKLD_REAL_LINKER", real);
+        }
+        let log = run(cmd
             .env("PACKLD_TRACE", "1")
             .env("PACKLD_ALGORITHM", "plz")
             // Exercise both records, including the 131071-byte table.
@@ -830,6 +845,77 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
 }
 
 #[cfg(target_os = "linux")]
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
+struct ElfLinker {
+    name: &'static str,
+    driver: Option<&'static str>,
+    flag: Option<OsString>,
+    relr: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_linkers(include_gold: bool) -> Vec<ElfLinker> {
+    let mut linkers = vec![
+        ElfLinker {
+            name: "bfd",
+            driver: None,
+            flag: None,
+            relr: false,
+        },
+        ElfLinker {
+            name: "lld",
+            driver: Some("clang"),
+            flag: Some(OsString::from("-fuse-ld=lld")),
+            relr: true,
+        },
+    ];
+    if find_on_path("ld.mold").is_some() {
+        linkers.push(ElfLinker {
+            name: "mold",
+            driver: Some("clang"),
+            flag: Some(OsString::from("-fuse-ld=mold")),
+            relr: true,
+        });
+    } else if let Some(mold) = find_on_path("mold") {
+        let mut flag = OsString::from("--ld-path=");
+        flag.push(mold);
+        linkers.push(ElfLinker {
+            name: "mold",
+            driver: Some("clang"),
+            flag: Some(flag),
+            relr: true,
+        });
+    } else if env::var_os("CI").is_some() {
+        panic!("expected mold on PATH in Linux CI");
+    }
+    if let Some(wild) = find_on_path("wild").or_else(|| find_on_path("ld.wild")) {
+        let mut flag = OsString::from("--ld-path=");
+        flag.push(wild);
+        linkers.push(ElfLinker {
+            name: "wild",
+            driver: Some("clang"),
+            flag: Some(flag),
+            relr: false,
+        });
+    }
+    if include_gold && find_on_path("ld.gold").is_some() {
+        linkers.push(ElfLinker {
+            name: "gold",
+            driver: Some("clang"),
+            flag: Some(OsString::from("-fuse-ld=gold")),
+            relr: false,
+        });
+    }
+    linkers
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn only_packlds_own_preinitializer_allows_a_compressed_code_tail() {
     let dir = tempfile::tempdir().unwrap();
@@ -863,37 +949,50 @@ fn only_packlds_own_preinitializer_allows_a_compressed_code_tail() {
     )
     .unwrap();
     run(program("clang", root).args(["-c", "other.c", "-o", "other.o"]));
-    for lld in [false, true] {
+    for linker in linux_linkers(false) {
         for other in [false, true] {
             let mut cmd = program(PACKLD, root);
             cmd.env("PACKLD_TRACE", "1")
                 .env("PACKLD_ALGORITHM", "plz")
                 .args(["-pie", "-Wl,-s,-z,separate-code,-z,text,-z,relro,-z,now"]);
-            if lld {
-                cmd.env("PACKLD_REAL_LINKER", "clang").arg("-fuse-ld=lld");
-                if cfg!(target_env = "gnu") {
-                    cmd.arg("-Wl,-z,pack-relative-relocs");
-                }
+            if let Some(driver) = linker.driver {
+                cmd.env("PACKLD_REAL_LINKER", driver);
+            }
+            if let Some(flag) = &linker.flag {
+                cmd.arg(flag);
+            }
+            if linker.relr && cfg!(target_env = "gnu") {
+                cmd.arg("-Wl,-z,pack-relative-relocs");
             }
             if other {
                 cmd.arg("other.o");
             }
             let log = run(cmd.args(["table.o", "space.o", "main.o", "-o", "both"]));
             let trace = String::from_utf8_lossy(&log.stderr);
-            assert!(trace.contains("assets=1 "), "{trace}");
-            assert_eq!(trace.contains("code_raw="), !other, "{trace}");
+            assert!(trace.contains("assets=1 "), "{}: {trace}", linker.name);
+            assert_eq!(
+                trace.contains("code_raw="),
+                !other,
+                "{}: {trace}",
+                linker.name
+            );
             let bytes = fs::read(root.join("both")).unwrap();
             assert_native_format(&bytes);
             let file = object::File::parse(bytes.as_slice()).unwrap();
             let preinit = file.section_by_name(".preinit_array").unwrap();
-            assert_eq!(preinit.size(), if other { 16 } else { 8 });
+            assert_eq!(
+                preinit.size(),
+                if other { 16 } else { 8 },
+                "{}",
+                linker.name
+            );
             if !other {
                 let mark = file.section_by_name(".packld.early").unwrap();
                 let init = mark.address().wrapping_add(u64::from_le_bytes(
                     mark.data().unwrap()[..8].try_into().unwrap(),
                 ));
-                assert!(init < file.entry());
-                assert!(bytes.len() < 420_000, "{trace}");
+                assert!(init < file.entry(), "{}", linker.name);
+                assert!(bytes.len() < 420_000, "{}: {trace}", linker.name);
             }
             run(&mut program(root.join("both"), root));
         }
@@ -1011,10 +1110,13 @@ fn elf_sparse_pointers_in_rodata_and_relro_work_in_archives() {
             .args(["-o", "unused.o"]));
         run(program("ar", root).args(["rcs", "tables.a", "table.o", "unused.o"]));
         let original = fs::read(root.join("tables.a")).unwrap();
-        for lld in [false, true] {
+        for linker in linux_linkers(true) {
             let mut cmd = program(PACKLD, root);
-            if lld {
-                cmd.env("PACKLD_REAL_LINKER", "clang").arg("-fuse-ld=lld");
+            if let Some(driver) = linker.driver {
+                cmd.env("PACKLD_REAL_LINKER", driver);
+            }
+            if let Some(flag) = &linker.flag {
+                cmd.arg(flag);
             }
             let log = run(cmd
                 .env("PACKLD_TRACE", "1")
@@ -1029,23 +1131,38 @@ fn elf_sparse_pointers_in_rodata_and_relro_work_in_archives() {
                     "table",
                 ]));
             let trace = String::from_utf8_lossy(&log.stderr);
-            assert!(trace.contains("members=2 assets=2 "), "{trace}");
-            assert!(trace.contains("fixups=8 "), "{trace}");
+            assert!(
+                trace.contains("members=2 assets=2 "),
+                "{}: {trace}",
+                linker.name
+            );
+            assert!(trace.contains("fixups=8 "), "{}: {trace}", linker.name);
             let bytes = fs::read(root.join("table")).unwrap();
-            assert!(bytes.len() < 400_000, "{trace}");
+            assert!(bytes.len() < 400_000, "{}: {trace}", linker.name);
             assert_native_format(&bytes);
             use object::LittleEndian as LE;
             let file = object::read::elf::ElfFile64::<LE>::parse(bytes.as_slice()).unwrap();
-            let slots = file.section_by_name(".data.rel.ro").unwrap();
-            assert_eq!(slots.size(), 32);
-            assert!(file.elf_program_headers().iter().any(|p| {
-                let start = p.p_vaddr.get(LE);
-                p.p_type.get(LE) == elf::PT_GNU_RELRO
-                    && start <= slots.address()
-                    && slots.address() + slots.size() <= start + p.p_memsz.get(LE)
-            }));
+            let slots = file
+                .section_by_name(".data.rel.ro")
+                .or_else(|| file.section_by_name(".data.rel.ro.packld"))
+                .unwrap();
+            assert!(slots.size() >= 32, "{}: {}", linker.name, slots.size());
+            assert!(
+                file.elf_program_headers().iter().any(|p| {
+                    let start = p.p_vaddr.get(LE);
+                    p.p_type.get(LE) == elf::PT_GNU_RELRO
+                        && start <= slots.address()
+                        && slots.address() + slots.size() <= start + p.p_memsz.get(LE)
+                }),
+                "{}",
+                linker.name
+            );
             let dyninfo = run(program("readelf", root).args(["-d", "table"]));
-            assert!(!String::from_utf8_lossy(&dyninfo.stdout).contains("TEXTREL"));
+            assert!(
+                !String::from_utf8_lossy(&dyninfo.stdout).contains("TEXTREL"),
+                "{}",
+                linker.name
+            );
             run(&mut program(root.join("table"), root));
             assert_eq!(fs::read(root.join("tables.a")).unwrap(), original);
         }

@@ -40,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm lld g++ binutils musl-tools
+          sudo apt-get install -y clang llvm lld mold g++ binutils musl-tools
       - name: Install Windows LLVM
         if: runner.os == 'Windows'
         shell: pwsh

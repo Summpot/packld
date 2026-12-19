@@ -31,12 +31,36 @@ fn msvc_option(s: &str) -> Option<String> {
     s.strip_prefix(['-', '/']).map(str::to_ascii_lowercase)
 }
 
+fn unversioned(name: &str) -> &str {
+    name.rsplit_once('-')
+        .filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(base, _)| base)
+}
+
+fn msvc_backend(name: &str) -> bool {
+    matches!(unversioned(name), "lld-link" | "link" | "radlink")
+}
+
 fn raw_backend(name: &str) -> bool {
+    let base = unversioned(name);
     matches!(
-        name,
-        "ld" | "ld.bfd" | "ld.gold" | "ld.lld" | "ld.packld" | "rust-lld" | "lld" | "mold"
-    ) || name.ends_with("-ld")
-        || name.ends_with("-ld.lld")
+        base,
+        "ld" | "ld.bfd"
+            | "ld.gold"
+            | "ld.lld"
+            | "ld.mold"
+            | "ld.wild"
+            | "ld.packld"
+            | "rust-lld"
+            | "lld"
+            | "mold"
+            | "wild"
+    ) || base.ends_with("-ld")
+        || base.ends_with("-ld.bfd")
+        || base.ends_with("-ld.gold")
+        || base.ends_with("-ld.lld")
+        || base.ends_with("-ld.mold")
+        || base.ends_with("-ld.wild")
 }
 
 fn stem(path: &OsStr) -> String {
@@ -53,7 +77,7 @@ pub fn infer(argv0: &OsStr, args: &[OsString], config: &Config) -> Flavor {
         return flavor;
     }
     let backend = config.real.as_deref().map(stem).unwrap_or_default();
-    if matches!(backend.as_str(), "lld-link" | "link") {
+    if msvc_backend(&backend) {
         return Flavor::Msvc;
     }
     if args.iter().filter_map(|s| s.to_str()).any(|s| {
@@ -507,6 +531,7 @@ impl Plan {
                         | "--sysroot"
                         | "--target"
                         | "-target"
+                        | "--ld-path"
                         | "--dynamic-linker"
                         | "-dynamic-linker"
                         | "-Map"
@@ -744,6 +769,33 @@ mod tests {
             assert_eq!(
                 infer(OsStr::new("packld"), &args(list), &config()),
                 expected
+            );
+        }
+        for (real, expected) in [
+            ("mold", Flavor::Ld),
+            ("/usr/bin/ld.mold", Flavor::Ld),
+            ("wild", Flavor::Ld),
+            ("/usr/local/bin/ld.wild", Flavor::Ld),
+            ("ld.lld-19", Flavor::Ld),
+            ("/usr/bin/lld-20", Flavor::Ld),
+            ("aarch64-linux-gnu-ld.bfd", Flavor::Ld),
+            ("aarch64-linux-gnu-ld.gold", Flavor::Ld),
+            ("aarch64-linux-gnu-ld.lld-19", Flavor::Ld),
+            ("aarch64-linux-gnu-ld.mold", Flavor::Ld),
+            ("aarch64-linux-gnu-ld.wild", Flavor::Ld),
+            ("lld-link", Flavor::Msvc),
+            ("lld-link-19", Flavor::Msvc),
+            (r"C:\tools\radlink.exe", Flavor::Msvc),
+            ("clang", Flavor::Cc),
+            ("clang-19", Flavor::Cc),
+            ("gcc-14", Flavor::Cc),
+        ] {
+            let mut cfg = config();
+            cfg.real = Some(OsString::from(real));
+            assert_eq!(
+                infer(OsStr::new("packld"), &args(&["-o", "app"]), &cfg),
+                expected,
+                "{real}"
             );
         }
     }

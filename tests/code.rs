@@ -34,44 +34,61 @@ fn pe_sections_restore_pointers_unwind_and_page_protections() {
             .unwrap()
             .success()
     );
-    let mut cmd = Command::new(packld());
-    for (key, value) in cl.env() {
-        cmd.env(key, value);
-    }
-    assert!(
-        cmd.current_dir(root)
-            .env("PACKLD_ALGORITHM", "plz")
-            .env("PACKLD_DATA", "off")
-            .args([
-                "/nologo",
-                "/guard:no",
-                "/dynamicbase",
-                "/out:sections.exe",
-                "pe_sections.obj",
-                "kernel32.lib"
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let exe = root.join("sections.exe");
-    assert_wx(&exe, true);
-    let bytes = fs::read(&exe).unwrap();
-    let file = object::File::parse(bytes.as_slice()).unwrap();
-    for name in [".rdata", ".data", ".pdata"] {
-        let section = file.section_by_name(name).unwrap();
-        let backing = section.data().unwrap().len();
-        if name == ".pdata" {
-            assert_eq!(backing, 0);
-        } else {
-            assert!(
-                backing < 32768 && backing.is_multiple_of(4096),
-                "{name} {backing}"
-            );
+    for (output, backend, icf) in [
+        ("sections.exe", None, false),
+        ("sections-lld.exe", Some("lld-link"), true),
+    ] {
+        let mut cmd = Command::new(packld());
+        for (key, value) in cl.env() {
+            cmd.env(key, value);
         }
+        if let Some(real) = backend {
+            cmd.env("PACKLD_REAL_LINKER", real);
+        } else {
+            cmd.env_remove("PACKLD_REAL_LINKER");
+        }
+        if icf {
+            cmd.args(["/OPT:REF", "/OPT:ICF"]);
+        }
+        assert!(
+            cmd.current_dir(root)
+                .env("PACKLD_ALGORITHM", "plz")
+                .env("PACKLD_DATA", "off")
+                .args([
+                    "/nologo",
+                    "/guard:no",
+                    "/dynamicbase",
+                    &format!("/out:{output}"),
+                    "pe_sections.obj",
+                    "kernel32.lib",
+                ])
+                .status()
+                .unwrap()
+                .success(),
+            "{output}"
+        );
+        let exe = root.join(output);
+        assert_wx(&exe, true);
+        let bytes = fs::read(&exe).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        for name in [".rdata", ".data", ".pdata"] {
+            let section = file.section_by_name(name).unwrap();
+            let backing = section.data().unwrap().len();
+            if name == ".pdata" {
+                assert_eq!(backing, 0, "{output}");
+            } else {
+                assert!(
+                    backing < 32768 && backing.is_multiple_of(4096),
+                    "{output} {name} {backing}"
+                );
+            }
+        }
+        let result = Command::new(exe).status().unwrap();
+        assert!(
+            result.success(),
+            "{output} restoration failed with {result}"
+        );
     }
-    let result = Command::new(exe).status().unwrap();
-    assert!(result.success(), "restoration failed with {result}");
 }
 
 #[cfg(windows)]
@@ -342,37 +359,47 @@ int main() {
         .unwrap();
     assert!(status.success());
 
-    let native = tmp.path().join("cpp-native.exe");
-    let packed = tmp.path().join("cpp-packed.exe");
-    let build = |out: &Path, code: &str| {
-        let mut cmd = Command::new(packld());
-        for (k, v) in cl.env() {
-            cmd.env(k, v);
-        }
-        let status = cmd
-            .arg("/NOLOGO")
-            .arg("/GUARD:NO")
-            .arg(format!("/OUT:{}", out.display()))
-            .arg(&obj)
-            .env("PACKLD_CODE", code)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    };
-    build(&native, "off");
-    build(&packed, "auto");
+    for (label, backend) in [("link", None), ("lld", Some("lld-link"))] {
+        let native = tmp.path().join(format!("cpp-{label}-native.exe"));
+        let packed = tmp.path().join(format!("cpp-{label}-packed.exe"));
+        let build = |out: &Path, code: &str| {
+            let mut cmd = Command::new(packld());
+            for (k, v) in cl.env() {
+                cmd.env(k, v);
+            }
+            if let Some(real) = backend {
+                cmd.env("PACKLD_REAL_LINKER", real);
+            } else {
+                cmd.env_remove("PACKLD_REAL_LINKER");
+            }
+            let status = cmd
+                .arg("/NOLOGO")
+                .arg("/GUARD:NO")
+                .arg(format!("/OUT:{}", out.display()))
+                .arg(&obj)
+                .env("PACKLD_CODE", code)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{label} {code}");
+        };
+        build(&native, "off");
+        build(&packed, "auto");
 
-    assert_wx(&native, false);
-    assert_wx(&packed, true);
-    assert!(fs::metadata(&packed).unwrap().len() < fs::metadata(&native).unwrap().len());
+        assert_wx(&native, false);
+        assert_wx(&packed, true);
+        assert!(
+            fs::metadata(&packed).unwrap().len() < fs::metadata(&native).unwrap().len(),
+            "{label}"
+        );
 
-    let run = |p: &Path| {
-        let out = Command::new(p).output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let expected = run(&native);
-    assert!(expected.contains("total=427"));
-    assert!(expected.contains("dtor=42"));
-    assert_eq!(run(&packed), expected);
+        let run = |p: &Path| {
+            let out = Command::new(p).output().unwrap();
+            assert!(out.status.success(), "{label}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let expected = run(&native);
+        assert!(expected.contains("total=427"), "{label}");
+        assert!(expected.contains("dtor=42"), "{label}");
+        assert_eq!(run(&packed), expected, "{label}");
+    }
 }

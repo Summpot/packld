@@ -53,6 +53,12 @@ fn explicit_target(args: &[OsString]) -> bool {
         .any(|s| matches!(s, "-target" | "--target") || s.starts_with("--target="))
 }
 
+fn explicit_linker(args: &[OsString]) -> bool {
+    args.iter()
+        .filter_map(|s| s.to_str())
+        .any(|s| s.starts_with("-fuse-ld=") || s.starts_with("--ld-path=") || s == "--ld-path")
+}
+
 // rustc's self-contained static musl link supplies every startup object and
 // library. Only bypass the compiler driver for its known argument subset.
 fn musl_ld_args(args: &[OsString]) -> Option<Vec<OsString>> {
@@ -190,7 +196,7 @@ pub(super) fn command(
         } else if !explicit_target && cross {
             cmd.arg(format!("--target={prefix}"));
         }
-        if bitcode || (cross && !plan.mingw) {
+        if (bitcode || (cross && !plan.mingw)) && !explicit_linker(args) {
             cmd.arg("-fuse-ld=lld");
         }
         // Clang ignores -no-pie for a static link and warns on stderr.
@@ -304,6 +310,32 @@ mod tests {
         );
         args.push("-fsanitize=address".into());
         assert!(musl_ld_args(&args).is_none());
+        for flag in ["-fuse-ld=mold", "-fuse-ld=wild", "--ld-path=wild"] {
+            let mut custom = args[..args.len() - 1].to_vec();
+            custom.push(flag.into());
+            assert!(musl_ld_args(&custom).is_none(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn explicit_linker_flags_prevent_forcing_lld() {
+        for flag in [
+            "-fuse-ld=mold",
+            "-fuse-ld=wild",
+            "-fuse-ld=gold",
+            "--ld-path=/usr/bin/wild",
+        ] {
+            assert!(explicit_linker(&[OsString::from(flag)]), "{flag}");
+        }
+        assert!(explicit_linker(&[
+            OsString::from("--ld-path"),
+            OsString::from("/usr/bin/wild"),
+        ]));
+        assert!(!explicit_linker(&[
+            OsString::from("-Wl,-z,relro"),
+            OsString::from("-o"),
+            OsString::from("app"),
+        ]));
     }
 
     #[test]

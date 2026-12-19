@@ -551,12 +551,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
             pdb = DebugDatabase::prepare(&mut args, &plan)?;
         }
     }
-    let generic_lld = cmd
-        .get_program()
-        .to_str()
-        .and_then(|s| Path::new(s).file_stem())
-        .and_then(OsStr::to_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("lld") || t.eq_ignore_ascii_case("rust-lld"));
+    let generic_lld = is_generic_lld(cmd.get_program());
     // The generic LLD driver chooses its command-line grammar before expanding
     // response files. Keep the dispatch arguments on the actual command line.
     if args.first().is_some_and(|v| v == "-flavor") && args.len() >= 2 {
@@ -642,4 +637,44 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
         }
     }
     Ok(status)
+}
+
+fn is_generic_lld(program: &OsStr) -> bool {
+    let Some(stem) = Path::new(program).file_stem().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    let base = lower
+        .rsplit_once('-')
+        .filter(|(_, v)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(lower.as_str(), |(base, _)| base);
+    matches!(base, "lld" | "rust-lld")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_lld_detection_handles_versioned_binaries() {
+        for name in [
+            "lld",
+            "LLD.EXE",
+            "rust-lld",
+            "/usr/bin/lld-19",
+            "lld-20.exe",
+        ] {
+            assert!(is_generic_lld(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "ld.lld",
+            "ld.lld-19",
+            "lld-link",
+            "lld-link-19",
+            "mold",
+            "wild",
+        ] {
+            assert!(!is_generic_lld(OsStr::new(name)), "{name}");
+        }
+    }
 }
