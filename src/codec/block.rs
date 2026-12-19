@@ -176,7 +176,20 @@ pub(crate) fn encode_split3<'a>(input: &'a [u8], split: Split3) -> Block<'a> {
     combined.extend_from_slice(&t);
     combined.extend_from_slice(&d);
     drop(timer);
-    let mut block = Block::local(input);
+    // Skip the redundant plain compression pass on normal code blocks where
+    // stream separation extracted a healthy share of targets/displacements.
+    let extracted = targets.len() + disps.len();
+    let compare = input.len() < 4096
+        || combined.len() * 8 < input.len()
+        || combined.len() * 8 > input.len() * 7
+        || m.len() * 8 < main.len()
+        || extracted * 32 < input.len()
+        || extracted * 2 > input.len();
+    let mut block = if compare {
+        Block::local(input)
+    } else {
+        Block::literal(input)
+    };
     block.select(combined, true);
     block
 }

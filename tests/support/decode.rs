@@ -30,7 +30,7 @@ pub(super) fn check(batch: Vec<u8>) {
         }
         cc.arg(runtime.join("plz.c"));
         run(cc
-            .args(["-std=c11", "-Oz", "-D_CRT_SECURE_NO_WARNINGS"])
+            .args(["-std=c11", "-O2", "-D_CRT_SECURE_NO_WARNINGS"])
             .arg(source("decode.c"))
             .arg("-o")
             .arg(&exe));

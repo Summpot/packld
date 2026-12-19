@@ -29,8 +29,7 @@ PK_ABI void pk_unbcj(uint8_t *p, size_t len, const uint8_t *src, size_t stored, 
 #ifdef __x86_64__
 #include <emmintrin.h>
 
-static inline unsigned candidates(const uint8_t *p) {
-    __m128i b = _mm_loadu_si128((const __m128i *)p);
+static inline unsigned candidates_vec(__m128i b) {
     __m128i rex = _mm_cmpeq_epi8(_mm_and_si128(b, _mm_set1_epi8((char)0xf0)), _mm_set1_epi8(0x40));
     __m128i jmp = _mm_cmpeq_epi8(_mm_and_si128(b, _mm_set1_epi8((char)0xfe)), _mm_set1_epi8((char)0xe8));
     __m128i jcc = _mm_cmpeq_epi8(b, _mm_set1_epi8(0x0f));
@@ -101,22 +100,43 @@ PK_ABI void pk_unsplit_x64(
     const uint8_t *dp = d_buf, *d_end = d_buf + d_raw;
     while (mpos < raw) {
 #ifdef __x86_64__
-        while (mpos + 16 <= raw) {
-            unsigned hits = candidates(out + mpos);
-            if (!hits) {
-                __m128i v = _mm_loadu_si128((const __m128i *)(out + mpos));
-                _mm_storeu_si128((__m128i *)(out + opos), v);
-                opos += 16;
-                mpos += 16;
-                continue;
+        if (mpos + 16 <= raw && mpos - opos >= 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(out + mpos));
+            _mm_storeu_si128((__m128i *)(out + opos), v);
+            unsigned hits = candidates_vec(v);
+            while (hits) {
+                unsigned skip = (unsigned)__builtin_ctz(hits);
+                size_t plen = 0;
+                int kind = match_x64(out, mpos + skip, opos + skip, raw, &plen);
+                if (kind) {
+                    if (skip + plen > 16) {
+                        for (size_t k = 0; k < plen; ++k)
+                            out[opos + skip + k] = out[mpos + skip + k];
+                    }
+                    mpos += skip + plen;
+                    opos += skip + plen + 4;
+                    uint32_t w;
+                    if (kind == 1) {
+                        if ((size_t)(t_end - tp) < 4) __builtin_trap();
+                        w = pk_u32(tp);
+                        tp += 4;
+                        if (w + 0x01000000u < 0x02000000u) {
+                            w = (uint32_t)((int32_t)((w - (uint32_t)opos) << 7) >> 7);
+                        }
+                    } else {
+                        if ((size_t)(d_end - dp) < 4) __builtin_trap();
+                        w = pk_u32(dp);
+                        dp += 4;
+                    }
+                    __builtin_memcpy_inline(out + opos - 4, &w, 4);
+                    goto next_iter;
+                }
+                hits &= hits - 1;
             }
-            unsigned skip = (unsigned)__builtin_ctz(hits);
-            for (unsigned k = 0; k < skip; ++k) out[opos + k] = out[mpos + k];
-            opos += skip;
-            mpos += skip;
-            break;
+            opos += 16;
+            mpos += 16;
+            continue;
         }
-        if (mpos >= raw) break;
 #endif
         size_t plen = 0;
         int kind = match_x64(out, mpos, opos, raw, &plen);
@@ -141,6 +161,9 @@ PK_ABI void pk_unsplit_x64(
             dp += 4;
         }
         __builtin_memcpy_inline(out + opos - 4, &v, 4);
+#ifdef __x86_64__
+    next_iter:;
+#endif
     }
     if (opos != raw || mpos != raw || tp != t_end || dp != d_end) {
         __builtin_trap();
@@ -148,8 +171,7 @@ PK_ABI void pk_unsplit_x64(
 }
 
 #ifndef PACKLD_AOT_LIBRARY
-__attribute__((visibility("hidden"))) PK_ABI void *pk_scratch_alloc(void *ctx, size_t len);
-__attribute__((visibility("hidden"))) PK_ABI void pk_scratch_free(void *ctx, void *ptr, size_t len);
+__attribute__((visibility("hidden"))) PK_ABI uint8_t *pk_scratch_buf(void *ctx, size_t len);
 #endif
 
 PK_ABI void pk_unbcj(uint8_t *out, size_t raw, const uint8_t *src, size_t stored, void *ctx) {
@@ -169,12 +191,11 @@ PK_ABI void pk_unbcj(uint8_t *out, size_t raw, const uint8_t *src, size_t stored
     size_t td_raw = (size_t)t_raw + (size_t)d_raw;
     uint8_t *scratch = NULL;
     if (td_raw) {
-        scratch = (uint8_t *)pk_scratch_alloc(ctx, td_raw);
+        scratch = pk_scratch_buf(ctx, td_raw);
         if (!scratch) __builtin_trap();
         pk_unpack_sub(scratch, t_raw, p, t_stored);
         pk_unpack_sub(scratch + t_raw, d_raw, p + t_stored, d_stored);
     }
     pk_unsplit_x64(out, raw, m_raw, scratch, t_raw, scratch ? scratch + t_raw : NULL, d_raw);
-    if (scratch) pk_scratch_free(ctx, scratch, td_raw);
 }
 #endif

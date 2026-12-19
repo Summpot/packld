@@ -20,6 +20,12 @@ typedef struct {
     uint32_t stored, raw, span, filtered;
 } PkBlock;
 
+typedef struct {
+    void *ctx;
+    uint8_t *buf;
+    size_t cap;
+} PkScratch;
+
 typedef void (PK_ABI *PkFiltered)(uint8_t *out, size_t raw, const uint8_t *src, size_t stored, void *ctx);
 
 static inline PkBlock pk_read_block(const uint8_t *src, size_t src_left, size_t out_left) {

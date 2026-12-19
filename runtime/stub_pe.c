@@ -56,15 +56,16 @@ typedef struct {
     uint64_t cursor[96]; // PE section limit, enforced by the packer
 } PkQueue;
 
-__attribute__((visibility("hidden"))) PK_ABI void *pk_scratch_alloc(void *ctx, size_t len) {
-    PkMeta *meta = ctx;
-    return meta->virtual_alloc(NULL, len, MEM_COMMIT_RESERVE, PAGE_READWRITE);
-}
-
-__attribute__((visibility("hidden"))) PK_ABI void pk_scratch_free(void *ctx, void *ptr, size_t len) {
-    (void)len;
-    PkMeta *meta = ctx;
-    meta->virtual_free(ptr, 0, MEM_RELEASE);
+__attribute__((visibility("hidden"))) PK_ABI uint8_t *pk_scratch_buf(void *ctx, size_t len) {
+    PkScratch *s = ctx;
+    if (len > s->cap) {
+        PkMeta *meta = s->ctx;
+        if (s->buf) meta->virtual_free(s->buf, 0, MEM_RELEASE);
+        size_t cap = len < (128u << 10) ? (128u << 10) : ((len + 65535u) & ~65535u);
+        s->buf = meta->virtual_alloc(NULL, cap, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+        s->cap = s->buf ? cap : 0;
+    }
+    return s->buf;
 }
 
 // Run the independent asset records first so that the smaller code
@@ -93,6 +94,7 @@ static void pk_assets(PkQueue *q) {
 static uint32_t PK_MS_ABI pk_worker(void *arg) {
     PkQueue *q = arg;
     pk_assets(q);
+    PkScratch scratch = { .ctx = q->meta };
     // A cursor reaching the end means all blocks have been claimed. Other
     // workers may already start the next section while its last block runs.
     for (uint32_t i = 0; i < q->count; ++i) {
@@ -110,10 +112,11 @@ static uint32_t PK_MS_ABI pk_worker(void *arg) {
             if (__atomic_compare_exchange_n(
                     &q->cursor[i], &cur, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
                 uint8_t *out = q->base + s->target_rva + s->native_prefix;
-                pk_unpack_block(out + written, src, block, pk_unbcj, q->meta);
+                pk_unpack_block(out + written, src, block, pk_unbcj, &scratch);
             }
         }
     }
+    if (scratch.buf) q->meta->virtual_free(scratch.buf, 0, MEM_RELEASE);
     return 0;
 }
 

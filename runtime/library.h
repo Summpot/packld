@@ -3,14 +3,15 @@
 
 extern void *malloc(size_t);
 extern void free(void *);
-static PK_ABI void *pk_scratch_alloc(void *ctx, size_t len) {
-    (void)ctx;
-    return PACKLD_IMPORT(malloc)(len);
-}
-static PK_ABI void pk_scratch_free(void *ctx, void *ptr, size_t len) {
-    (void)ctx;
-    (void)len;
-    PACKLD_IMPORT(free)(ptr);
+static __attribute__((unused)) PK_ABI uint8_t *pk_scratch_buf(void *ctx, size_t len) {
+    PkScratch *s = ctx;
+    if (len > s->cap) {
+        if (s->buf) PACKLD_IMPORT(free)(s->buf);
+        size_t cap = len < (128u << 10) ? (128u << 10) : len;
+        s->buf = PACKLD_IMPORT(malloc)(cap);
+        s->cap = s->buf ? cap : 0;
+    }
+    return s->buf;
 }
 #include "bcj.c"
 #ifdef PACKLD_AOT_ZIG
@@ -58,7 +59,9 @@ void packld_aot_init(void) {
 #else
         if (PACKLD_IMPORT(mprotect)(text, mapped, 3 /* READ | WRITE */)) __builtin_trap();
 #endif
-        pk_unpack_blocks(text, raw, copy, stored, pk_unbcj, NULL);
+        PkScratch scratch = {0};
+        pk_unpack_blocks(text, raw, copy, stored, pk_unbcj, &scratch);
+        if (scratch.buf) PACKLD_IMPORT(free)(scratch.buf);
         pk_flush_icache((uintptr_t)text, raw);
         if (PACKLD_IMPORT(mprotect)(text, mapped, 5 /* READ | EXEC */)) __builtin_trap();
         PACKLD_IMPORT(free)(copy);

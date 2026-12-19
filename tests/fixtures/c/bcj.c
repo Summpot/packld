@@ -11,8 +11,7 @@ int packld_decode_v1(uint8_t *out, size_t size, const uint8_t *src, size_t len) 
     return 0;
 }
 
-void *pk_scratch_alloc(void *ctx, size_t len) { (void)ctx; return malloc(len); }
-void pk_scratch_free(void *ctx, void *ptr, size_t len) { (void)ctx; (void)len; free(ptr); }
+uint8_t *pk_scratch_buf(void *ctx, size_t len) { (void)ctx; return malloc(len); }
 
 #ifdef PACKLD_TEST_ARM_BCJ
 void pk_unbcj(uint8_t *, size_t, const uint8_t *, size_t, void *);

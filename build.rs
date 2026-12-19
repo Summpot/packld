@@ -43,10 +43,15 @@ fn compile_unit(
     out_obj: &Path,
     extra_flags: &[&str],
 ) {
+    let opt = if matches!(src, "runtime/plz.c" | "runtime/bcj.c") {
+        "-O2"
+    } else {
+        "-Oz"
+    };
     let mut cc = Command::new(tc.clang);
     cc.arg(format!("--target={triple}"))
         .args([
-            "-Oz",
+            opt,
             "-std=c11",
             "-ffreestanding",
             "-fno-ident",
