@@ -3,8 +3,9 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::Path,
     process::{Command, ExitStatus, Stdio},
+    ptr,
 };
-use winsafe::{MultiByteToWideChar, co};
+use windows_sys::Win32::Globalization::{CP_OEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
 
 pub(super) fn is_link(program: &OsStr) -> bool {
     Path::new(program).file_name().is_some_and(|name| {
@@ -47,14 +48,49 @@ fn import_notice(line: &[u8]) -> bool {
     same > 1 && lib[lib.len() - same..].contains(&b' ')
 }
 
+#[allow(unsafe_code)]
+fn oem_to_utf8(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 || written as usize > wide.len() {
+        return None;
+    }
+    wide.truncate(written as usize);
+    String::from_utf16(&wide).ok()
+}
+
 fn forward(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut line = Vec::new();
     while input.read_until(b'\n', &mut line)? != 0 {
         if !import_notice(&line) {
             if str::from_utf8(&line).is_err()
-                && let Ok(wide) =
-                    MultiByteToWideChar(co::CP::OEMCP, co::MBC::ERR_INVALID_CHARS, &line)
-                && let Ok(text) = String::from_utf16(&wide)
+                && let Some(text) = oem_to_utf8(&line)
             {
                 output.write_all(text.as_bytes())?;
             } else {
