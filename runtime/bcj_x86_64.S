@@ -10,13 +10,6 @@
 .hidden pk_unbcj
 #endif
 pk_unbcj:
-#ifdef PACKLD_PLZ_LAZY
-    xor edx, edx
-.globl pk_unbcj_at
-.hidden pk_unbcj_at
-pk_unbcj_at:
-    mov r8d, edx
-#endif
     mov ecx, esi
 #endif
     xor edx, edx
@@ -68,9 +61,6 @@ pk_unbcj_at:
     cmp eax, 0x2000000
     jae .Lscan
     sub eax, edx
-#ifdef PACKLD_PLZ_LAZY
-    sub eax, r8d
-#endif
     shl eax, 7
     btc eax, 31
     sar eax, 7

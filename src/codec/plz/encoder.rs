@@ -66,8 +66,5 @@ counters!(
     CLUSTER,
     RANS_EMIT,
     BCJ_TRIAL,
-    SHUFFLE_TRIAL,
-    DICT_TRAIN,
-    SHARED_PLAN,
-    LOCAL_TRIALS
+    SHUFFLE_TRIAL
 );

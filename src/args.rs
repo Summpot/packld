@@ -1,4 +1,4 @@
-use crate::config::{Code, Config, Data, DebugFormat, Flavor, LazyCode};
+use crate::config::{Code, Config, Data, DebugFormat, Flavor};
 use crate::pack::Policy;
 use std::{
     ffi::{OsStr, OsString},
@@ -665,10 +665,8 @@ impl Plan {
                 .unwrap_or_else(|| OsStr::new("a"));
             output = Path::new(base).with_extension(if shared { "dll" } else { "exe" });
         }
-        // Eager PE packing can encode small tables together in the linked
-        // image. Lazy startup uses the Stage A record count to size its pool.
-        let eager_pe =
-            msvc_inputs && !shared && config.code != Code::Off && config.lazy_code == LazyCode::Off;
+        // PE packing can encode small tables together in the linked image.
+        let eager_pe = msvc_inputs && !shared && config.code != Code::Off;
         let policy = Policy {
             shuffle: config.shuffle,
             data,
@@ -710,8 +708,6 @@ mod tests {
             bcj: crate::config::Bcj::Auto,
             shuffle: true,
             code: Code::Auto,
-            lazy_code: LazyCode::Off,
-            startup: Default::default(),
             data: Data::Auto,
             debug: DebugFormat::Auto,
             jobs: 1,
@@ -903,9 +899,6 @@ mod tests {
         cfg.min_bytes = Some(16384);
         assert_eq!(policy(&cfg, &[]).min_bytes, 16384);
         cfg.min_bytes = None;
-        cfg.lazy_code = LazyCode::On;
-        assert!(policy(&cfg, &[]).group_readonly);
-        cfg.lazy_code = LazyCode::Off;
         cfg.code = Code::Off;
         assert!(policy(&cfg, &[]).group_readonly);
     }

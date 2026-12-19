@@ -3,10 +3,7 @@ mod loader;
 mod restore;
 
 use super::{CODE_BLOCK_SIZE, CodeStats, blocks};
-use crate::{
-    config::{Config, LazyCode},
-    pack::Target,
-};
+use crate::{config::Config, pack::Target};
 use anyhow::{Result, ensure};
 use object::pe::*;
 
@@ -252,18 +249,11 @@ pub fn pack(
     // TLS callbacks and DLL entries run under the loader lock. Never wait
     // for worker threads there. Also keep exported EXEs serial since a DLL
     // may call an export on thread attach before .text has been restored.
-    // A DLL can unload while a process-wide handler is still installed.
-    let lazy = config.lazy_code != LazyCode::Off
-        && u16_le(bytes, coff_off + 18) & IMAGE_FILE_DLL == 0
-        && text_bytes.len() > blocks::CHUNK;
     let decode_jobs = if !orig_tls_cbs.is_empty()
         || u16_le(bytes, coff_off + 18) & IMAGE_FILE_DLL != 0
         || dir(0).0 != 0
     {
         1
-    } else if lazy {
-        // Limit by the actual asset and hot chunk counts below.
-        config.decode_jobs
     } else {
         // Amortize thread startup across at least four full blocks per job.
         config
@@ -299,25 +289,7 @@ pub fn pack(
         }
     }
 
-    let code = if lazy {
-        blocks::lazy_with_startup(
-            text_bytes,
-            target,
-            config.bcj,
-            config.lazy_code,
-            entry_rva.wrapping_sub(text.virtual_addr + prefix),
-            text.virtual_addr + prefix,
-            &config.startup,
-        )?
-    } else {
-        blocks::compress(text_bytes, target, config.bcj, decode_jobs)
-    };
-    let chunks = code.lazy;
-    let decode_jobs = if lazy {
-        decode_jobs.min(assets.count.max(chunks.hot).max(1))
-    } else {
-        decode_jobs
-    };
+    let code = blocks::compress(text_bytes, target, config.bcj, decode_jobs);
     let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
     let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs);
     let mut layout = if section_align == PAGE_SIZE
@@ -343,7 +315,6 @@ pub fn pack(
     let mut patched_reloc = None;
     let mut reloc_count = 0;
     let mut replay = Vec::new();
-    let mut chunk_replay = Vec::new();
     if reloc_dir_size != 0 {
         let Some(off) = rva_to_off(&sections, reloc_dir_rva) else {
             return Ok(None);
@@ -351,22 +322,15 @@ pub fn pack(
         let Some(table) = bytes.get(off..off + reloc_dir_size) else {
             return Ok(None);
         };
-        let Some(mut relocs) = restore::relocations(table, &plan, chunks) else {
+        let Some(relocs) = restore::relocations(table, &plan) else {
             return Ok(None);
         };
-        if lazy {
-            chunk_replay = chunks.set_relocations(&mut plan.payload, &mut relocs.chunks)?;
-        }
         reloc_count = relocs.count;
         replay = relocs.replay;
         patched_reloc = Some(relocs.native);
     }
     let plz_direct = plan.direct;
-    let stub = if lazy {
-        target.lazy_stub()
-    } else {
-        target.stub(plz_direct)
-    };
+    let stub = target.stub(plz_direct);
     let stub_tls_off = stub.tls_offset.expect("PE stub must expose tls_offset");
 
     // Layout new RVAs after all existing sections.
@@ -384,18 +348,17 @@ pub fn pack(
     for desc in &plan.descriptors {
         desc.append_to(&mut pkdata);
     }
-    // Parallel stubs (eager and lazy) read the sealing spans after the descriptors.
+    // Parallel stubs read the sealing spans after the descriptors.
     // The compact single-worker stub never claims a CRT batch.
     for &(rva, len) in &assets.seals {
         pkdata.extend_from_slice(&rva.to_le_bytes());
         pkdata.extend_from_slice(&len.to_le_bytes());
     }
-    pkdata.extend_from_slice(&chunk_replay);
     let relocs_off = pkdata.len();
     pkdata.extend_from_slice(&replay);
-    // Only eager payloads, descriptors and replay gaps expire at entry.
+    // Payloads, descriptors and replay gaps expire at entry.
     // Keep all loader-visible tables on separate pages from that prefix.
-    pkdata.resize(align_up(pkdata.len(), if lazy { 8 } else { PAGE_SIZE }), 0);
+    pkdata.resize(align_up(pkdata.len(), PAGE_SIZE), 0);
 
     let imp_dir_off = pkdata.len();
     let new_imp_dir_size = orig_imports.len() + 20 + 20;
@@ -405,23 +368,17 @@ pub fn pack(
     pkdata.resize(align_up(pkdata.len(), 8), 0);
 
     // IAT order must match PkMeta in runtime/stub_pe.c.
-    let imports = [
+    let mut imports = vec![
         b"VirtualProtect\0".as_slice(),
         b"FlushInstructionCache\0",
+        b"VirtualUnlock\0",
         b"CreateThread\0",
         b"WaitForSingleObject\0",
         b"CloseHandle\0",
         b"GetProcessAffinityMask\0",
-        b"VirtualAlloc\0",
-        b"VirtualFree\0",
-        b"AddVectoredExceptionHandler\0",
-        b"RemoveVectoredExceptionHandler\0",
-        b"IsDebuggerPresent\0",
     ];
-    let mut imports = imports.to_vec();
-    if !lazy {
-        imports.truncate(if decode_jobs > 1 { 6 } else { 2 });
-        imports.insert(2, b"VirtualUnlock\0");
+    if decode_jobs == 1 {
+        imports.truncate(3);
     }
     let ilt_off = pkdata.len();
     pkdata.resize(ilt_off + (imports.len() + 1) * 8, 0);
@@ -473,27 +430,9 @@ pub fn pack(
     };
 
     let pkmeta_rva = align_up(pkdata_rva + pkdata_vsize_est, section_align);
-    // State + eager trim length, then the null-terminated IAT.
+    // State + trim length, then the null-terminated IAT.
     let mut pkmeta = vec![0u8; 8 + (imports.len() + 1) * 8];
-    if !lazy {
-        put_u32(&mut pkmeta, 4, imp_dir_off.try_into()?);
-    }
-    if lazy {
-        // PkMeta has four (owner, scratch) slots after the lazy counters.
-        pkmeta.resize(align_up(192 + chunks.count, 8), 0);
-        if config.startup.record {
-            // The eager trim length is unused by the lazy stub. A nonzero
-            // offset selects an aligned first-touch log after the states.
-            let offset = pkmeta.len();
-            put_u32(&mut pkmeta, 4, offset.try_into()?);
-            pkmeta.resize(align_up(offset + 4 * (chunks.count - 1), 8), 0);
-        }
-        if tls_cb_field_file_off.is_some()
-            && pkmeta.len() % PAGE_SIZE + 8 * (2 + orig_tls_cbs.len()) > PAGE_SIZE
-        {
-            pkmeta.resize(align_up(pkmeta.len(), PAGE_SIZE), 0);
-        }
-    }
+    put_u32(&mut pkmeta, 4, imp_dir_off.try_into()?);
     for (idx, &rva) in hint_rvas.iter().enumerate() {
         put_u64(&mut pkmeta, 8 + idx * 8, rva);
     }
@@ -759,7 +698,6 @@ pub fn pack(
         return Ok(None);
     }
     let stats = CodeStats {
-        lazy: chunks,
         plz_direct,
         bcj_blocks,
         bcj_saved,

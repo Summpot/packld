@@ -145,7 +145,6 @@ fn build_stub(
     }
     match variant {
         "plz_single" => cflags.extend(["-DPACKLD_STUB_SINGLE", "-DPACKLD_PLZ_DIRECT"]),
-        "plz_lazy" => cflags.push("-DPACKLD_PLZ_LAZY"),
         "plz" => {}
         _ => unreachable!(),
     }
@@ -415,7 +414,7 @@ fn main() {
                 writeln!(ranges, "const {name}: &[(usize, usize)] = &{pieces:?};").unwrap();
             }
 
-            for variant in ["plz", "plz_single", "plz_lazy"] {
+            for variant in ["plz", "plz_single"] {
                 if variant == "plz_single" && os != "windows" {
                     continue;
                 }

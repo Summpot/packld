@@ -1,7 +1,7 @@
 //! Shared 8-byte block header and size comparison for data and code.
 //! Bit 31 of the stored length selects the stream's inverse transform.
 //! Literal blocks are always unfiltered.
-use super::{encoder, plz, shared::Prefix};
+use super::{encoder, plz};
 use std::borrow::Cow;
 
 const FILTERED: u32 = 1 << 31;
@@ -14,18 +14,15 @@ pub(crate) struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
-    pub fn local(input: &'a [u8], history: &[u8], prefix: Option<&Prefix<'_>>) -> Self {
+    pub fn local(input: &'a [u8]) -> Self {
         let mut block = Self::literal(input);
-        block.select(
-            plz::compress_indexed(input, input.len(), history, prefix),
-            false,
-        );
+        block.select(plz::compress(input, input.len()), false);
         block
     }
 
-    pub fn try_filtered(&mut self, input: &[u8], history: &[u8], prefix: Option<&Prefix<'_>>) {
+    pub fn try_filtered(&mut self, input: &[u8]) {
         let limit = self.span() - 8;
-        let encoded = plz::compress_indexed(input, limit, history, prefix);
+        let encoded = plz::compress(input, limit);
         self.select(encoded, true);
     }
 
@@ -76,12 +73,12 @@ impl<'a> Block<'a> {
 }
 
 pub(super) fn encode_data(input: &[u8], shuffle: bool) -> Block<'_> {
-    let mut local = Block::local(input, &[], None);
+    let mut local = Block::local(input);
     if shuffle && input.len() >= 4096 && local.span() > 16 && correlated(input) {
         let _timer = encoder::SHUFFLE_TRIAL.time();
         let mut buf = input.to_vec();
         delta_shuffle(&mut buf);
-        local.try_filtered(&buf, &[], None);
+        local.try_filtered(&buf);
     }
     local
 }
@@ -113,15 +110,15 @@ fn correlated(input: &[u8]) -> bool {
 
 pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
     let Some(transform) = filter else {
-        return Block::local(input, &[], None);
+        return Block::local(input);
     };
     let timer = encoder::BCJ_TRIAL.time();
     let mut buf = input.to_vec();
     if !transform(&mut buf) {
         drop(timer);
-        return Block::local(input, &[], None);
+        return Block::local(input);
     }
-    let encoded = plz::compress_with_history(&buf, input.len(), &[]);
+    let encoded = plz::compress(&buf, input.len());
     drop(timer);
     // Sparse edits and extreme ratios include already repetitive code
     // where normalization can destroy cheap matches. Count only enough
@@ -137,7 +134,7 @@ pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
             .count()
             < threshold;
     let mut block = if compare {
-        Block::local(input, &[], None)
+        Block::local(input)
     } else {
         Block::literal(input)
     };

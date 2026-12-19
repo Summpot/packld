@@ -33,9 +33,9 @@ Each literal length symbol counts as a token. A phrase consumes one token regard
 | `54` | Previous byte in the same lane | `literal[i - 4] >> 6`, or 0 for the first four literals |
 | `55` | Inline Order-1 | `map[previous] & 15` |
 
-The first four modes stage literals at the end of the output buffer. Here `i` is the ordinal in the literal stream. Matches consume no literal positions. A residual is the difference modulo 256 from the byte at the most recent match distance. The prediction is zero when the source precedes available history. Update recent distances only after emitting the literals.
+The first four modes stage literals at the end of the output buffer. Here `i` is the ordinal in the literal stream. Matches consume no literal positions. A residual is the difference modulo 256 from the byte at the most recent match distance. The prediction is zero when the source precedes the start of the block. Update recent distances only after emitting the literals.
 
-Order-1 writes each literal directly to its final position. The predecessor is the immediately preceding output byte, including the last byte of a match. At the start of a block, use the last byte of supplied history or zero if there is no history. The encoder compares `previous >> 4` against grouping predecessor bytes with similar successor distributions. The low four map bits select one of 16 literal tables. Bits 4 and 5 independently select a literal length table using the predecessor at the start of a sequence.
+Order-1 writes each literal directly to its final position. The predecessor is the immediately preceding output byte, including the last byte of a match, or zero at the start of a block. The encoder compares `previous >> 4` against grouping predecessor bytes with similar successor distributions. The low four map bits select one of 16 literal tables. Bits 4 and 5 independently select a literal length table using the predecessor at the start of a sequence.
 
 Each primary Order-1 row has 256 slots. Symbol 255 signals one more symbol from a shared 512-slot table. This table holds byte 255 and infrequent bytes omitted from individual rows. The escape applies only once.
 
@@ -70,7 +70,7 @@ For a table of `N` slots and a state `x`, find the interval `[start, start + fre
 4. Consume extra bits in literal length, match length and distance order. Emit the literal run. Order-1 uses lane 3 for each primary symbol and any escape. All lanes share one refill stream.
 5. If the literals complete the output, both remaining symbols must be zero. Otherwise update the recent distances and copy the match forward, allowing overlap. A match can finish the block without a terminal token.
 
-Finish exactly at the output length. Reject any unconsumed token, literal, extra bit, refill word or dictionary continuation. A match must start in existing history and leave room for every remaining literal.
+Finish exactly at the output length. Reject any unconsumed token, literal, extra bit, refill word or dictionary continuation. A match must stay within already decoded bytes and leave room for every remaining literal.
 
 ## Lengths and distances
 
@@ -102,37 +102,10 @@ SSE4.1 and NEON kernels decode groups of four staged literals. A four-bit mask i
 
 The decoder uses stack-resident tables and needs no heap allocation. PE kernels probe guard pages. The compact single-worker PE decoder accepts raw copies, repeats and dictionary-free modes `50`, `53`, `54` and `55`. The full decoder also supports residuals and phrases.
 
-The encoder seeds its models with a lazy parse. Sparse matches and trivial parses skip backward search. The backward search follows up to 128 links per chain for inputs up to 64 KiB including history, and 64 for longer inputs. To justify a second pass, the first must reduce the smallest serialized size by at least 1% for blocks up to 64 KiB, 1/28 for blocks through 512 KiB, or 1/16 for larger blocks.
+The encoder seeds its models with a lazy parse. Sparse matches and trivial parses skip backward search. The backward search follows up to 128 links per chain for inputs up to 64 KiB, and 64 for longer inputs. To justify a second pass, the first must reduce the smallest serialized size by at least 1% for blocks up to 64 KiB, 1/28 for blocks through 512 KiB, or 1/16 for larger blocks.
 
 Each backward pass freezes the preceding parse's recent offsets and normalized prices in units of 1/64 bit. The match finder considers two-byte matches at recent distances or within 1,024 bytes. Distance prices include the selected row, raw bits and alignment symbol. Order-1 literal prices use the actual predecessor at every candidate position, including positions covered by a match in the preceding parse.
 
 For a literal run from `i` to `j`, the suffix cost is the literal prefix-sum difference plus the run length price and the cheapest match at `j` including its own suffix. Empty runs have a separate distance model. Range minima cover each extended length bucket. The encoder serializes each candidate with its actual history. A fixed Order-1 trial within 1/32 of the best staged size qualifies for learned groups. When learned rows beat staging and at least one in 32 literals escapes across 32,768 or more literals, the encoder also tries denser primary rows.
 
 All parses of an independent block share one size budget. The encoder considers streams up to 0.5% larger than the smallest aligned stream, rounding the allowance down to whole eight-byte units. It scores candidates using aligned size, sequence and literal work, table setup and escape counts. The size floor for further searches always comes from the smallest stream.
-
-## Random-access executable chunks
-
-The optional executable chunk container divides the compressed code suffix into 32 KiB chunks. Only the final physical chunk can be short. Logical chunk zero and the physical entry chunk exchange indices. This permutation is its own inverse.
-
-The header consists of six little-endian `u32` values in the following order.
-
-| Field | Meaning |
-| --- | --- |
-| `raw` | Output bytes in the code suffix |
-| `entry` | Physical index of logical chunk zero |
-| `count` | Number of chunks |
-| `prefetch` | 1 to request a background worker, otherwise 0 |
-| `tables` | Shared model bytes, excluding padding |
-| `dictionary` | Decoded code dictionary bytes, at most 65,536 |
-
-The header precedes `count + 1` pairs of `u32` values. Clear bit 0 of the first value to get the eight-byte aligned block offset from the start of the container. A set bit selects a standalone record with local models, including raw copies and repeats. A clear bit selects the shared Order-1 model. The second value indexes an array of `u16` relocation offsets within each chunk. Adjacent pairs delimit both ranges. The last pair gives the end of both streams. PE stores relocation offsets immediately after the restore descriptors. ELF has empty relocation ranges.
-
-The shared model follows the index. It contains the 256-byte context map, ten sequence tables, sixteen Order-1 rows and the escape table, in ordinary v5 order. Zero padding aligns the following record to eight bytes. A shared block omits these fields between its twelve-byte prefix and the extra bits. Its mode is `55` and it has no phrase dictionary. Recent distances and all four rANS states restart per block. An image using only local models can omit the shared model.
-
-A nonempty code dictionary occupies one block between the padded model and the first chunk record. The encoder ranks 256-byte spans by coverage of eight-byte sequences across cold chunks. It discounts sequences already selected and places the chosen spans in source order. For at most four chunks the encoder compares complete plans with and without the dictionary, including headers and padding. Otherwise it estimates savings from initial parses of up to eight evenly spaced cold chunks and charges for storing the dictionary.
-
-Workers reuse an index of the common entry and dictionary history (up to 96 KiB). The encoder combines initial parses in chunk order, reprices matches once against the pooled model and rebuilds the shared tables. It tries independent compression for missing records and chunks costing at least seven bits per byte. If the shared model cannot pay for itself, the remaining chunks use local encoding too.
-
-Startup expands the shared tables once. It decodes chunk zero with empty history, applies inverse BCJ and retains its bytes before relocation. The dictionary decodes against those bytes and extends the history. The combined history and tables become read-only. Each cold chunk starts with that same history, regardless of which chunks have already faulted. No chunk depends on the address or restoration order of any other cold chunk.
-
-The BCJ scan stays within one chunk. Its positions are relative to the start of the code suffix, so instructions in different chunks can share a normalized target. After inverse BCJ, the runtime replays only the current chunk's relocations and publishes the completed pages as executable and read-only.

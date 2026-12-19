@@ -11,14 +11,6 @@ pub(super) fn case(batch: &mut Vec<u8>, raw: &[u8], packed: &[u8], valid: bool) 
 }
 
 pub(super) fn check(direct: bool, batch: Vec<u8>) {
-    check_cases(direct, false, batch);
-}
-
-pub(super) fn check_shared(batch: Vec<u8>) {
-    check_cases(false, true, batch);
-}
-
-fn check_cases(direct: bool, shared: bool, batch: Vec<u8>) {
     let tmp = TempDir::new().unwrap();
     let exe = tmp.path().join("decode.exe");
     let path = tmp.path().join("cases.bin");
@@ -31,9 +23,6 @@ fn check_cases(direct: bool, shared: bool, batch: Vec<u8>) {
             break;
         }
         let mut cc = program("clang", tmp.path());
-        if shared {
-            cc.arg("-DPACKLD_PLZ_LAZY");
-        }
         if direct {
             cc.arg("-DPACKLD_PLZ_DIRECT");
         }
@@ -46,7 +35,7 @@ fn check_cases(direct: bool, shared: bool, batch: Vec<u8>) {
         }
         if compact {
             cc.arg("-DPACKLD_STUB_SINGLE");
-        } else if !shared {
+        } else {
             cc.arg(runtime.join("plz.c"));
         }
         run(cc

@@ -33,42 +33,10 @@ fn image(machine: u16, page: usize) -> Vec<u8> {
 }
 
 #[test]
-fn plz_lazy_elf_requires_a_code_only_suffix() {
-    let mut bytes = image(EM_X86_64, 4096);
-    let layout = |image: &[u8]| {
-        pack(image, false, 0, Bcj::Off, LazyCode::On)
-            .unwrap()
-            .unwrap()
-            .1
-            .lazy
-    };
-    assert_eq!(layout(&bytes).mode, LazyCode::Off);
-    bytes.resize(LEN + 3 * 64, 0);
-    put_u64(&mut bytes, 40, LEN as u64);
-    bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
-    bytes[60..62].copy_from_slice(&3u16.to_le_bytes());
-    for (i, start, length) in [(1, 0x1000, 0x17000), (2, 0x18000, LEN - 0x18000)] {
-        let h = LEN + i * 64;
-        put_u32(&mut bytes, h + 4, SHT_PROGBITS);
-        put_u64(&mut bytes, h + 8, (SHF_ALLOC | SHF_EXECINSTR).into());
-        put_u64(&mut bytes, h + 16, start);
-        put_u64(&mut bytes, h + 24, start);
-        put_u64(&mut bytes, h + 32, length as u64);
-    }
-    assert_eq!(layout(&bytes).mode, LazyCode::On);
-    put_u64(&mut bytes, LEN + 128 + 8, SHF_ALLOC.into());
-    assert_eq!(layout(&bytes).mode, LazyCode::Off);
-}
-
-#[test]
 fn zero_entry_needs_an_identifiable_shared_library_initializer() {
     let mut bytes = image(EM_X86_64, 4096);
     put_u64(&mut bytes, 24, 0);
-    let skipped = |image: &[u8]| {
-        pack(image, true, 0, Bcj::Auto, LazyCode::Off)
-            .unwrap()
-            .is_none()
-    };
+    let skipped = |image: &[u8]| pack(image, true, 0, Bcj::Auto).unwrap().is_none();
     assert!(skipped(&bytes));
     put_u32(&mut bytes, EXTRA, PT_DYNAMIC);
     for offset in [8, 16] {
@@ -89,18 +57,12 @@ fn zero_entry_needs_an_identifiable_shared_library_initializer() {
 fn requested_prefix_is_page_aligned_and_may_exclude_the_entire_segment() {
     let mut bytes = image(EM_X86_64, 4096);
     bytes[0x1fff] = 42;
-    let (out, stats) = pack(&bytes, false, 0x2001, Bcj::Auto, LazyCode::Off)
-        .unwrap()
-        .unwrap();
+    let (out, stats) = pack(&bytes, false, 0x2001, Bcj::Auto).unwrap().unwrap();
     assert_eq!(stats.prefix, 0x3000);
     assert_eq!(stats.raw, (LEN - 0x3000) as u64);
     assert_eq!(&out[0x1000..0x3000], &bytes[0x1000..0x3000]);
     for requested in [LEN, usize::MAX] {
-        assert!(
-            pack(&bytes, false, requested, Bcj::Auto, LazyCode::Off)
-                .unwrap()
-                .is_none()
-        );
+        assert!(pack(&bytes, false, requested, Bcj::Auto).unwrap().is_none());
     }
 }
 
@@ -127,9 +89,7 @@ fn only_compress_pages_after_the_last_native_write() {
         put_u64(&mut bytes, 0x400, 0x5ffc);
         put_u64(&mut bytes, 0x408, kind.into());
         put_u64(&mut bytes, 0x5ffc, 0x1234_5678_9abc_def0);
-        let (out, stats) = pack(&bytes, false, 0, Bcj::Auto, LazyCode::Off)
-            .unwrap()
-            .unwrap();
+        let (out, stats) = pack(&bytes, false, 0, Bcj::Auto).unwrap().unwrap();
         assert_eq!(u64_le(&out, 24), boundary as u64);
         assert_eq!(&out[0x200..boundary], &bytes[0x200..boundary]);
         assert_eq!(stats.raw, (LEN - boundary) as u64);
@@ -146,11 +106,7 @@ fn only_compress_pages_after_the_last_native_write() {
         );
         assert_eq!(out.len() % page, 0);
         put_u64(&mut bytes, 0x400, (LEN - 8) as u64);
-        assert!(
-            pack(&bytes, false, 0, Bcj::Auto, LazyCode::Off)
-                .unwrap()
-                .is_none()
-        );
+        assert!(pack(&bytes, false, 0, Bcj::Auto).unwrap().is_none());
     }
 }
 
@@ -170,11 +126,7 @@ fn combined_load_keeps_the_entire_dynamic_string_table_and_section_indices() {
     put_u64(&mut bytes, 0x210, DT_STRSZ.into());
     put_u64(&mut bytes, 0x218, 0x4001);
     // Without section bounds, the end of the table cannot be established.
-    assert!(
-        pack(&bytes, false, 0, Bcj::Auto, LazyCode::Off)
-            .unwrap()
-            .is_none()
-    );
+    assert!(pack(&bytes, false, 0, Bcj::Auto).unwrap().is_none());
 
     bytes.resize(LEN + 4 * 64 + 1, 0);
     put_u64(&mut bytes, 40, LEN as u64);
@@ -203,9 +155,7 @@ fn combined_load_keeps_the_entire_dynamic_string_table_and_section_indices() {
         put_u64(&mut bytes, sh + 24, start);
         put_u64(&mut bytes, sh + 32, size as u64);
     }
-    let (out, stats) = pack(&bytes, false, 0, Bcj::Auto, LazyCode::Off)
-        .unwrap()
-        .unwrap();
+    let (out, stats) = pack(&bytes, false, 0, Bcj::Auto).unwrap().unwrap();
     assert_eq!(u64_le(&out, 24), 0x6000);
     let shift = stats.saved as usize;
     assert_eq!(u64_le(&out, 40) as usize, LEN - shift);
@@ -231,16 +181,10 @@ fn a_partial_first_page_is_preserved_and_a_shared_last_page_is_rejected() {
     put_u64(&mut bytes, EXTRA + 48, 4096);
     bytes[0x500..0x1000].fill(0x4b);
     bytes[LEN - 0x100..].fill(0x7a);
-    assert!(
-        pack(&bytes, false, 0, Bcj::Auto, LazyCode::Off)
-            .unwrap()
-            .is_none()
-    );
+    assert!(pack(&bytes, false, 0, Bcj::Auto).unwrap().is_none());
 
     put_u64(&mut bytes, EXTRA + 16, (LEN + 0x1f00) as u64);
-    let (out, stats) = pack(&bytes, false, 0, Bcj::Auto, LazyCode::Off)
-        .unwrap()
-        .unwrap();
+    let (out, stats) = pack(&bytes, false, 0, Bcj::Auto).unwrap().unwrap();
     assert_eq!(u64_le(&out, 24), 0x2000);
     assert_eq!(&out[0x500..0x1000], &bytes[0x500..0x1000]);
     let rx = find_header(&out, PT_LOAD, PF_R | PF_X);
@@ -295,9 +239,7 @@ fn separate_readonly_load_keeps_loader_pages_in_either_file_order() {
             .into(),
         );
         bytes[ro_start + 0x7000..ro_start + half].fill(0x77);
-        let (out, stats) = pack(&bytes, false, 0, Bcj::Auto, LazyCode::Off)
-            .unwrap()
-            .unwrap();
+        let (out, stats) = pack(&bytes, false, 0, Bcj::Auto).unwrap().unwrap();
         let phdr = find_header(&out, PT_PHDR, PF_R);
         assert_eq!(u64_le(&out, phdr + 8) as usize, phdr);
         let rx = find_header(&out, PT_LOAD, PF_R | PF_X);

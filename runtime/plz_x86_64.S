@@ -5,11 +5,11 @@
 // Probe each 4 KiB guard page before using the 27,904-byte model area.
 // The freestanding PE decoder cannot depend on compiler-rt stack probes.
 #ifdef __ELF__
-.hidden pk_plz_history
+.hidden pk_plz_probe
 .hidden pk_plz_decode
 #endif
-.globl pk_plz_history
-pk_plz_history:
+.globl pk_plz_probe
+pk_plz_probe:
     movl    $6, %eax
 .Lprobe:
     subq    $4096, %rsp
@@ -18,7 +18,6 @@ pk_plz_history:
     jne     .Lprobe
     subq    $3336, %rsp
     movb    $0, (%rsp)
-    movq    %r8, %r9
     movq    %rsp, %r8
     call    pk_plz_decode
     addq    $27912, %rsp

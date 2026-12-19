@@ -109,7 +109,7 @@ packld accepts both ordinary COFF objects and COFF BigObj, including members of 
 
 With `PACKLD_DATA=auto`, ordinary read-only sections in one ELF or COFF object can share the 128 KiB minimum. Each section must be at least 16 KiB, or 64 KiB on AArch64 ELF to match the page alignment. A section must save more than 4 KiB and the accepted records together must cover the estimated decoder cost. Each archive member has its own budget. Writable sections and explicitly marked `.packld` sections retain the per-section minimum.
 
-For MSVC-style executable links with eager image packing (the default), Stage A applies the 128 KiB minimum to each section. This leaves smaller tables together for Stage B to compress in eligible ranges of the linked image. DLLs, lazy code and `PACKLD_CODE=off` retain the shared budget.
+For MSVC-style executable links with image packing (the default), Stage A applies the 128 KiB minimum to each section. This leaves smaller tables together for Stage B to compress in eligible ranges of the linked image. DLLs and `PACKLD_CODE=off` retain the shared budget.
 
 Set `PACKLD_MIN_BYTES` to enforce a per-section threshold, including when setting it to `131072`. Use `PACKLD_DATA=marked` to select only `.packld` and `.packld.*` sections.
 
@@ -153,54 +153,9 @@ Shared library code compression requires the Native AOT SDK's library startup ob
 
 packld keeps the native image if it cannot save at least 4 KiB after stub and alignment costs. PE images with Control Flow Guard (`GUARD_CF`), Authenticode signatures, CLR/.NET headers or overlays also keep their native code.
 
-### Demand-paged PLZ code
+### Startup cost
 
-Set `PACKLD_LAZY_CODE=on` at link time to restore executable code in 32 KiB chunks. Startup restores all packed data and unwind tables, then the chunk containing the original entry point. If the entry is already native, the first compressed chunk supplies the history. Other chunks remain inaccessible until first use. The first call into a cold chunk pays the cost of restoring it.
-
-The runtime builds shared PLZ tables once. Each cold chunk can match the original entry bytes and an optional dictionary of up to 64 KiB trained on sequences that recur across chunks. The linker samples evenly spaced cold chunks to estimate dictionary savings. For up to four chunks it compares both plans in full. It tries local tables when a chunk compresses poorly or has no shared record, as with repeats and short tails. Tables and history remain read-only during fault handling.
-
-With `PACKLD_LAZY_CODE=prefetch`, one background thread also works through the remaining chunks. On Windows this thread starts at the executable entry point, after the loader has finished TLS callbacks. The application can start without waiting for the worker. If thread creation fails, demand paging continues.
-
-- **Windows** uses a vectored exception handler for reads and instruction fetches inside the cold code range. The winning thread decodes into private memory and replays the chunk's base relocations. It copies the result to writable pages, flushes the instruction cache and seals the pages executable and read-only. Prefetch removes the handler once all chunks are ready.
-- **Linux** uses a `SIGSEGV` handler and an alternate stack on the entry thread. The handler decodes into anonymous writable memory, seals it executable and read-only, then moves it into place atomically. Threads created by the application use their own signal stack if configured. Applications that replace or block `SIGSEGV` should use `off`. The runtime keeps the compressed code mapped for subsequent faults.
-
-Startup restores all chunks eagerly when a debugger is present or the handler cannot be installed. Linux also falls back if tracing status is unavailable, the signal disposition or alternate stack is already in use, or the kernel page size cannot divide 32 KiB. Shared libraries, single-chunk images, ELF loads without a demonstrably code-only suffix and PE relocations crossing chunk boundaries retain eager restoration.
-
-`PACKLD_TRACE=1` reports the selected `lazy_code`, chunk count in `lazy_chunks`, physical index of logical chunk zero in `lazy_entry_chunk`, and `lazy_index_bytes` including the end marker and any priority list. Chunk numbers are relative to the compressed suffix after `code_prefix`.
-
-### Profile-guided Windows startup
-
-For a GUI, collect a profile just after the first frame. In a 64-bit Visual Studio developer command prompt, build the standalone reader once and set the recording options before linking your application.
-
-```bat
-cl /nologo /O2 tests\fixtures\c\lazy_dump.c
-set PACKLD_LAZY_CODE=on
-set PACKLD_RECORD_PROFILE=1
-```
-
-Relink with packld and run the application without a debugger. While it is still running, substitute its process ID for `1234` and run `lazy_dump.exe 1234 > startup.txt` in that prompt. Recording uses the first successful fault claim for each chunk. Only recording builds reserve a log in `.pkmeta` (four bytes per non-entry chunk). The reader takes a snapshot with `ReadProcessMemory`. The executable opens no profile files and imports no extra functions. A snapshot taken during concurrent faults stops at the first unpublished slot.
-
-Then relink with the same code layout and prefix. For example, these settings restore the first 32 profiled chunks before application startup and up to 64 more on a background thread.
-
-```bat
-set PACKLD_RECORD_PROFILE=
-set PACKLD_LAZY_CODE=prefetch
-set PACKLD_STARTUP_PROFILE=startup.txt
-set PACKLD_HOT_EAGER=1M
-set PACKLD_PREFETCH_BUDGET=2M
-```
-
-The profile is UTF-8 text, one decimal logical chunk ID or hexadecimal code RVA (such as `0x42100`) per line. The linker subtracts the compressed code base from RVAs and swaps the physical entry chunk with chunk zero. It keeps first occurrences in file order and skips comments starting with `#`, invalid lines, out-of-range values and the entry chunk. Regenerate the profile when the code layout changes.
-
-Both budgets count uncompressed bytes beyond the entry chunk and round down to whole 32 KiB chunks. `K` and `M` mean KiB and MiB. A bounded pass stops at the end of the profile even if budget remains. Without a profile, explicit budgets use ascending logical IDs. The limits apply to proactive restoration. Application demand can still bring in any cold chunk.
-
-- In `on` mode, a supplied profile defaults to entirely eager. Set `PACKLD_HOT_EAGER` to limit it. There is no background pass.
-- In `prefetch` mode, the eager budget defaults to zero. The worker processes the remaining profile in order. **Omitting `PACKLD_PREFETCH_BUDGET` requests a full sweep** after the priority pass and releases the handler and scratch pool. Set it to `0` to disable the background pass. A bounded pass leaves the handler installed and untouched pages inaccessible.
-- Hot chunks share the startup workers with data and assets. Each active decoder reuses a 128 KiB buffer. All helpers finish before the application runs. TLS callbacks, exports and `PACKLD_DECODE_JOBS=1` keep startup serial. ELF keeps its existing lazy and prefetch behavior.
-
-### Eager startup cost
-
-The default `PACKLD_LAZY_CODE=off` restores all compressed code before the application runs. A smaller file can still start more slowly from a warm file cache because the native loader only needs to bring in pages the application touches.
+Restoring compressed code before the application runs means a smaller file can still start more slowly from a warm file cache, because the native loader only needs to bring in pages the application touches.
 
 On Windows the entry thread shares code, data and unwind blocks with up to seven helper threads. The link step allows one job per full MiB of code selected for compression, with a minimum of one. The startup code also respects the process affinity mask. Each worker builds its PLZ tables on the stack. If a thread cannot start, the other threads finish the queue. After the helpers exit, the entry thread reconstructs the exception table, replays relocations and sets final page protections.
 
@@ -222,13 +177,13 @@ PLZ adjusts its search depth to the block size and skips backward parsing when m
 
 For independent blocks, PLZ can spend up to 0.5% over the smallest eight-byte-aligned stream to reduce decode time. It estimates work from sequence counts, table setup, literal mode and Order-1 escapes. When escapes are frequent, a denser primary table can save extra lookups. The decisions use integer counts and are independent of worker scheduling.
 
-With `PACKLD_TRACE=1`, both stages report `finder_ms`, `initial_parse_ms`, `reparse_ms`, `cluster_ms`, `rans_emit_ms`, `bcj_trial_ms`, `shuffle_trial_ms`, `dict_train_ms`, `shared_plan_ms` and `local_trials_ms`. These times include nested work and concurrent workers, so they can overlap. Use `prelink_ms` and `image_ms` for elapsed time.
+With `PACKLD_TRACE=1`, both stages report `finder_ms`, `initial_parse_ms`, `reparse_ms`, `cluster_ms`, `rans_emit_ms`, `bcj_trial_ms` and `shuffle_trial_ms`. These times include nested work and concurrent workers, so they can overlap. Use `prelink_ms` and `image_ms` for elapsed time.
 
 Compression settings apply at link time. Cargo can reuse an existing binary when only `PACKLD_*` variables change. Use a fresh target directory for each configuration when comparing builds.
 
 PLZ v5 chooses literal models per block. Inline Order-1 uses the preceding output byte, including bytes produced by matches. Direct and position-based modes can decode four literals at a time using SIMD. Four recent distances and two-byte matches help compress short repeated sequences. Uniform blocks use a two-byte repeat. The encoder counts table overhead and padding and keeps raw blocks when compression saves no space.
 
-For single-worker eager PE startup, the linker selects a compact stub when all blocks use raw copies, repeats or dictionary-free direct, position, same-lane or Order-1 literals. This stub omits the worker queue. The image trace reports `plz_direct=1` for this case. The full decoder also supports residual prediction and phrase dictionaries. Both decoders build tables on the stack. Each executable carries its matching decoder, so existing programs need no conversion.
+For single-worker PE startup, the linker selects a compact stub when all blocks use raw copies, repeats or dictionary-free direct, position, same-lane or Order-1 literals. This stub omits the worker queue. The image trace reports `plz_direct=1` for this case. The full decoder also supports residual prediction and phrase dictionaries. Both decoders build tables on the stack. Each executable carries its matching decoder, so existing programs need no conversion.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -240,11 +195,6 @@ For single-worker eager PE startup, the linker selects a compact stub when all b
 | `PACKLD_BCJ` | `auto` | Try the filter on all eligible code (`auto` or `on`), or skip it (`off`) |
 | `PACKLD_SHUFFLE` | `1` | Try 32-bit delta encoding and byte shuffle on eligible read-only data |
 | `PACKLD_CODE_PREFIX` | `0` | Minimum native prefix in bytes for executable code |
-| `PACKLD_LAZY_CODE` | `off` | PLZ executable code restoration at startup (`off`), on first use (`on`), or on first use with one background worker (`prefetch`) |
-| `PACKLD_STARTUP_PROFILE` | unset | Windows lazy startup order file |
-| `PACKLD_HOT_EAGER` | profile in `on`, zero in `prefetch` | Windows eager prefix budget in bytes, K or M |
-| `PACKLD_PREFETCH_BUDGET` | full sweep | Windows background budget in bytes, K or M, independent of the eager prefix |
-| `PACKLD_RECORD_PROFILE` | `0` | Record Windows first touches in memory with `on` and no profile or budgets |
 | `PACKLD_CODE` | `auto` | `auto` or `off` for executable code compression |
 | `PACKLD_DATA` | `auto` | `auto`, `marked`, or `off` for pre-link data compression |
 | `PACKLD_MIN_BYTES` | Unset | Use the automatic 128 KiB budget, or set a per-section minimum of at least 4096 bytes |
@@ -269,15 +219,9 @@ python tools/bootstrap.py --offline --static-crt
 
 `tools/bootstrap.py` builds Stage 0 natively, links Stage 1 with Stage 0 using one worker, then links Stage 2 with Stage 1 using eight workers. Only the final binary's linker changes between stages, so Cargo can reuse the same compiled dependencies. The script checks for writable executable sections or segments, compares the full SHA-256 digests and uses Stage 2 to link and run both a pure-code and an embedded-data program.
 
-On Windows x86-64 with Rust 1.100.1, Clang 23.1.3 and the static MSVC CRT, native `packld.exe` measured 1,576,448 bytes. Stage 1 and Stage 2 had identical SHA-256 digests within each mode.
+On Windows x86-64 with Rust 1.100.1, Clang 23.1.3 and the static MSVC CRT, native `packld.exe` measured 1,576,448 bytes and self-linked `packld.exe` measured 550,400 bytes (34.91%). Stage 1 and Stage 2 had identical SHA-256 digests.
 
-| `PACKLD_LAZY_CODE` | Self-linked bytes | Share of native size |
-| --- | ---: | ---: |
-| `off` | 550,400 | 34.91% |
-| `on` | 569,856 | 36.15% |
-| `prefetch` | 569,856 | 36.15% |
-
-See the [matched lazy-code results](benchmarks/README.md#demand-paged-plz-v5-on-windows-x86-64) for startup times, dictionary sizes and page protections. The [benchmark guide](benchmarks/README.md#reproduce) also covers native linking and UPX.
+See the [historical lazy-code results](benchmarks/README.md#demand-paged-plz-v5-on-windows-x86-64) for prior demand-paged measurements. The [benchmark guide](benchmarks/README.md#reproduce) also covers native linking and UPX.
 
 ## License
 

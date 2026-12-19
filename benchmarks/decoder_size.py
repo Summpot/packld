@@ -29,14 +29,12 @@ def decoder_sizes(build):
         link_map = Path(tmp) / "decoder.map"
         for arch in ("x86_64", "aarch64"):
             for system in ("windows", "linux"):
-                variants = ("plz", "plz_lazy", "plz_single") if system == "windows" else ("plz", "plz_lazy")
+                variants = ("plz", "plz_single") if system == "windows" else ("plz",)
                 for variant in variants:
                     key = f"{arch}-{system}-{variant}"
                     obj = build / (key + "-dec.o")
                     entry = "pk_plz_compact" if arch == "x86_64" and variant == "plz_single" else "packld_decode_v1"
                     args = ["-r", "--gc-sections", "-u", entry]
-                    if variant == "plz_lazy":
-                        args.extend(["-u", "pk_plz_history"])
                     subprocess.run([*lld, *args, obj, f"-Map={link_map}",
                                     "-o", Path(tmp) / "decoder.o"], check=True)
                     sections = {"text": 0, "rodata": 0}

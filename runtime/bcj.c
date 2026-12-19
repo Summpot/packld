@@ -1,16 +1,11 @@
-// Inverse of src/image/blocks.rs. Lazy code shares a section-relative origin.
+// Inverse of src/image/blocks.rs.
 #include <stdint.h>
 #include <stddef.h>
 
 #if (defined(__aarch64__) && !defined(PACKLD_TEST_X86_BCJ)) || defined(PACKLD_TEST_ARM_BCJ)
-#ifdef PACKLD_PLZ_LAZY
-void pk_unbcj_at(uint8_t *p, size_t len, uint32_t bias) {
-#else
 void pk_unbcj(uint8_t *p, size_t len) {
-    const uint32_t bias = 0;
-#endif
     for (size_t i = 0; i < len / 4; ++i) {
-        uint32_t pos = bias / 4 + (uint32_t)i;
+        uint32_t pos = (uint32_t)i;
         uint32_t v;
         __builtin_memcpy_inline(&v, p + 4 * i, 4);
         if ((v >> 26) == 0x25u || (v >> 26) == 0x05u) {
@@ -25,9 +20,6 @@ void pk_unbcj(uint8_t *p, size_t len) {
         __builtin_memcpy_inline(p + 4 * i, &v, 4);
     }
 }
-#ifdef PACKLD_PLZ_LAZY
-void pk_unbcj(uint8_t *p, size_t len) { pk_unbcj_at(p, len, 0); }
-#endif
 #else
 #ifdef __x86_64__
 #include <emmintrin.h>

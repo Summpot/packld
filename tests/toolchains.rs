@@ -532,9 +532,6 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
             "rans_emit_ms=",
             "bcj_trial_ms=",
             "shuffle_trial_ms=",
-            "dict_train_ms=",
-            "shared_plan_ms=",
-            "local_trials_ms=",
         ] {
             assert_eq!(trace.matches(field).count(), 2, "{trace}");
         }

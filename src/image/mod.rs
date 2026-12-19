@@ -4,7 +4,7 @@ mod pe;
 
 use crate::{
     codec::encoder,
-    config::{Config, Flavor, LazyCode},
+    config::{Config, Flavor},
     pack::{Stats, Target},
 };
 use anyhow::{Context, Result};
@@ -87,7 +87,6 @@ impl RestoreSection {
 
 #[derive(Debug)]
 pub struct CodeStats {
-    pub lazy: blocks::LazyLayout,
     pub plz_direct: bool,
     pub raw: u64,
     pub packed: u64,
@@ -116,30 +115,12 @@ pub fn pack_image(
             let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;
             pe::pack(&bytes, config, plain_assets)
         } else if bytes.starts_with(b"\x7fELF") {
-            elf::pack(
-                &bytes,
-                stats.assets > 0,
-                config.code_prefix,
-                config.bcj,
-                config.lazy_code,
-            )
+            elf::pack(&bytes, stats.assets > 0, config.code_prefix, config.bcj)
         } else {
             Ok(None)
         }
     };
-    let packed = pool.install(|| {
-        let packed = try_pack(config)?;
-        if packed.is_none() && config.lazy_code != LazyCode::Off {
-            // A crossing fixup or the extra pages of the lazy stub can
-            // disqualify an otherwise profitable eager image.
-            try_pack(&Config {
-                lazy_code: LazyCode::Off,
-                ..config.clone()
-            })
-        } else {
-            Ok(packed)
-        }
-    })?;
+    let packed = pool.install(|| try_pack(config))?;
     let Some((out, stats)) = packed else {
         return Ok(None);
     };

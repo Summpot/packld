@@ -2,376 +2,17 @@
 //! bytes. The high bit of the stored size marks a filtered compressed block.
 use super::CODE_BLOCK_SIZE;
 use crate::{
-    codec::{self, Block, Filter, encoder, shared},
-    config::{Bcj, LazyCode, Startup},
+    codec::{self, Filter},
+    config::Bcj,
     pack::Target,
 };
-use anyhow::{Context, Result};
 use rayon::prelude::*;
 
-pub(crate) const CHUNK: usize = 32 * 1024;
-const DICTIONARY: usize = 64 * 1024;
-const CHUNKS_HEADER: usize = 24;
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct LazyLayout {
-    pub mode: LazyCode,
-    pub count: usize,
-    pub entry: usize,
-    pub hot: usize,
-    priority: usize,
-}
-
-impl LazyLayout {
-    pub fn index_size(self) -> usize {
-        if self.count == 0 {
-            0
-        } else {
-            let extra = if self.priority == 0 {
-                0
-            } else {
-                8 * (1 + self.priority / 2)
-            };
-            CHUNKS_HEADER + 8 * (self.count + 1) + extra
-        }
-    }
-
-    // Swap the entry chunk with physical chunk zero. This permutation is
-    // its own inverse and also covers an entry in the short final chunk.
-    pub fn swap(self, index: usize) -> usize {
-        if index == 0 {
-            self.entry
-        } else if index == self.entry {
-            0
-        } else {
-            index
-        }
-    }
-
-    pub fn set_relocations(
-        self,
-        payload: &mut [u8],
-        offsets: &mut [(usize, u16)],
-    ) -> Result<Vec<u8>> {
-        offsets.sort_unstable();
-        let mut words = Vec::with_capacity(2 * offsets.len());
-        let mut slots = offsets.iter().peekable();
-        for i in 0..=self.count {
-            let field = CHUNKS_HEADER + i * 8 + 4;
-            payload[field..field + 4]
-                .copy_from_slice(&u32::try_from(words.len() / 2)?.to_le_bytes());
-            while let Some(&(_, offset)) = slots.next_if(|slot| slot.0 == i) {
-                words.extend_from_slice(&offset.to_le_bytes());
-            }
-        }
-        Ok(words)
-    }
-}
-
-// In PE the optional words following the index are the hot prefix length
-// and logical chunk IDs in first-touch order. Leave the legacy 0/1 flags
-// and table offset alone for plain demand paging and unbounded sweeps.
-struct Priority {
-    ids: Vec<usize>,
-    hot: usize,
-    sweep: bool,
-}
-
-impl Priority {
-    fn flags(&self) -> usize {
-        // runtime/lazy.h reserves bits 0 and 1 for a full sweep and a
-        // background priority pass respectively.
-        (self.ids.len() << 2)
-            | (usize::from(self.ids.len() > self.hot) << 1)
-            | usize::from(self.sweep)
-    }
-
-    fn new(layout: LazyLayout, base: usize, size: usize, startup: &Startup) -> Result<Self> {
-        let prefetch = layout.mode == LazyCode::Prefetch;
-        let sweep = prefetch && startup.prefetch_bytes.is_none();
-        let mut ids = Vec::new();
-        if let Some(path) = &startup.profile {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading PACKLD_STARTUP_PROFILE {path:?}"))?;
-            let mut seen = vec![false; layout.count];
-            for line in text.trim_start_matches('\u{feff}').lines() {
-                let token = line.split('#').next().unwrap().trim();
-                let id = if let Some(hex) = token
-                    .strip_prefix("0x")
-                    .or_else(|| token.strip_prefix("0X"))
-                {
-                    usize::from_str_radix(hex, 16)
-                        .ok()
-                        .and_then(|rva| rva.checked_sub(base))
-                        .filter(|&off| off < size)
-                        .map(|off| layout.swap(off / CHUNK))
-                } else {
-                    token.parse().ok()
-                };
-                if let Some(i) = id
-                    && i != 0
-                    && i < layout.count
-                    && !seen[i]
-                {
-                    seen[i] = true;
-                    ids.push(i);
-                }
-            }
-        }
-        let hot_limit = startup
-            .hot_bytes
-            .map_or(if prefetch { 0 } else { ids.len() }, |b| b / CHUNK);
-        let background = if prefetch {
-            startup.prefetch_bytes.map_or(ids.len(), |b| b / CHUNK)
-        } else {
-            0
-        };
-        let limit = (hot_limit + background).min(layout.count - 1);
-        if startup.profile.is_none() {
-            ids.extend(1..=limit);
-        } else {
-            ids.truncate(limit);
-        }
-        let hot = hot_limit.min(ids.len());
-        Ok(Self { ids, hot, sweep })
-    }
-}
-
 pub(super) struct Payload {
-    pub lazy: LazyLayout,
     pub bytes: Vec<u8>,
     pub plz_direct: bool,
     pub bcj_blocks: usize,
     pub bcj_saved: usize,
-}
-
-struct Records<'a> {
-    header: Vec<u8>,
-    dictionary: Vec<u8>,
-    parts: Vec<(Block<'a>, bool)>,
-}
-
-impl Records<'_> {
-    fn span(&self) -> usize {
-        self.header.len().next_multiple_of(8)
-            + self.dictionary.len()
-            + self.parts.iter().map(|(b, _)| b.span()).sum::<usize>()
-    }
-}
-
-fn records<'a>(raw: &[&'a [u8]], streams: &[&[u8]], history: &shared::Prefix<'_>) -> Records<'a> {
-    let dictionary = &history.bytes[raw[0].len()..];
-    let mut inputs = streams
-        .iter()
-        .enumerate()
-        .map(|(i, &bytes)| shared::Input {
-            prefix: if i == 0 { &[] } else { history.bytes },
-            bytes,
-        })
-        .collect::<Vec<_>>();
-    if !dictionary.is_empty() {
-        inputs.push(shared::Input {
-            prefix: raw[0],
-            bytes: dictionary,
-        });
-    }
-    let mut model = shared::encode(&inputs, history);
-    let mut dict = Vec::new();
-    if !dictionary.is_empty() {
-        let mut block = Block::literal(dictionary);
-        block.select(model.blocks.pop().unwrap(), false);
-        block.append_to(&mut dict);
-    }
-    let local = |b: &'a [u8], input: &shared::Input<'_>| {
-        let _timer = encoder::LOCAL_TRIALS.time();
-        let mut block = Block::local(b, input.prefix, Some(history));
-        if input.bytes != b && block.span() > 16 {
-            let _trial = encoder::BCJ_TRIAL.time();
-            block.try_filtered(input.bytes, input.prefix, Some(history));
-        }
-        block
-    };
-    // A missing shared record (short tails, repeats), or one costing
-    // at least seven bits/byte, warrants a full independent trial.
-    let mut parts = raw
-        .par_iter()
-        .zip(&inputs)
-        .zip(&model.blocks)
-        .map(|((&b, input), encoded)| {
-            let trial = encoded.is_empty() || encoded.len() * 8 >= b.len() * 7;
-            let block = if trial {
-                local(b, input)
-            } else {
-                Block::literal(b)
-            };
-            (block, trial)
-        })
-        .collect::<Vec<_>>();
-    // Pay for a shared model only when the selected blocks recover its
-    // full cost. A trained dictionary is compared as a whole below.
-    let saved: usize = parts
-        .iter()
-        .zip(&model.blocks)
-        .filter(|(_, v)| !v.is_empty())
-        .map(|((b, _), v)| b.span().saturating_sub(8 + v.len().next_multiple_of(8)))
-        .sum();
-    if dictionary.is_empty() && saved <= model.header.len().next_multiple_of(8) {
-        model.header.clear();
-        // A discarded model must not turn an untried block into a raw copy.
-        parts
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(i, (block, tried))| {
-                if !*tried {
-                    *block = local(raw[i], &inputs[i]);
-                    *tried = true;
-                }
-            });
-    } else {
-        for (i, ((part, local), encoded)) in parts.iter_mut().zip(model.blocks).enumerate() {
-            *local = !part.select(encoded, streams[i] != raw[i]);
-        }
-    }
-    Records {
-        header: model.header,
-        dictionary: dict,
-        parts,
-    }
-}
-
-pub(super) fn lazy(
-    input: &[u8],
-    target: Target,
-    bcj: Bcj,
-    mode: LazyCode,
-    entry: usize,
-) -> Result<Payload> {
-    lazy_with_startup(input, target, bcj, mode, entry, 0, &Startup::default())
-}
-
-pub(super) fn lazy_with_startup(
-    input: &[u8],
-    target: Target,
-    bcj: Bcj,
-    mode: LazyCode,
-    entry: usize,
-    base: usize,
-    startup: &Startup,
-) -> Result<Payload> {
-    let mut layout = LazyLayout {
-        mode,
-        count: input.len().div_ceil(CHUNK),
-        entry: if entry < input.len() {
-            entry / CHUNK
-        } else {
-            0
-        },
-        ..Default::default()
-    };
-    let priority = Priority::new(layout, base, input.len(), startup)?;
-    layout.hot = priority.hot;
-    layout.priority = priority.ids.len();
-    let chunk = |i| {
-        let off = layout.swap(i) * CHUNK;
-        &input[off..(off + CHUNK).min(input.len())]
-    };
-    let raw = (0..layout.count).map(chunk).collect::<Vec<_>>();
-    // Resolve references in a common coordinate system. The scan and
-    // inverse remain bounded by the individual chunk, including its tail.
-    let filtered = raw
-        .par_iter()
-        .enumerate()
-        .map(|(i, &b)| {
-            if bcj == Bcj::Off {
-                return None;
-            }
-            let _timer = encoder::BCJ_TRIAL.time();
-            let mut buf = b.to_vec();
-            let at = layout.swap(i) * CHUNK;
-            let changed = if target.arm() {
-                arm_bl_at(&mut buf, at)
-            } else {
-                x86_call_at(&mut buf, at)
-            };
-            changed.then_some(buf)
-        })
-        .collect::<Vec<_>>();
-    let streams = raw
-        .iter()
-        .zip(&filtered)
-        .map(|(&b, f)| f.as_deref().unwrap_or(b))
-        .collect::<Vec<_>>();
-    let dictionary = shared::train(&streams[1..], DICTIONARY);
-    let plain = shared::Prefix::new(raw[0], CHUNK);
-    let (plan, dictionary_size) = if dictionary.is_empty() {
-        (records(&raw, &streams, &plain), 0)
-    } else {
-        let bytes = [raw[0], &dictionary].concat();
-        let trained = shared::Prefix::new(&bytes, CHUNK);
-        if streams.len() <= 4 {
-            let a = records(&raw, &streams, &plain);
-            let b = records(&raw, &streams, &trained);
-            if b.span() < a.span() {
-                (b, dictionary.len())
-            } else {
-                (a, 0)
-            }
-        } else if trained.worthwhile(&plain, &streams[1..], &dictionary) {
-            (records(&raw, &streams, &trained), dictionary.len())
-        } else {
-            (records(&raw, &streams, &plain), 0)
-        }
-    };
-    let mut bytes = Vec::with_capacity(layout.index_size() + plan.span());
-    let mut offset =
-        layout.index_size() + plan.header.len().next_multiple_of(8) + plan.dictionary.len();
-    // The low bit of an aligned record offset selects local tables.
-    // Relocation ranges are filled after all loader fixups are known.
-    for n in [
-        input.len(),
-        layout.entry,
-        layout.count,
-        priority.flags(),
-        plan.header.len(),
-        dictionary_size,
-    ] {
-        bytes.extend_from_slice(&u32::try_from(n)?.to_le_bytes());
-    }
-    for (span, local) in plan
-        .parts
-        .iter()
-        .map(|(b, local)| (b.span(), *local))
-        .chain([(0, false)])
-    {
-        let word = offset | usize::from(local);
-        bytes.extend_from_slice(&u32::try_from(word)?.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        offset += span;
-    }
-    if layout.priority != 0 {
-        bytes.extend_from_slice(&u32::try_from(layout.hot)?.to_le_bytes());
-        for i in priority.ids {
-            bytes.extend_from_slice(&u32::try_from(i)?.to_le_bytes());
-        }
-        bytes.resize(layout.index_size(), 0);
-    }
-    bytes.extend_from_slice(&plan.header);
-    bytes.resize(bytes.len().next_multiple_of(8), 0);
-    bytes.extend_from_slice(&plan.dictionary);
-    let mut bcj_blocks = 0;
-    let mut bcj_saved = 0;
-    for (part, _) in plan.parts {
-        bcj_blocks += usize::from(part.saved != 0);
-        bcj_saved += part.saved;
-        part.append_to(&mut bytes);
-    }
-    Ok(Payload {
-        bytes,
-        plz_direct: false,
-        lazy: layout,
-        bcj_blocks,
-        bcj_saved,
-    })
 }
 
 pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> Payload {
@@ -397,7 +38,6 @@ pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> P
         block.append_to(&mut bytes);
     }
     Payload {
-        lazy: LazyLayout::default(),
         bytes,
         plz_direct,
         bcj_blocks,
@@ -408,10 +48,6 @@ pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> P
 // Consume the complete operand even outside the signed 25-bit window.
 // Neither scan can then mistake a rewritten byte for a nested opcode.
 fn x86_call(bytes: &mut [u8]) -> bool {
-    x86_call_at(bytes, 0)
-}
-
-fn x86_call_at(bytes: &mut [u8], bias: usize) -> bool {
     let mut changed = false;
     let mut pos = 0;
     while pos + 5 <= bytes.len() {
@@ -436,7 +72,7 @@ fn x86_call_at(bytes: &mut [u8], bias: usize) -> bool {
         let field = &mut bytes[pos - 4..pos];
         let v = u32::from_le_bytes(field[..].try_into().unwrap());
         if v.wrapping_add(1 << 24) < 1 << 25 {
-            let target = v.wrapping_add((pos + bias) as u32);
+            let target = v.wrapping_add(pos as u32);
             let signed = ((target << 7) as i32) >> 7;
             field.copy_from_slice(&signed.to_le_bytes());
             changed = true;
@@ -448,13 +84,8 @@ fn x86_call_at(bytes: &mut [u8], bias: usize) -> bool {
 // B/BL use instruction units. ADRP splits its page displacement between
 // immlo (30:29) and immhi (23:5). Block starts are 4 KiB aligned.
 fn arm_bl(bytes: &mut [u8]) -> bool {
-    arm_bl_at(bytes, 0)
-}
-
-fn arm_bl_at(bytes: &mut [u8], bias: usize) -> bool {
     let mut changed = false;
     for (index, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let index = index + bias / 4;
         let v = u32::from_le_bytes(*word);
         let encoded = if matches!(v >> 26, 0x25 | 0x05) {
             (v & 0xfc00_0000) | (v.wrapping_add(index as u32) & 0x03ff_ffff)
@@ -478,59 +109,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn priority_rvas_respect_prefix_entry_swap_and_short_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("startup.txt");
-        let base = 0x3000;
-        let size = 4 * CHUNK + 7;
-        let layout = LazyLayout {
-            mode: LazyCode::Prefetch,
-            count: 5,
-            entry: 2,
-            ..Default::default()
-        };
-        // Physical 2 is the entry, physical 0 is now logical 2.
-        std::fs::write(
-            &path,
-            "\u{feff}0x13000\n0X3001\n2\n0x2fff\n0x23007\n3\n0x23006 # last byte\n1\n",
-        )
-        .unwrap();
-        let mut startup = Startup {
-            profile: Some(path.into_os_string()),
-            hot_bytes: Some(2 * CHUNK + 5),
-            prefetch_bytes: Some(CHUNK),
-            ..Default::default()
-        };
-        let plan = Priority::new(layout, base, size, &startup).unwrap();
-        assert_eq!(plan.ids, [2, 3, 4]);
-        assert_eq!(plan.hot, 2);
-        assert_eq!(plan.flags(), 3 << 2 | 2);
-        startup.prefetch_bytes = None;
-        let plan = Priority::new(layout, base, size, &startup).unwrap();
-        assert_eq!(plan.ids, [2, 3, 4, 1]);
-        assert_eq!(plan.flags(), 4 << 2 | 3);
-        startup.profile = None;
-        startup.hot_bytes = None;
-        assert_eq!(
-            Priority::new(layout, base, size, &startup).unwrap().flags(),
-            1
-        );
-        startup.prefetch_bytes = Some(CHUNK - 1);
-        assert_eq!(
-            Priority::new(layout, base, size, &startup).unwrap().flags(),
-            0
-        );
-        startup.prefetch_bytes = Some(2 * CHUNK);
-        assert_eq!(
-            Priority::new(layout, base, size, &startup).unwrap().ids,
-            [1, 2]
-        );
-    }
-
-    #[test]
-    fn eager_and_lazy_are_independent_of_worker_count() {
-        // Exercise distinct block sizes, a short entry chunk and dense
-        // branch targets. Keep the decoder job count constant.
+    fn compression_is_independent_of_worker_count() {
+        // Exercise distinct block sizes and dense branch targets.
         let mut input = vec![0x90; CODE_BLOCK_SIZE + 8197];
         for (i, bytes) in input.as_chunks_mut::<64>().0.iter_mut().enumerate() {
             bytes[0] = 0xe8;
@@ -538,83 +118,11 @@ mod tests {
             bytes[5..7].copy_from_slice(&(i as u16 % 113).to_le_bytes());
         }
         let run = |jobs| {
-            encoder::pool(jobs, false).unwrap().install(|| {
-                let eager = compress(&input, Target::WindowsX64, Bcj::Auto, 8);
-                let lazy = lazy(
-                    &input,
-                    Target::WindowsX64,
-                    Bcj::Auto,
-                    LazyCode::On,
-                    CODE_BLOCK_SIZE,
-                )
-                .unwrap();
-                assert_eq!(lazy.lazy.entry, 8);
-                (eager.bytes, lazy.bytes)
-            })
+            crate::codec::encoder::pool(jobs, false)
+                .unwrap()
+                .install(|| compress(&input, Target::WindowsX64, Bcj::Auto, 8).bytes)
         };
         assert_eq!(run(1), run(8));
-    }
-
-    #[test]
-    fn plz_lazy_entry_and_relocation_ranges_are_random_access() {
-        let input = vec![0xab; 2 * CHUNK + 37];
-        let mut code = lazy(
-            &input,
-            Target::WindowsX64,
-            Bcj::Off,
-            LazyCode::On,
-            2 * CHUNK + 5,
-        )
-        .unwrap();
-        let layout = code.lazy;
-        assert_eq!(layout.count, 3);
-        assert_eq!([0, 1, 2].map(|i| layout.swap(i)), [2, 1, 0]);
-        let slots = layout
-            .set_relocations(&mut code.bytes, &mut [(2, 123), (0, 3), (2, 16)])
-            .unwrap();
-        assert_eq!(slots, [3, 0, 16, 0, 123, 0]);
-        let word =
-            |pos: usize| u32::from_le_bytes(code.bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let index = |i| word(CHUNKS_HEADER + 8 * i) & !1;
-        assert_eq!(
-            [0usize, 1, 2, 3].map(|i| word(CHUNKS_HEADER + 4 + 8 * i)),
-            [0, 1, 1, 3]
-        );
-        assert_eq!(word(16), 0);
-        assert_eq!(word(20), 0);
-        assert!((0..3).all(|i| word(CHUNKS_HEADER + 8 * i) & 1 == 1));
-        assert_eq!(index(0), layout.index_size());
-        assert_eq!(index(3), code.bytes.len());
-        assert_eq!(
-            [0usize, 1, 2].map(|i| word(index(i) + 4)),
-            [37, CHUNK, CHUNK]
-        );
-    }
-
-    #[test]
-    fn plz_lazy_mixes_shared_and_local_models() {
-        let mut seed = 417u32;
-        let mut bytes = vec![0u8];
-        for i in 1..65536 {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            bytes.push((bytes[i - 1].wrapping_add(0x30) & 0xf0) | (seed as u8 & 15));
-        }
-        let mut chunks: Vec<_> = bytes
-            .as_chunks::<8192>()
-            .0
-            .iter()
-            .map(|b| b.as_slice())
-            .collect();
-        let repeated = [0x5a; 8192];
-        chunks.push(&repeated);
-        let plan = records(&chunks, &chunks, &shared::Prefix::new(chunks[0], 8192));
-        assert!(plan.header.len() >= 256);
-        assert!(plan.parts.iter().any(|(_, local)| !*local));
-        let (tail, local) = plan.parts.last().unwrap();
-        assert!(*local);
-        assert_eq!(tail.span(), 16);
     }
 
     #[test]

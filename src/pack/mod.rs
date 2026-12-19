@@ -81,36 +81,6 @@ impl Target {
         })
     }
 
-    pub fn lazy_stub(self) -> Stub {
-        let (range, cfg_offset, tls_offset) = match self {
-            Self::WindowsX64 => (
-                X86_64_WINDOWS_PLZ_LAZY_STUB,
-                X86_64_WINDOWS_PLZ_LAZY_STUB_CFG,
-                Some(X86_64_WINDOWS_PLZ_LAZY_STUB_TLS),
-            ),
-            Self::WindowsArm64 => (
-                AARCH64_WINDOWS_PLZ_LAZY_STUB,
-                AARCH64_WINDOWS_PLZ_LAZY_STUB_CFG,
-                Some(AARCH64_WINDOWS_PLZ_LAZY_STUB_TLS),
-            ),
-            Self::LinuxX64 => (
-                X86_64_LINUX_PLZ_LAZY_STUB,
-                X86_64_LINUX_PLZ_LAZY_STUB_CFG,
-                None,
-            ),
-            Self::LinuxArm64 => (
-                AARCH64_LINUX_PLZ_LAZY_STUB,
-                AARCH64_LINUX_PLZ_LAZY_STUB_CFG,
-                None,
-            ),
-        };
-        Stub {
-            bytes: &TEMPLATES[range],
-            cfg_offset,
-            tls_offset,
-        }
-    }
-
     pub fn stub(self, single: bool) -> Stub {
         let (range, cfg_offset, tls_offset) = match self {
             Self::WindowsX64 if single => (

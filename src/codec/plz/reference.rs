@@ -34,10 +34,6 @@ fn model(input: &mut &[u8], log: u32, alphabet: usize) -> Option<Vec<u32>> {
 }
 
 pub(super) fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
-    decode_with_history(input, size, &[])
-}
-
-pub(crate) fn decode_with_history(input: &[u8], size: usize, history: &[u8]) -> Option<Vec<u8>> {
     if !(1..=1 << 20).contains(&size) || input.is_empty() || input.len() > 1 << 20 {
         return None;
     }
@@ -137,9 +133,7 @@ pub(crate) fn decode_with_history(input: &[u8], size: usize, history: &[u8]) -> 
         literals.push(symbol(10 + table, i % 4)? as u8);
     }
     let mut literals = literals.into_iter();
-    let size = size + history.len();
     let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(history);
     let mut remaining = nlit;
     let mut recent = [1usize, 4, 8, 16];
     let mut phrase = None;
@@ -224,5 +218,5 @@ pub(crate) fn decode_with_history(input: &[u8], size: usize, history: &[u8]) -> 
         && states == [INITIAL; LANES]
         && bit == nbits
         && pairs.len() == 0)
-        .then(|| out.split_off(history.len()))
+        .then_some(out)
 }

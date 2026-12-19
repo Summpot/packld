@@ -195,19 +195,13 @@ pub(super) struct Relocations {
     pub native: Vec<u8>,
     pub replay: Vec<u8>,
     pub count: usize,
-    pub chunks: Vec<(usize, u16)>,
 }
 
 // Omit restored DIR64 slots from the loader's table. Encode their sorted
 // RVA gaps in base 128 so dense pointer arrays cost one byte per slot.
-pub(super) fn relocations(
-    table: &[u8],
-    plan: &Plan,
-    lazy: blocks::LazyLayout,
-) -> Option<Relocations> {
+pub(super) fn relocations(table: &[u8], plan: &Plan) -> Option<Relocations> {
     let mut native = Vec::new();
     let mut slots = Vec::new();
-    let mut chunks = Vec::new();
     let mut pos = 0;
     while pos < table.len() {
         let header = table.get(pos..pos + 8)?;
@@ -241,17 +235,7 @@ pub(super) fn relocations(
                 {
                     return None;
                 }
-                if lazy.count != 0 && desc.final_protect == RX {
-                    // A DIR64 word must belong to one independent chunk.
-                    let rel = rva.checked_sub(start)? as usize;
-                    let within = rel % blocks::CHUNK;
-                    if within + 8 > blocks::CHUNK {
-                        return None;
-                    }
-                    chunks.push((lazy.swap(rel / blocks::CHUNK), within as u16));
-                } else {
-                    slots.push(rva);
-                }
+                slots.push(rva);
             } else {
                 native.extend_from_slice(entry);
             }
@@ -282,7 +266,6 @@ pub(super) fn relocations(
         last = rva;
     }
     Some(Relocations {
-        chunks,
         native,
         replay,
         count: slots.len(),

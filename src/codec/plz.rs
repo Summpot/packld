@@ -9,8 +9,6 @@ pub(crate) mod encoder;
 mod parse;
 #[path = "plz/phrases.rs"]
 mod phrases;
-#[path = "plz/shared.rs"]
-pub(crate) mod shared;
 
 use parse::{Finder, Prices, Sequence};
 
@@ -267,7 +265,6 @@ impl Rans {
 
 #[derive(Default)]
 struct Stream {
-    start: usize,
     first: Vec<u8>,
     contexts: Vec<u8>,
     align: Vec<u8>,
@@ -298,15 +295,6 @@ impl Stream {
 
     // The primary rows have 256 slots. Folding rare bytes into a shared
     // escape distribution leaves enough slots for the common symbols.
-    fn train_order1(
-        &self,
-        rans: &mut Rans,
-        sequences: &[SequenceCode],
-        map: &[u8; 256],
-    ) -> (Models, Models) {
-        self.order1_models(rans, sequences, map, false)
-    }
-
     fn order1_models(
         &self,
         rans: &mut Rans,
@@ -392,7 +380,7 @@ impl Stream {
         // their expected mass is at least half a sequence table slot.
         let threshold = (parsed.len() as u32).div_ceil(2 << SEQUENCE_LOG);
         let mut recent = RECENT;
-        let mut pos = self.start;
+        let mut pos = 0;
         let sequences = parsed
             .iter()
             .map(|item| {
@@ -683,19 +671,8 @@ fn refine(len: usize, before: usize, after: usize) -> bool {
     }
 }
 
-// The finder can match the prefix, but neither parse emits it. Every
-// independent chunk starts with the same recent-distance state.
-pub(super) fn compress_with_history(input: &[u8], limit: usize, history: &[u8]) -> Vec<u8> {
-    compress_indexed(input, limit, history, None)
-}
-
-pub(super) fn compress_indexed(
-    input: &[u8],
-    limit: usize,
-    history: &[u8],
-    prefix: Option<&shared::Prefix<'_>>,
-) -> Vec<u8> {
-    assert!(input.len() + history.len() <= 1 << 20);
+pub(super) fn compress(input: &[u8], limit: usize) -> Vec<u8> {
+    assert!(input.len() <= 1 << 20);
     if input.len() <= 2 {
         return input.to_vec();
     }
@@ -705,27 +682,16 @@ pub(super) fn compress_indexed(
     if input.len() < 32 {
         return input.to_vec();
     }
-    let stream = || Stream {
-        start: history.len(),
-        ..Stream::default()
-    };
-    let joined;
-    let bytes = if history.is_empty() {
-        input
-    } else {
-        joined = [history, input].concat();
-        &joined
-    };
-    let finder = Finder::new(bytes, history.len(), prefix.and_then(|p| p.get(history)));
+    let finder = Finder::new(input);
     let literals = [Sequence::literals(input.len())];
     let mut candidates = Candidates::default();
     if finder.sparse() {
-        stream().encode(bytes, &literals, false, &mut candidates);
+        Stream::default().encode(input, &literals, false, &mut candidates);
         return candidates.select();
     }
     let initial = finder.parse();
     let runs = initial.len();
-    let mut prices = stream().encode(bytes, &initial, runs > 1, &mut candidates);
+    let mut prices = Stream::default().encode(input, &initial, runs > 1, &mut candidates);
     let initial_size = candidates.smallest();
     if runs <= 1 || (runs * 8 >= input.len() && initial_size * 32 <= input.len()) {
         return candidates.select();
@@ -737,7 +703,7 @@ pub(super) fn compress_indexed(
         && runs * 64 >= input.len()
         && (initial_size * 2 >= input.len() || !parse::wide_alphabet(input))
     {
-        stream().encode(bytes, &literals, false, &mut candidates);
+        Stream::default().encode(input, &literals, false, &mut candidates);
         if candidates.smallest() * 16 < initial_size * 15 {
             return candidates.select();
         }
@@ -755,7 +721,7 @@ pub(super) fn compress_indexed(
         if parsed == previous {
             break;
         }
-        prices = stream().encode(bytes, &parsed, pass == 1, &mut candidates);
+        prices = Stream::default().encode(input, &parsed, pass == 1, &mut candidates);
         if pass == 1 && !refine(input.len(), size, candidates.smallest()) {
             break;
         }
@@ -799,31 +765,5 @@ fn plz_decode_budget_tracks_the_smallest_parse() {
             candidates.add(size, work, || vec![0; size]);
         }
         assert_eq!(candidates.select().len(), 8040);
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn plz_random_access_history_is_not_emitted() {
-    let mut seed = 57u32;
-    let bytes: Vec<_> = (0..32768)
-        .map(|_| {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 24) as u8
-        })
-        .collect();
-    for len in [31, 4097, 32768] {
-        let history = &bytes[..len];
-        let mut input = history.repeat(32768usize.div_ceil(len));
-        input.truncate(32768);
-        for n in [32768, 737] {
-            let enc = compress_with_history(&input[..n], n, history);
-            assert!(enc.len() < 100);
-            assert!(try_decompress(&enc, n).is_none());
-            assert_eq!(
-                reference::decode_with_history(&enc, n, history).unwrap(),
-                input[..n]
-            );
-        }
     }
 }

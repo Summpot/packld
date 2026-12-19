@@ -28,7 +28,6 @@ fn main() {
             PACKLD_BCJ=auto|on|off       Try block-local branch compression\n\
             PACKLD_SHUFFLE=1|0           Try delta and byte shuffle for read-only tables\n\
             PACKLD_CODE_PREFIX=bytes     Keep a native prefix of the code section\n\
-            PACKLD_LAZY_CODE=off|on|prefetch (PLZ executables, default off)\n\
             PACKLD_CODE=auto|off         PACKLD_DATA=auto|marked|off\n\
             PACKLD_MIN_BYTES=number      PACKLD_DEBUG=auto|zlib|off\n\
             PACKLD_DETERMINISTIC=1       PACKLD_TRACE=1 PACKLD_DISABLE=1\n\

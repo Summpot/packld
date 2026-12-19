@@ -266,7 +266,7 @@ pk_plz_compact:
     mov r10d, [rsp+8]
 #else
 // SysV arguments: Ans, tables, Words, output, literals, output limit.
-// Frame slots: inline state +12, header +40, history +48, phrase +56,
+// Frame slots: inline state +12, header +40, output start +48, phrase +56,
 // alignment +60, context map +64, distance +72, first context +76, extras +80,
 // tokens +88, bit limit +92, cursor +96, match length +100, offsets +104.
 .globl pk_plz_run
@@ -297,14 +297,10 @@ pk_plz_run:
     mov [rsp+80], rax
     mov rax, [rdi+48]
     mov [rsp+40], rax
-#ifdef PACKLD_PLZ_LAZY
-    mov rbx, [rdi+64]
-#else
     xor ebx, ebx
     cmp byte ptr [rax], 0x55
     lea r11, [rax+12]
     cmove rbx, r11
-#endif
     mov [rsp+64], rbx
     mov eax, [rax+1]
     mov [rsp+92], eax
@@ -385,7 +381,7 @@ pk_plz_run:
     mov edx, [r11+rdx*4]
     shr eax, 8
     jmp .Lstep
-// The first output byte has no predecessor unless history is present.
+// The first output byte has no predecessor.
 .Lprevious_byte:
     xor edx, edx
     cmp rdi, [rsp+56]
@@ -536,7 +532,7 @@ pk_plz_run:
     jmp .Lmap_ready
 #endif
 .Linline:
-    // The preceding byte includes match output and any chunk history.
+    // The preceding byte includes match output.
     movzx edx, byte ptr [r11+rdx]
 .Lmap_ready:
     and edx, 15

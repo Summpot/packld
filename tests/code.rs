@@ -17,300 +17,6 @@ fn packld() -> PathBuf {
 
 #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
 #[test]
-fn plz_lazy_pe_faults_threads_tls_unwind_debugger_and_prefetch() {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
-    let cl = find_msvc_tools::find_tool("x86_64", "cl.exe").unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_pe.c");
-    assert!(
-        Command::new(env::var_os("PACKLD_CLANG").unwrap_or_else(|| "clang".into()))
-            .current_dir(root)
-            .args(["--target=x86_64-pc-windows-msvc", "-c"])
-            .arg(source.with_file_name("lazy_functions.S"))
-            .args(["-o", "functions.obj"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        cl.to_command()
-            .current_dir(root)
-            .args(["/nologo", "/O2", "/MT", "/c"])
-            .arg(source)
-            .status()
-            .unwrap()
-            .success()
-    );
-    for mode in ["on", "prefetch"] {
-        let mut cmd = Command::new(packld());
-        for (key, value) in cl.env() {
-            cmd.env(key, value);
-        }
-        let output = cmd
-            .current_dir(root)
-            .env("PACKLD_ALGORITHM", "plz")
-            .env("PACKLD_TRACE", "1")
-            .env("PACKLD_DATA", "off")
-            .env("PACKLD_LAZY_CODE", mode)
-            .args([
-                "/nologo",
-                "/guard:no",
-                "/dynamicbase",
-                "/opt:noref,noicf",
-                "/out:lazy.exe",
-                "lazy_pe.obj",
-                "functions.obj",
-                "kernel32.lib",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stderr)
-                    .contains(&format!("lazy_code={mode} lazy_chunks=")),
-            "{output:?}"
-        );
-        let exe = root.join("lazy.exe");
-        assert_wx(&exe, true);
-        for arg in if mode == "on" {
-            &["on", "debug"][..]
-        } else {
-            &["prefetch"][..]
-        } {
-            let run = Command::new(&exe).arg(arg).output().unwrap();
-            assert!(run.status.success(), "{arg}: {run:?}");
-            assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), *arg);
-        }
-    }
-}
-
-#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
-#[test]
-fn plz_lazy_pe_record_hot_and_bounded_prefetch() {
-    use std::{io::Read, process::Stdio};
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
-    let cl = find_msvc_tools::find_tool("x86_64", "cl.exe").unwrap();
-    let command = |program: &std::ffi::OsStr| {
-        let mut cmd = Command::new(program);
-        cmd.current_dir(root);
-        for (key, value) in cl.env() {
-            if key != "PATH" {
-                cmd.env(key, value);
-            }
-        }
-        cmd
-    };
-    let clang = env::var_os("PACKLD_CLANG").unwrap_or_else(|| "clang".into());
-    assert!(
-        command(&clang)
-            .args([
-                "--target=x86_64-pc-windows-msvc",
-                "-ffreestanding",
-                "-O2",
-                "-c"
-            ])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_profile.c"))
-            .args(["-o", "profile.obj"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let exe = root.join("profile.exe");
-    assert!(
-        cl.to_command()
-            .current_dir(root)
-            .args(["/nologo", "/O2", "/MT"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_dump.c"))
-            .status()
-            .unwrap()
-            .success()
-    );
-    let link = |mode: &str, jobs: &str, budget: Option<&str>, record: bool| {
-        let mut cmd = command(packld().as_os_str());
-        if record {
-            cmd.env("PACKLD_RECORD_PROFILE", "1");
-        } else {
-            cmd.env("PACKLD_STARTUP_PROFILE", "order.txt")
-                .env("PACKLD_HOT_EAGER", "128K");
-        }
-        if let Some(cap) = budget {
-            cmd.env("PACKLD_PREFETCH_BUDGET", cap);
-        }
-        let output = cmd
-            .env("PACKLD_TRACE", "1")
-            .env("PACKLD_LAZY_CODE", mode)
-            .env("PACKLD_DECODE_JOBS", jobs)
-            .args([
-                "/nologo",
-                "/entry:start",
-                "/subsystem:console",
-                "/nodefaultlib",
-                "/guard:no",
-                "/opt:noref,noicf",
-                "/out:profile.exe",
-                "profile.obj",
-                "kernel32.lib",
-            ])
-            .output()
-            .unwrap();
-        let trace = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success()
-                && trace.contains(&format!(
-                    "lazy_code={mode} lazy_chunks=128 lazy_entry_chunk=0 "
-                ))
-                && trace.contains(&format!("decode_jobs={jobs} ")),
-            "{output:?}"
-        );
-        assert_wx(&exe, true);
-        let bytes = fs::read(&exe).unwrap();
-        let pe = PeFile64::parse(bytes.as_slice()).unwrap();
-        for section in pe.section_table().iter() {
-            let size = section.virtual_size.get(LE);
-            match section.raw_name() {
-                b".pkmeta" => assert_eq!(size, if record { 832 } else { 320 }),
-                b".pkstub" => {
-                    // Allow for compiler variation, but keep the stub within two pages.
-                    eprintln!("x64 lazy stub {size} bytes");
-                    assert!(size <= 8192);
-                }
-                _ => {}
-            }
-        }
-    };
-    let run = |arg| {
-        let out = Command::new(&exe).arg(arg).output().unwrap();
-        assert!(out.status.success(), "{arg}: {out:?}");
-    };
-    link("on", "1", None, true);
-    let mut recording = Command::new(&exe)
-        .arg("R")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut ready = [0];
-    recording
-        .stdout
-        .take()
-        .unwrap()
-        .read_exact(&mut ready)
-        .unwrap();
-    assert_eq!(&ready, b"R");
-    let dump = Command::new(root.join("lazy_dump.exe"))
-        .arg(recording.id().to_string())
-        .output()
-        .unwrap();
-    assert!(recording.wait().unwrap().success());
-    assert!(dump.status.success(), "{dump:?}");
-    let order = String::from_utf8(dump.stdout).unwrap();
-    assert_eq!(
-        order.lines().collect::<Vec<_>>(),
-        ["119", "47", "98", "33", "102", "7", "65"]
-    );
-    fs::write(root.join("order.txt"), &order).unwrap();
-    link("on", "1", None, false);
-    run("H");
-    fs::write(
-        root.join("order.txt"),
-        format!("# startup\n0\n128\nbad\n0xffffffff\n119 # duplicate\n{order}"),
-    )
-    .unwrap();
-    link("prefetch", "4", Some("65537"), false);
-    for _ in 0..5 {
-        run("B");
-    }
-    link("prefetch", "4", None, false);
-    run("F");
-}
-
-#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
-#[test]
-fn plz_lazy_pe_pool_prefetch_fault_budget_and_parallel_assets() {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
-    let cl = find_msvc_tools::find_tool("x86_64", "cl.exe").unwrap();
-    let command = |program: &std::ffi::OsStr| {
-        let mut cmd = Command::new(program);
-        cmd.current_dir(root);
-        for (key, value) in cl.env() {
-            if key != "PATH" {
-                cmd.env(key, value);
-            }
-        }
-        cmd
-    };
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/lazy_stress.c");
-    let clang = env::var_os("PACKLD_CLANG").unwrap_or_else(|| "clang".into());
-    assert!(
-        command(&clang)
-            .args(["--target=x86_64-pc-windows-msvc", "-O2", "-c"])
-            .arg(source)
-            .args(["-o", "stress.obj"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut baseline = 0;
-    let mut fallback = 0;
-    for mode in ["on", "prefetch"] {
-        let exe = root.join(format!("{mode}.exe"));
-        let link = command(packld().as_os_str())
-            .env("PACKLD_TRACE", "1")
-            .env("PACKLD_LAZY_CODE", mode)
-            .env("PACKLD_DECODE_JOBS", "4")
-            .args([
-                "/nologo",
-                "/guard:no",
-                "/defaultlib:libcmt",
-                "/defaultlib:kernel32",
-                "stress.obj",
-            ])
-            .arg(format!("/out:{mode}.exe"))
-            .output()
-            .unwrap();
-        let trace = String::from_utf8_lossy(&link.stderr);
-        assert!(
-            link.status.success()
-                && trace.contains(&format!("lazy_code={mode} "))
-                && trace.contains("decode_jobs=4 ")
-                && trace.contains("parallel_assets=26 "),
-            "{link:?}"
-        );
-        assert_wx(&exe, true);
-        for _ in 0..5 {
-            let run = Command::new(&exe).arg(mode).output().unwrap();
-            assert!(run.status.success(), "{mode}: {run:?}");
-        }
-        // Prefetch may finish before main. Use the identical on-demand
-        // image's startup count as the baseline for both measurements.
-        let measure = |arg| {
-            let run = Command::new(&exe).args([mode, arg]).output().unwrap();
-            assert!(run.status.success(), "{mode} {arg}: {run:?}");
-            let counts = String::from_utf8(run.stdout).unwrap();
-            let (before, after) = counts.trim().split_once(' ').unwrap();
-            (
-                before.parse::<u32>().unwrap(),
-                after.parse::<u32>().unwrap(),
-            )
-        };
-        let (before, total) = measure("measure");
-        if mode == "on" {
-            baseline = before;
-            let (start, end) = measure("fallback");
-            fallback = end - start;
-        }
-        let faults = total.saturating_sub(baseline);
-        eprintln!("{mode} page faults above startup: {faults}, one-shot: {fallback}");
-        // Eight destination pages per chunk plus generous startup noise.
-        // Require at least eight fewer faults per chunk than one-shot.
-        assert!(faults < 128 * 22 && faults + 128 * 8 < fallback);
-    }
-}
-
-#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
-#[test]
 fn pe_sections_restore_pointers_unwind_and_page_protections() {
     use object::{Object, ObjectSection};
     let tmp = TempDir::new().unwrap();
@@ -326,94 +32,44 @@ fn pe_sections_restore_pointers_unwind_and_page_protections() {
             .unwrap()
             .success()
     );
-    for lazy in ["off", "on"] {
-        let mut cmd = Command::new(packld());
-        for (key, value) in cl.env() {
-            cmd.env(key, value);
-        }
-        assert!(
-            cmd.current_dir(root)
-                .env("PACKLD_ALGORITHM", "plz")
-                .env("PACKLD_LAZY_CODE", lazy)
-                .env("PACKLD_DATA", "off")
-                .args([
-                    "/nologo",
-                    "/guard:no",
-                    "/dynamicbase",
-                    "/out:sections.exe",
-                    "pe_sections.obj",
-                    "kernel32.lib"
-                ])
-                .status()
-                .unwrap()
-                .success()
-        );
-        let exe = root.join("sections.exe");
-        assert_wx(&exe, true);
-        let bytes = fs::read(&exe).unwrap();
-        let file = object::File::parse(bytes.as_slice()).unwrap();
-        for name in [".rdata", ".data", ".pdata"] {
-            let section = file.section_by_name(name).unwrap();
-            let backing = section.data().unwrap().len();
-            if name == ".pdata" {
-                assert_eq!(backing, 0);
-            } else {
-                assert!(
-                    backing < 32768 && backing.is_multiple_of(4096),
-                    "{name} {backing}"
-                );
-            }
-        }
-        let result = Command::new(exe).status().unwrap();
-        assert!(result.success(), "restoration failed with {result}");
+    let mut cmd = Command::new(packld());
+    for (key, value) in cl.env() {
+        cmd.env(key, value);
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn plz_lazy_elf_cold_pages_threads_and_prefetch() {
-    let tmp = TempDir::new().unwrap();
-    let exe = tmp.path().join("lazy");
-    for mode in ["on", "prefetch"] {
-        let link = Command::new(packld())
-            .env("PACKLD_REAL_LINKER", "clang")
-            .env("PACKLD_FLAVOR", "cc")
-            .env("PACKLD_DATA", "off")
+    assert!(
+        cmd.current_dir(root)
             .env("PACKLD_ALGORITHM", "plz")
-            .env("PACKLD_TRACE", "1")
-            .env("PACKLD_LAZY_CODE", mode)
+            .env("PACKLD_DATA", "off")
             .args([
-                "-O2",
-                "-fuse-ld=lld",
-                "-Wl,-z,separate-code",
-                "-pthread",
-                "tests/fixtures/c/lazy_elf.c",
-                "tests/fixtures/c/lazy_functions.S",
-                "-o",
+                "/nologo",
+                "/guard:no",
+                "/dynamicbase",
+                "/out:sections.exe",
+                "pe_sections.obj",
+                "kernel32.lib"
             ])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(
-            link.status.success()
-                && String::from_utf8_lossy(&link.stderr)
-                    .contains(&format!("lazy_code={mode} lazy_chunks=")),
-            "{link:?}"
-        );
-        assert_wx(&exe, true);
-        let run = Command::new(&exe).arg(mode).output().unwrap();
-        assert!(run.status.success(), "{mode}: {run:?}");
-        assert_eq!(run.stdout, b"ok\n");
-        if mode == "on" {
-            let debug = Command::new(&exe).arg("debug").output().unwrap();
-            if debug.status.code() == Some(77) {
-                eprintln!("ptrace unavailable, skipping traced child");
-            } else {
-                assert!(debug.status.success(), "{debug:?}");
-                assert_eq!(debug.stdout, b"ok\n");
-            }
+            .status()
+            .unwrap()
+            .success()
+    );
+    let exe = root.join("sections.exe");
+    assert_wx(&exe, true);
+    let bytes = fs::read(&exe).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    for name in [".rdata", ".data", ".pdata"] {
+        let section = file.section_by_name(name).unwrap();
+        let backing = section.data().unwrap().len();
+        if name == ".pdata" {
+            assert_eq!(backing, 0);
+        } else {
+            assert!(
+                backing < 32768 && backing.is_multiple_of(4096),
+                "{name} {backing}"
+            );
         }
     }
+    let result = Command::new(exe).status().unwrap();
+    assert!(result.success(), "restoration failed with {result}");
 }
 
 #[cfg(windows)]

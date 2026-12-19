@@ -92,7 +92,3 @@ int memcmp(const void *a, const void *b, size_t n) {
 
 #include "blocks.h"
 __attribute__((visibility("hidden"))) void pk_unbcj(uint8_t *p, size_t len);
-
-#ifdef PACKLD_PLZ_LAZY
-#include "lazy.h"
-#endif

@@ -3,9 +3,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "early.h"
-#ifdef PACKLD_PLZ_LAZY
-#include "plz_shared.h"
-#endif
 
 #ifdef PACKLD_PLZ_DIRECT
 #define PLZ_FULL 0
@@ -29,9 +26,6 @@ typedef struct {
     uint32_t tokens;
     const byte *extras, *src;
     byte *history_base;
-#ifdef PACKLD_PLZ_LAZY
-    const byte *map;
-#endif
 #endif
 } Ans;
 
@@ -167,58 +161,24 @@ static int read_models(Words *in, uint32_t *table, unsigned mode, unsigned nword
     return 1;
 }
 
-#ifdef PACKLD_PLZ_LAZY
-_Static_assert(sizeof(((PkPlzModel *)0)->slots) == (ESCAPE_TABLE + 512) * 4, "shared PLZ layout");
-
-int pk_plz_prepare(PkPlzModel *model, const byte *src, size_t len) {
-    if (len < 256) return 0;
-    model->map = src;
-    Words in = {src + 256, src + len};
-    return read_models(&in, model->slots, ORDER1, 0) && in.next == in.end;
-}
-
-static int decode(byte *, size_t, const byte *, size_t, uint32_t *, size_t, const PkPlzModel *);
-
-int pk_plz_shared(byte *out, size_t size, const byte *src, size_t len,
-                  size_t history, const PkPlzModel *model) {
-    return decode(out, size, src, len, NULL, history, model);
-}
-#endif
-
-#if defined(PACKLD_PLZ_PE) || defined(PACKLD_PLZ_LAZY)
+#ifdef PACKLD_PLZ_PE
 // The PE assembly wrapper probes the guard pages for the model tables.
-PLZ_ABI int pk_plz_history(byte *, size_t, const byte *, size_t, size_t);
+PLZ_ABI int pk_plz_probe(byte *, size_t, const byte *, size_t);
 
 int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
-    return pk_plz_history(out, size, src, len, 0);
+    return pk_plz_probe(out, size, src, len);
 }
-#endif
 
-#ifdef PACKLD_PLZ_PE
 PLZ_ABI int pk_plz_decode(byte *out, size_t size, const byte *src, size_t len,
-                          uint32_t *tables, size_t history) {
-#elif defined(PACKLD_PLZ_LAZY)
-int pk_plz_history(byte *out, size_t size, const byte *src, size_t len, size_t history) {
+                          uint32_t *tables) {
 #else
 int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
-    const size_t history = 0;
-#endif
-#ifndef PACKLD_PLZ_PE
     uint32_t tables[ESCAPE_TABLE + 512];
-#endif
-#ifdef PACKLD_PLZ_LAZY
-    return decode(out, size, src, len, tables, history, NULL);
-}
-
-static int decode(byte *out, size_t size, const byte *src, size_t len,
-                  uint32_t *local, size_t history, const PkPlzModel *shared) {
-    if (shared && (!len || src[0] != ORDER1)) return 0;
-    const uint32_t *tables = shared ? shared->slots : local;
 #endif
     if (!size || size > (1u << 20) || !len || len > (1u << 20)) return 0;
     unsigned mode = src[0];
     if (len == 2 && src[0] == REPEAT) {
-        memset(out + history, src[1], size);
+        memset(out, src[1], size);
         return 1;
     }
     if (len < 28 || (mode != DIRECT && !(PLZ_FULL && mode == DELTA) &&
@@ -232,19 +192,10 @@ static int decode(byte *out, size_t size, const byte *src, size_t len,
         (order && nwords)) return 0;
     const byte *dict = src + 12;
     Words in = {dict, src + len - 16};
-#ifdef PACKLD_PLZ_LAZY
-    if (shared) {
-        dict = shared->map;
-    } else {
-#else
-    {
-        uint32_t *local = tables;
-#endif
-        size_t prefix = 2 * nwords + order * 256;
-        if (prefix > len - 28) return 0;
-        in.next += prefix;
-        if (!read_models(&in, local, mode, nwords)) return 0;
-    }
+    size_t prefix = 2 * nwords + order * 256;
+    if (prefix > len - 28) return 0;
+    in.next += prefix;
+    if (!read_models(&in, tables, mode, nwords)) return 0;
     const byte *extras = in.next;
     uint32_t nbits = load32(src + 1);
     size_t bytes = ((size_t)nbits + 7) / 8;
@@ -260,7 +211,6 @@ static int decode(byte *out, size_t size, const byte *src, size_t len,
         a.base[i] = mode == POSITION ? 512*i : 0;
     }
     a.previous = mode == PREVIOUS ? 1536 : 0;
-    size += history;
     size_t lit = size - nlit;
     if (!order && !literals(&a, tables + LITERAL_TABLE, &in, out + lit, nlit)) return 0;
 
@@ -269,16 +219,13 @@ static int decode(byte *out, size_t size, const byte *src, size_t len,
     a.extras = extras;
     a.src = src;
     a.history_base = out;
-#ifdef PACKLD_PLZ_LAZY
-    a.map = order ? dict : NULL;
-#endif
-    return pk_plz_run(&a, tables, &in, out + history, out + lit, out + size);
+    return pk_plz_run(&a, tables, &in, out, out + lit, out + size);
 #else
     unsigned delta = PLZ_FULL && mode == DELTA;
     uint32_t bit = 0;
     // pos <= lit <= size. Copying a literal advances both cursors.
     // A match consumes only the gap and cannot damage unread literals.
-    size_t pos = history;
+    size_t pos = 0;
     unsigned r0 = 1, r1 = 4, r2 = 8, r3 = 16;
     unsigned phrase = 0;
 #if defined(PACKLD_PLZ_ASM) && defined(__aarch64__)

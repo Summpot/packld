@@ -5,7 +5,7 @@ mod tests;
 
 use super::{CodeStats, StubConfig, blocks};
 use crate::{
-    config::{Bcj, LazyCode},
+    config::Bcj,
     pack::{Runtime, Target},
 };
 use anyhow::Result;
@@ -143,7 +143,6 @@ pub fn pack(
     has_runtime: bool,
     code_prefix: usize,
     bcj: Bcj,
-    lazy: LazyCode,
 ) -> Result<Option<(Vec<u8>, CodeStats)>> {
     if bytes.len() < 64 || !bytes.starts_with(b"\x7fELF") || bytes[4] != 2 || bytes[5] != 1 {
         return Ok(None);
@@ -292,53 +291,13 @@ pub fn pack(
             .iter()
             .filter(|p| p.offset >= end)
             .fold(page_align, |align, p| align.max(p.align));
-        // Linkers can place constants alongside instructions in a single
-        // RX load. A kernel copying those constants cannot fault them in
-        // through SIGSEGV. Require section evidence for a code-only suffix.
-        let code_only = || {
-            let mut executable = false;
-            for i in 0..e_shnum {
-                let h = e_shoff + i * e_shentsize;
-                let flags = u64_le(bytes, h + 8);
-                let start = u64_le(bytes, h + 16) as usize;
-                let size = u64_le(bytes, h + 32) as usize;
-                if flags & u64::from(SHF_ALLOC) == 0
-                    || size == 0
-                    || start >= map_end
-                    || start.saturating_add(size) <= address
-                {
-                    continue;
-                }
-                if flags & u64::from(SHF_EXECINSTR) == 0 {
-                    return false;
-                }
-                executable = true;
-            }
-            executable
-        };
         Ok(Some(Suffix {
             segment: load,
             address,
             offset,
             map_size: map_end - address,
             shift_align,
-            payload: if !ro
-                && !library
-                && lazy != LazyCode::Off
-                && end - offset > blocks::CHUNK
-                && end - offset < u32::MAX as usize / 2
-                && code_only()
-            {
-                blocks::lazy(
-                    &bytes[offset..end],
-                    target,
-                    filter,
-                    lazy,
-                    e_entry.wrapping_sub(address),
-                )?
-            } else {
-                blocks::compress(&bytes[offset..end], target, filter, 1)
-            },
+            payload: blocks::compress(&bytes[offset..end], target, filter, 1),
             delta: 0,
             filesz: 0,
         }))
@@ -411,11 +370,7 @@ pub fn pack(
     if table_size > 65536 {
         return Ok(None);
     }
-    let stub = if code.payload.lazy.count != 0 {
-        target.lazy_stub()
-    } else {
-        target.stub(false)
-    };
+    let stub = target.stub(false);
     if !code.fit(
         if library { 0 } else { stub.bytes.len() },
         page_align,
@@ -525,7 +480,6 @@ pub fn pack(
     }
 
     let stats = CodeStats {
-        lazy: code.payload.lazy,
         plz_direct: false,
         bcj_blocks: code.payload.bcj_blocks,
         bcj_saved: code.payload.bcj_saved,

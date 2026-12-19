@@ -2,9 +2,9 @@ mod block;
 mod plz;
 
 use anyhow::{Result, ensure};
-pub(crate) use block::{Block, Filter, encode_block};
+pub(crate) use block::{Filter, encode_block};
 use flate2::{Compression, write::ZlibEncoder};
-pub(crate) use plz::{encoder, shared};
+pub(crate) use plz::encoder;
 use rayon::prelude::*;
 use std::{borrow::Cow, io::Write, ops::Range};
 
