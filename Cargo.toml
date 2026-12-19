@@ -1,6 +1,6 @@
 [package]
 name = "packld"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.89"
 description = "A Rust linker driver for static data, DWARF and executable code compression on Linux and Windows"

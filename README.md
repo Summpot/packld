@@ -47,7 +47,7 @@ In a project using [StuDev.AotAnywhere](https://github.com/StuDevLabs/AotAnywher
     <PublishAot>true</PublishAot>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Packld" Version="0.1.7" PrivateAssets="all" />
+    <PackageReference Include="Packld" Version="0.1.8" PrivateAssets="all" />
   </ItemGroup>
 </Project>
 ```
