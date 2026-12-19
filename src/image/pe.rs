@@ -3,7 +3,7 @@ mod loader;
 mod restore;
 
 use super::{CODE_BLOCK_SIZE, CodeStats, blocks};
-use crate::{config::Config, pack::Target};
+use crate::{codec::encoder, config::Config, pack::Target};
 use anyhow::{Result, ensure};
 use object::pe::*;
 
@@ -67,6 +67,7 @@ fn overlaps(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool 
 }
 
 pub fn pack(
+    scope: &mut encoder::Scope<'_>,
     bytes: &[u8],
     config: &Config,
     plain_assets: bool,
@@ -289,7 +290,7 @@ pub fn pack(
         }
     }
 
-    let code = blocks::compress(text_bytes, target, config.bcj, decode_jobs);
+    let code = blocks::compress(scope, text_bytes, target, config.bcj, decode_jobs);
     let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
     let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs);
     let mut layout = if section_align == PAGE_SIZE
@@ -307,7 +308,7 @@ pub fn pack(
         }) {
             return Ok(None);
         }
-        plan.data_sections(bytes, &sections, &ranges, dir(3), file_align)?
+        plan.data_sections(scope, bytes, &sections, &ranges, dir(3), file_align)?
     } else {
         sections.clone()
     };

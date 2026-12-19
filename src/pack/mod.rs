@@ -2,7 +2,7 @@ pub mod archive;
 mod coff;
 mod elf;
 
-use crate::config::Data;
+use crate::{codec::encoder, config::Data};
 use anyhow::{Result, ensure};
 
 include!(concat!(env!("OUT_DIR"), "/ranges.rs"));
@@ -252,14 +252,18 @@ pub fn possible<'a>(
     }
 }
 
-pub fn object(bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
+pub fn object(
+    scope: &mut encoder::Scope<'_>,
+    bytes: &[u8],
+    policy: &Policy,
+) -> Result<Option<Changed>> {
     if policy.data == Data::Off || bytes.len() < policy.min_bytes {
         return Ok(None);
     }
     match Target::detect(bytes) {
-        Some(Target::LinuxX64 | Target::LinuxArm64) => elf::transform(bytes, policy),
+        Some(Target::LinuxX64 | Target::LinuxArm64) => elf::transform(scope, bytes, policy),
         Some(target @ (Target::WindowsX64 | Target::WindowsArm64)) => {
-            coff::transform(bytes, target, policy)
+            coff::transform(scope, bytes, target, policy)
         }
         _ => Ok(None),
     }

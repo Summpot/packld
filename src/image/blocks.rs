@@ -2,11 +2,10 @@
 //! bytes. The high bit of the stored size marks a filtered compressed block.
 use super::CODE_BLOCK_SIZE;
 use crate::{
-    codec::{self},
+    codec::{self, encoder},
     config::Bcj,
     pack::Target,
 };
-use rayon::prelude::*;
 
 pub(super) struct Payload {
     pub bytes: Vec<u8>,
@@ -14,23 +13,26 @@ pub(super) struct Payload {
     pub bcj_saved: usize,
 }
 
-pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> Payload {
+pub(super) fn compress(
+    scope: &mut encoder::Scope<'_>,
+    input: &[u8],
+    target: Target,
+    bcj: Bcj,
+    jobs: usize,
+) -> Payload {
     let try_bcj = bcj != Bcj::Off;
     // A single decoder can use a longer history without reducing the
     // number of work items available to parallel startup.
     let block_size = if jobs == 1 { 1 << 20 } else { CODE_BLOCK_SIZE };
-    let parts = input
-        .par_chunks(block_size)
-        .map(|block| {
-            if !try_bcj {
-                codec::encode_block(block, None)
-            } else if target.arm() {
-                codec::encode_block(block, Some(arm_bl))
-            } else {
-                codec::encode_split3(block, x86_split3)
-            }
-        })
-        .collect::<Vec<_>>();
+    let parts = encoder::par_chunks_map(scope, input, block_size, &|block| {
+        if !try_bcj {
+            codec::encode_block(block, None)
+        } else if target.arm() {
+            codec::encode_block(block, Some(arm_bl))
+        } else {
+            codec::encode_split3(block, x86_split3)
+        }
+    });
     let total = parts.iter().map(|b| b.span()).sum();
     let mut bytes = Vec::with_capacity(total);
     let mut bcj_blocks = 0;
@@ -147,9 +149,8 @@ mod tests {
             bytes[5..7].copy_from_slice(&(i as u16 % 113).to_le_bytes());
         }
         let run = |jobs| {
-            crate::codec::encoder::pool(jobs, false)
-                .unwrap()
-                .install(|| compress(&input, Target::WindowsX64, Bcj::Auto, 8).bytes)
+            let pool = encoder::pool(jobs, false);
+            compress(&mut pool.scope(), &input, Target::WindowsX64, Bcj::Auto, 8).bytes
         };
         assert_eq!(run(1), run(8));
     }
@@ -322,7 +323,15 @@ mod tests {
             raw.extend_from_slice(&(-5 * (i + 1)).to_le_bytes());
         }
         raw.extend_from_slice(&[0xe8; 3]);
-        let pack = |bcj, jobs| compress(&raw, Target::WindowsX64, bcj, jobs);
+        let pack = |bcj, jobs| {
+            compress(
+                &mut encoder::Scope::global(),
+                &raw,
+                Target::WindowsX64,
+                bcj,
+                jobs,
+            )
+        };
         let plain = pack(Bcj::Off, 8);
         let single = pack(Bcj::Auto, 1);
         assert_eq!(single.bcj_blocks, 1);
@@ -349,6 +358,16 @@ mod tests {
         assert_eq!(b.saved, 0);
         let mut bytes = Vec::new();
         b.append_to(&mut bytes);
-        assert_eq!(bytes, compress(&calls, Target::LinuxX64, Bcj::Off, 1).bytes);
+        assert_eq!(
+            bytes,
+            compress(
+                &mut encoder::Scope::global(),
+                &calls,
+                Target::LinuxX64,
+                Bcj::Off,
+                1
+            )
+            .bytes
+        );
     }
 }

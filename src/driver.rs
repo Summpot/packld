@@ -8,7 +8,6 @@ use crate::{
     temp::TempDir,
 };
 use anyhow::{Context, Result, ensure};
-use rayon::prelude::*;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -137,7 +136,13 @@ impl Staging<'_> {
     }
 }
 
-fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -> Result<Prepared> {
+fn prepare(
+    scope: &mut encoder::Scope<'_>,
+    input: &Input,
+    plan: &Plan,
+    config: &Config,
+    staging: &Staging<'_>,
+) -> Result<Prepared> {
     let path = &input.path;
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -155,7 +160,7 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
         let archive = bytes.starts_with(b"!<arch>\n");
         if archive && !skip {
             let result =
-                pack::archive::transform(&object::read::ReadCache::new(&mut file), &policy)?;
+                pack::archive::transform(scope, &object::read::ReadCache::new(&mut file), &policy)?;
             return stage_archive(staging, input, file, result, stable_path);
         }
         if !bytes.starts_with(b"!<thin>\n")
@@ -202,7 +207,7 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
         skip = false;
     }
     if !skip && buf.starts_with(b"!<arch>\n") {
-        let archive = pack::archive::transform(buf.as_slice(), &policy)?;
+        let archive = pack::archive::transform(scope, buf.as_slice(), &policy)?;
         return stage_archive(
             staging,
             input,
@@ -219,7 +224,7 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
     };
     // Flush each transformed input on its own worker. A large link should not
     // have to retain every rewritten archive in memory until the last finishes.
-    if !skip && let Some(change) = pack::object(&buf, &policy)? {
+    if !skip && let Some(change) = pack::object(scope, &buf, &policy)? {
         result.stats = change.stats;
         result.replacement = Some(stage_input(staging.path()?, input, |out| {
             out.write_all(&change.bytes)
@@ -441,16 +446,14 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     let mut pdb = None;
     if !config.disabled && !plan.query {
         if !plan.inputs.is_empty() {
-            let pool = encoder::pool(config.jobs, config.trace)?;
-            let prepared = pool.install(|| {
-                plan.inputs
-                    .par_iter()
-                    .map(|input| {
-                        prepare(input, &plan, &config, &staging)
-                            .with_context(|| format!("preparing {}", input.path.display()))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?;
+            let pool = encoder::pool(config.jobs, config.trace);
+            let mut scope = pool.scope();
+            let prepared = encoder::par_map(&mut scope, &plan.inputs, &|scope, input| {
+                prepare(scope, input, &plan, &config, &staging)
+                    .with_context(|| format!("preparing {}", input.path.display()))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
             let detected = prepared.iter().find_map(|p| p.target);
             let mut redundant_names = Vec::new();
             for (input, prepared) in plan.inputs.iter().zip(prepared) {

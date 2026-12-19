@@ -1,5 +1,5 @@
 use super::{PAGE_SIZE, Section, align_up, blocks, overlaps, put_u32, u16_le, u32_le};
-use crate::{config::Bcj, image::RestoreSection, pack::Target};
+use crate::{codec::encoder, config::Bcj, image::RestoreSection, pack::Target};
 use anyhow::Result;
 use object::pe::*;
 use std::ops::Range;
@@ -46,6 +46,7 @@ impl Plan {
     // inside TLS, LoadConfig, debug records and the import lookup tables.
     pub fn data_sections(
         &mut self,
+        scope: &mut encoder::Scope<'_>,
         bytes: &[u8],
         sections: &[Section],
         native: &[Range<usize>],
@@ -106,7 +107,7 @@ impl Plan {
                         original
                     };
                     let compressed =
-                        blocks::compress(input, self.target, Bcj::Off, self.decode_jobs);
+                        blocks::compress(scope, input, self.target, Bcj::Off, self.decode_jobs);
                     let last = stop == end;
                     let removed = if last {
                         remaining.raw_size - prefix

@@ -5,6 +5,7 @@ mod tests;
 
 use super::{CodeStats, StubConfig, blocks};
 use crate::{
+    codec::encoder,
     config::Bcj,
     pack::{Runtime, Target},
 };
@@ -139,6 +140,7 @@ fn put_u64(b: &mut [u8], off: usize, v: u64) {
 }
 
 pub fn pack(
+    scope: &mut encoder::Scope<'_>,
     bytes: &[u8],
     has_runtime: bool,
     code_prefix: usize,
@@ -241,7 +243,7 @@ pub fn pack(
     } else {
         4096
     };
-    let suffix = |load: Phdr, mut keep: usize, filter| -> Result<Option<Suffix>> {
+    let mut suffix = |load: Phdr, mut keep: usize, filter| -> Result<Option<Suffix>> {
         let ro = load.flags & PF_X == 0;
         if load.offset < ph_end {
             keep = keep.max(load.vaddr.saturating_add(ph_end - load.offset));
@@ -297,7 +299,7 @@ pub fn pack(
             offset,
             map_size: map_end - address,
             shift_align,
-            payload: blocks::compress(&bytes[offset..end], target, filter, 1),
+            payload: blocks::compress(scope, &bytes[offset..end], target, filter, 1),
             delta: 0,
             filesz: 0,
         }))

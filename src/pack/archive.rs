@@ -1,12 +1,12 @@
 //! An archive's symbol index points to member headers. Preserve the entire
 //! name and symbol ordering and relocate those offsets, including both COFF maps.
 use super::{Changed, Policy, Stats};
+use crate::codec::encoder;
 use anyhow::{Context, Result, ensure};
 use object::read::{
     ReadRef,
     archive::{ArchiveFile, ArchiveOffset},
 };
-use rayon::prelude::*;
 use std::{
     collections::HashMap,
     fs,
@@ -169,7 +169,11 @@ impl Output {
     }
 }
 
-pub fn transform<'a>(input: impl ReadRef<'a>, policy: &Policy) -> Result<Output> {
+pub fn transform<'a>(
+    scope: &mut encoder::Scope<'_>,
+    input: impl ReadRef<'a>,
+    policy: &Policy,
+) -> Result<Output> {
     let length = usize::try_from(input.len().ok().context("archive size")?)?;
     let mut out = Output {
         length,
@@ -231,22 +235,22 @@ pub fn transform<'a>(input: impl ReadRef<'a>, policy: &Policy) -> Result<Output>
     if !members.iter().any(|member| member.data.is_some()) {
         return Ok(out);
     }
-    let edits = members
-        .par_iter()
-        .map(|member| {
-            let Some(data) = member.data else {
-                return Ok(None);
-            };
-            super::object(
-                data,
-                &Policy {
-                    member_offset: member.offset,
-                    ..*policy
-                },
-            )
-            .with_context(|| format!("archive member {}", String::from_utf8_lossy(member.name)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let edits = encoder::par_map(scope, &members, &|scope, member| {
+        let Some(data) = member.data else {
+            return Ok(None);
+        };
+        super::object(
+            scope,
+            data,
+            &Policy {
+                member_offset: member.offset,
+                ..*policy
+            },
+        )
+        .with_context(|| format!("archive member {}", String::from_utf8_lossy(member.name)))
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
     if edits.iter().all(Option::is_none) {
         return Ok(out);
     }
@@ -364,14 +368,15 @@ mod tests {
             bytes: 0,
             reads: 0,
         });
-        let result = transform(&cache, &policy).unwrap();
+        let mut scope = encoder::Scope::global();
+        let result = transform(&mut scope, &cache, &policy).unwrap();
         assert!(result.bitcode && result.patches.is_empty());
         let meter = cache.into_inner();
         assert!(meter.reads < 64 && meter.bytes < bytes.len() / 4);
         let mut copy = Vec::new();
         result.write_to(Cursor::new(&bytes), &mut copy).unwrap();
         assert_eq!(copy, bytes);
-        assert!(transform(&bytes[..bytes.len() - 2], &policy).is_err());
+        assert!(transform(&mut scope, &bytes[..bytes.len() - 2], &policy).is_err());
         assert!(
             result
                 .write_to(Cursor::new(&bytes[..bytes.len() - 2]), &mut io::sink())

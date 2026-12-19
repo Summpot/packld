@@ -1,5 +1,20 @@
 use super::*;
 
+fn pack(
+    bytes: &[u8],
+    has_runtime: bool,
+    code_prefix: usize,
+    bcj: Bcj,
+) -> Result<Option<(Vec<u8>, CodeStats)>> {
+    super::pack(
+        &mut encoder::Scope::global(),
+        bytes,
+        has_runtime,
+        code_prefix,
+        bcj,
+    )
+}
+
 const LOAD: usize = 64;
 const EXTRA: usize = LOAD + 56;
 const LEN: usize = 0x60000;

@@ -9,8 +9,6 @@ fn compress(input: &[u8]) -> Vec<u8> {
 
 #[test]
 fn plz_is_deterministic_across_workers() {
-    use rayon::prelude::*;
-
     let inputs = [96, 156].map(|strength| {
         let mut seed = 1u32;
         let mut prev = 0;
@@ -30,9 +28,8 @@ fn plz_is_deterministic_across_workers() {
     });
     let mut batch = Vec::new();
     let encode = |jobs| {
-        plz::encoder::pool(jobs, true)
-            .unwrap()
-            .install(|| inputs.par_iter().map(|v| compress(v)).collect::<Vec<_>>())
+        let pool = plz::encoder::pool(jobs, true);
+        plz::encoder::par_map(&mut pool.scope(), &inputs, &|_, v| compress(v))
     };
     let blocks = encode(1);
     assert_eq!(blocks, encode(8));

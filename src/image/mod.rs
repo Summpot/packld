@@ -108,18 +108,22 @@ pub fn pack_image(
         Ok(b) => b,
         Err(_) => return Ok(None),
     };
-    let pool = encoder::pool(config.jobs, config.trace)?;
-    let try_pack = |config: &Config| {
-        if bytes.starts_with(b"MZ") {
-            let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;
-            pe::pack(&bytes, config, plain_assets)
-        } else if bytes.starts_with(b"\x7fELF") {
-            elf::pack(&bytes, stats.assets > 0, config.code_prefix, config.bcj)
-        } else {
-            Ok(None)
-        }
+    let pool = encoder::pool(config.jobs, config.trace);
+    let mut scope = pool.scope();
+    let packed = if bytes.starts_with(b"MZ") {
+        let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;
+        pe::pack(&mut scope, &bytes, config, plain_assets)?
+    } else if bytes.starts_with(b"\x7fELF") {
+        elf::pack(
+            &mut scope,
+            &bytes,
+            stats.assets > 0,
+            config.code_prefix,
+            config.bcj,
+        )?
+    } else {
+        None
     };
-    let packed = pool.install(|| try_pack(config))?;
     let Some((out, stats)) = packed else {
         return Ok(None);
     };

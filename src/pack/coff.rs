@@ -1,7 +1,7 @@
 //! Preserve the symbol table, auxiliary records, CodeView, unwind records and
 //! relocations in place relative to their section indices. Add one record section.
 use super::{Changed, Policy, Stats, Target};
-use crate::codec::{self, Field, SlotStorage};
+use crate::codec::{self, Field, SlotStorage, encoder};
 use anyhow::{Context, Result, ensure};
 use object::{
     LittleEndian as LE,
@@ -9,7 +9,6 @@ use object::{
     pod,
     read::coff::{CoffFile, CoffHeader, ImageSymbol as _},
 };
-use rayon::prelude::*;
 use std::{collections::BTreeMap, ops::Range};
 
 const ANON_SIGNATURE: &[u8] = &[0, 0, 0xff, 0xff];
@@ -173,11 +172,16 @@ pub(super) fn possible<'a>(
     false
 }
 
-pub fn transform(bytes: &[u8], target: Target, policy: &Policy) -> Result<Option<Changed>> {
+pub fn transform(
+    scope: &mut encoder::Scope<'_>,
+    bytes: &[u8],
+    target: Target,
+    policy: &Policy,
+) -> Result<Option<Changed>> {
     if bytes.starts_with(ANON_SIGNATURE) {
-        rewrite::<AnonObjectHeaderBigobj>(bytes, target, policy)
+        rewrite::<AnonObjectHeaderBigobj>(scope, bytes, target, policy)
     } else {
-        rewrite::<ImageFileHeader>(bytes, target, policy)
+        rewrite::<ImageFileHeader>(scope, bytes, target, policy)
     }
 }
 
@@ -197,7 +201,12 @@ struct SectionRecord {
 }
 
 impl Section<'_> {
-    fn compress(&self, target: Target, policy: &Policy) -> Result<Option<SectionRecord>> {
+    fn compress(
+        &self,
+        scope: &mut encoder::Scope<'_>,
+        target: Target,
+        policy: &Policy,
+    ) -> Result<Option<SectionRecord>> {
         let mut shuffle_saved = 0;
         let raw = self.raw;
         let readonly = self.readonly;
@@ -215,6 +224,7 @@ impl Section<'_> {
         let mut positions = Vec::with_capacity(sorted.len());
         let record = if let Some(tables) = tables {
             let Some(record) = codec::record_with_literals(
+                scope,
                 raw,
                 readonly,
                 &tables,
@@ -232,6 +242,7 @@ impl Section<'_> {
         } else {
             let fields: Vec<_> = sorted.iter().map(|r| (r.0, r.1)).collect();
             let Some(mut record) = codec::relocated_record(
+                scope,
                 raw,
                 readonly,
                 &fields,
@@ -255,6 +266,7 @@ impl Section<'_> {
 }
 
 fn rewrite<H: EditableHeader>(
+    scope: &mut encoder::Scope<'_>,
     bytes: &[u8],
     target: Target,
     policy: &Policy,
@@ -393,10 +405,9 @@ fn rewrite<H: EditableHeader>(
 
     // Keep the BTreeMap order through indexed parallel collection. The
     // relocation budget and record offsets depend on earlier acceptances.
-    let compressed: Vec<_> = candidates
-        .par_iter()
-        .map(|c| c.compress(target, policy))
-        .collect();
+    let compressed = encoder::par_map(scope, &candidates, &|scope, c| {
+        c.compress(scope, target, policy)
+    });
     let kind = if target.arm() {
         IMAGE_REL_ARM64_ADDR64
     } else {
@@ -676,13 +687,12 @@ mod tests {
             }
             bytes.extend(4u32.to_le_bytes());
             let run = |jobs| {
-                encoder::pool(jobs, false).unwrap().install(|| {
-                    let change = transform(&bytes, Target::WindowsX64, &policy)
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(change.stats.assets, N as u64);
-                    change.bytes
-                })
+                let pool = encoder::pool(jobs, false);
+                let change = transform(&mut pool.scope(), &bytes, Target::WindowsX64, &policy)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(change.stats.assets, N as u64);
+                change.bytes
             };
             let out = run(1);
             assert_eq!(out, run(8));
@@ -692,10 +702,15 @@ mod tests {
             for (i, relocation) in relocations.iter().enumerate() {
                 assert_eq!(relocation.symbol_table_index.get(LE), i as u32);
                 let start = data + i * LEN;
-                let expected =
-                    codec::record(&bytes[start..start + LEN], true, codec::DECODER_COST, false)
-                        .unwrap()
-                        .unwrap();
+                let expected = codec::record(
+                    &mut encoder::Scope::global(),
+                    &bytes[start..start + LEN],
+                    true,
+                    codec::DECODER_COST,
+                    false,
+                )
+                .unwrap()
+                .unwrap();
                 let offset = relocation.virtual_address.get(LE) as usize;
                 let actual = &records.coff_data(&*out).unwrap()[offset..];
                 assert_eq!(
@@ -772,7 +787,8 @@ mod tests {
             input_index: 3,
             member_offset: 0,
         };
-        let change = pack::object(&bytes, &policy).unwrap().unwrap();
+        let mut scope = encoder::Scope::global();
+        let change = pack::object(&mut scope, &bytes, &policy).unwrap().unwrap();
         assert_eq!(change.stats.assets, 1);
         let file = CoffFile::<_, AnonObjectHeaderBigobj>::parse(&*change.bytes).unwrap();
         assert_eq!(file.coff_header().number_of_sections(), COUNT as u32 + 1);
@@ -791,6 +807,7 @@ mod tests {
         writeln!(archive, "{:<48}{:<10}\x60", "big.obj/", bytes.len()).unwrap();
         archive.extend_from_slice(&bytes);
         let result = pack::archive::transform(
+            &mut scope,
             &*archive,
             &Policy {
                 gnu: false,
@@ -803,7 +820,7 @@ mod tests {
 
         let (header, _) = pod::from_bytes_mut::<AnonObjectHeaderBigobj>(&mut bytes).unwrap();
         header.meta_data_size.set(LE, 4);
-        assert!(pack::object(&bytes, &policy).unwrap().is_none());
+        assert!(pack::object(&mut scope, &bytes, &policy).unwrap().is_none());
     }
 
     #[test]
