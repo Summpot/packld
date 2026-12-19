@@ -11,6 +11,8 @@ use std::{
 mod decode;
 #[path = "support/plz.rs"]
 mod plz_cases;
+#[path = "support/temp.rs"]
+mod tempfile;
 
 const PACKLD: &str = env!("CARGO_BIN_EXE_packld");
 const MSVC: bool = cfg!(target_env = "msvc");

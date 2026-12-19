@@ -6,6 +6,7 @@ mod driver;
 mod image;
 mod pack;
 mod response;
+mod temp;
 
 use std::{env, process};
 

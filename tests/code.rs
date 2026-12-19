@@ -9,6 +9,8 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+#[path = "support/temp.rs"]
+mod tempfile;
 use tempfile::TempDir;
 
 fn packld() -> PathBuf {

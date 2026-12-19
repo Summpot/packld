@@ -1,6 +1,5 @@
-use super::{program, run, source};
+use super::{program, run, source, tempfile::TempDir};
 use std::{fs, path::Path};
-use tempfile::TempDir;
 
 pub(super) fn case(batch: &mut Vec<u8>, raw: &[u8], packed: &[u8], valid: bool) {
     for field in [raw.len() as u32, packed.len() as u32, u32::from(valid)] {

@@ -5,6 +5,7 @@ use crate::{
     image,
     pack::{self, Stats},
     response,
+    temp::TempDir,
 };
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -18,7 +19,6 @@ use std::{
     sync::OnceLock,
     time::Instant,
 };
-use tempfile::TempDir;
 
 mod aot;
 mod backend;
@@ -250,14 +250,11 @@ fn workspace(output: &Path) -> Result<TempDir> {
     let name = format!(".packld-{}", &hash[..20]);
     // PDBs and LTO may record absolute input paths. Reserve a stable path
     // atomically. Never share, trust or remove a pre-existing directory.
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(&name).rand_bytes(0);
-    match builder.tempdir_in(parent) {
+    match TempDir::create_in(parent, &name) {
         Ok(dir) => Ok(dir),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => tempfile::Builder::new()
-            .prefix(&name)
-            .tempdir_in(parent)
-            .map_err(Into::into),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            TempDir::create_unique_in(parent, &name).map_err(Into::into)
+        }
         Err(err) => {
             Err(err).with_context(|| format!("creating staging directory in {}", parent.display()))
         }

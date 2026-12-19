@@ -9,6 +9,8 @@ const PACKLD: &str = env!("CARGO_BIN_EXE_packld");
 #[cfg(windows)]
 #[path = "support/mingw.rs"]
 mod mingw;
+#[path = "support/temp.rs"]
+mod tempfile;
 
 fn copy_sources(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();

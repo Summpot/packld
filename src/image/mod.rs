@@ -6,10 +6,10 @@ use crate::{
     codec::encoder,
     config::{Config, Flavor},
     pack::{Stats, Target},
+    temp,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{fs, path::Path};
-use tempfile::NamedTempFile;
 
 pub const STUB_MAGIC: u64 = 0x504B_4C44_5354_5542;
 pub const CODE_BLOCK_SIZE: usize = 256 * 1024;
@@ -123,23 +123,6 @@ pub fn pack_image(
     let Some((out, stats)) = packed else {
         return Ok(None);
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temp image in {}", parent.display()))?;
-    std::io::Write::write_all(&mut tmp, &out)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Preserve the native linker's access bits, including its umask.
-        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    tmp.persist(path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("replacing {}", path.display()))?;
+    temp::replace_file(path, &out)?;
     Ok(Some(stats))
 }

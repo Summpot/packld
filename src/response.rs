@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn zigbuild_receives_rustc_response_syntax_even_on_a_windows_host() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let mut cmd = Command::new("zigcc");
         let args: Vec<OsString> = [
             r"C:\Rust tools\lib\rustlib\aarch64-unknown-linux-gnu\lib\libstd.rlib",
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn recursion_is_bounded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let file = dir.path().join("loop.rsp");
         let mut arg = OsString::from("@");
         arg.push(file.as_os_str());

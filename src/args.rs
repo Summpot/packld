@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn self_contained_musl_requires_the_standard_crt_and_entry() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::temp::tempdir().unwrap();
         let dir = root
             .path()
             .join("rustlib/aarch64-unknown-linux-musl/lib/self-contained");
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn preserve_library_search_and_push_pop_state() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         for name in [
             "libboth.a",
             "libboth.so",
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn compiler_forwarded_libraries_keep_their_group_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let archive = dir.path().join("libexample.a");
         fs::write(&archive, []).unwrap();
         let forwarded = format!(
@@ -961,7 +961,7 @@ mod tests {
 
     #[test]
     fn only_native_aot_library_bootstrappers_use_shared_code_compression() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let object = |name: &str| {
             let path = dir.path().join(name);
             fs::write(&path, []).unwrap();
@@ -1035,7 +1035,7 @@ mod tests {
 
     #[test]
     fn native_aot_cpu_features_must_be_private_in_the_final_library() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let bootstrap = dir.path().join("libbootstrapperdll.o");
         fs::write(&bootstrap, []).unwrap();
         let script = dir.path().join("library exports.exports");

@@ -21,7 +21,6 @@ anyhow = "1"
 find-msvc-tools = "0.1"
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "pe", "archive", "std", "unaligned"] }
 rayon = "1.11"
-tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }

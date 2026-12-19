@@ -157,7 +157,7 @@ mod tests {
     #[test]
     fn random_blocks_round_trip_through_runtime_inverses() {
         use std::{fs, process::Command};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::temp::tempdir().unwrap();
         let input = tmp.path().join("input");
         let output = tmp.path().join("output");
         let mut seed = 0x87cdb62bu32;
