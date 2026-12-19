@@ -219,6 +219,14 @@ fn shuffle_sample_distinguishes_large_strides_from_noise() {
         .flat_map(|i| i.wrapping_mul(0x9e37_79b9).to_le_bytes())
         .collect();
     assert!(correlated(&bytes));
-    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in bytes.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
     assert!(!correlated(&bytes));
 }

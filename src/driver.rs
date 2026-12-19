@@ -232,12 +232,21 @@ fn prepare(input: &Input, plan: &Plan, config: &Config, staging: &Staging<'_>) -
     Ok(result)
 }
 
+fn path_hash(bytes: &[u8]) -> u128 {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    hash
+}
+
 fn workspace(output: &Path) -> Result<TempDir> {
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let hash = blake3::hash(output.as_os_str().as_encoded_bytes()).to_hex();
+    let hash = format!("{:032x}", path_hash(output.as_os_str().as_encoded_bytes()));
     let name = format!(".packld-{}", &hash[..20]);
     // PDBs and LTO may record absolute input paths. Reserve a stable path
     // atomically. Never share, trust or remove a pre-existing directory.

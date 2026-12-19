@@ -18,7 +18,6 @@ include = [
 
 [dependencies]
 anyhow = "1"
-blake3 = "1"
 find-msvc-tools = "0.1"
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "pe", "archive", "std", "unaligned"] }
 rayon = "1.11"

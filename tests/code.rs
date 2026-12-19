@@ -252,10 +252,11 @@ fn threaded_program() {
             let first = fs::read(&packed).unwrap();
             build(&packed, "auto", "4", lto, harness);
             let second = fs::read(&packed).unwrap();
-            assert_eq!(
-                blake3::hash(&first),
-                blake3::hash(&second),
-                "PLZ worker count"
+            assert!(
+                first == second,
+                "PLZ worker count: {} vs {}",
+                first.len(),
+                second.len()
             );
 
             assert_wx(&native, false);
@@ -268,10 +269,11 @@ fn threaded_program() {
                 let file = object::File::parse(original.as_slice()).unwrap();
                 assert_eq!(file.format(), object::BinaryFormat::Elf);
                 assert!(file.segments().any(|s| s.align() == 65536));
-                assert_eq!(
-                    blake3::hash(&first),
-                    blake3::hash(&original),
-                    "PLZ fallback"
+                assert!(
+                    first == original,
+                    "PLZ fallback: {} vs {}",
+                    first.len(),
+                    original.len()
                 );
                 continue;
             }

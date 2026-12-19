@@ -15,6 +15,27 @@ mod plz_cases;
 const PACKLD: &str = env!("CARGO_BIN_EXE_packld");
 const MSVC: bool = cfg!(target_env = "msvc");
 
+fn digest(bytes: &[u8]) -> (usize, u128) {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    (bytes.len(), hash)
+}
+
+fn fill_noise(bytes: &mut [u8]) {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in bytes.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+}
+
 fn program(cmd: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> Command {
     let mut command = Command::new(cmd);
     if MSVC && matches!(command.get_program().to_str(), Some("clang" | "clang++")) {
@@ -241,14 +262,11 @@ fn fuse_ld_static_archive_cpp_and_reproducibility() {
         let bytes = fs::read(&output).unwrap();
         assert_native_format(&bytes);
         assert!((bytes.len() as u64) + 1_000_000 < native.metadata().unwrap().len());
-        let hash = blake3::hash(&bytes);
+        let hash = digest(&bytes);
         assert_eq!(*baseline.get_or_insert(hash), hash);
     }
     assert_eq!(run(&mut program(&output, root)).stdout, expected);
-    assert_eq!(
-        blake3::hash(&fs::read(&lib).unwrap()),
-        blake3::hash(&original)
-    );
+    assert_eq!(digest(&fs::read(&lib).unwrap()), digest(&original));
     assert!(!fs::read_dir(root).unwrap().any(|e| {
         e.unwrap()
             .file_name()
@@ -280,7 +298,7 @@ fn readonly_sections_share_an_object_budget_only_in_auto_mode() {
         run(program("ar", root).args(["rcs", "libgroup.a", "unused.o", "group.o"]));
         "libgroup.a"
     };
-    let hash = || blake3::hash(&fs::read(root.join(lib)).unwrap());
+    let hash = || digest(&fs::read(root.join(lib)).unwrap());
     let original = hash();
     let output = exe(root, "tables");
     let build = |mode: &str, min: Option<&str>, jobs: &str, count: usize| {
@@ -317,10 +335,7 @@ fn readonly_sections_share_an_object_budget_only_in_auto_mode() {
     let single = build("auto", None, "1", 8);
     assert_native_format(&single);
     assert!(single.len() + 128 * 1024 < baseline.len());
-    assert_eq!(
-        blake3::hash(&single),
-        blake3::hash(&build("auto", None, "4", 8))
-    );
+    assert_eq!(digest(&single), digest(&build("auto", None, "4", 8)));
     assert_eq!(hash(), original);
 }
 
@@ -373,7 +388,7 @@ fn gui_crt_restores_readonly_tables_with_internal_and_external_pointers() {
     let bytes = build("auto", "1");
     assert_native_format(&bytes);
     assert!(bytes.len() + 1_000_000 < native_size);
-    assert_eq!(blake3::hash(&bytes), blake3::hash(&build("auto", "4")));
+    assert_eq!(digest(&bytes), digest(&build("auto", "4")));
     assert_eq!(fs::read(lib).unwrap(), original);
 }
 
@@ -1113,14 +1128,11 @@ fn repeated_debug_links_and_large_utf16_response() {
             run(&mut link);
             let bytes = fs::read(&output).unwrap();
             assert_native_format(&bytes);
-            assert_eq!(
-                *hash.get_or_insert_with(|| blake3::hash(&bytes)),
-                blake3::hash(&bytes)
-            );
+            assert_eq!(*hash.get_or_insert_with(|| digest(&bytes)), digest(&bytes));
             assert!(pdb.metadata().unwrap().len() > 1024);
         }
         run(&mut program(&output, root));
-        let before = blake3::hash(&fs::read(&pdb).unwrap());
+        let before = digest(&fs::read(&pdb).unwrap());
         let bad = program(PACKLD, root)
             .args([
                 "/nologo",
@@ -1132,7 +1144,7 @@ fn repeated_debug_links_and_large_utf16_response() {
             .output()
             .unwrap();
         assert!(!bad.status.success());
-        assert_eq!(before, blake3::hash(&fs::read(&pdb).unwrap()));
+        assert_eq!(before, digest(&fs::read(&pdb).unwrap()));
     }
 }
 
@@ -1180,7 +1192,7 @@ fn elf_threshold_preserves_debug_sections() {
     // Two 64 KiB tables qualify together. An explicit per-section
     // threshold excludes them while leaving DWARF sections untouched.
     let mut noise = vec![0u8; 48 * 1024];
-    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    fill_noise(&mut noise);
     let init = format!("{noise:?}");
     let init = &init[1..init.len() - 1];
     let fields = (0..1800)
@@ -1364,10 +1376,7 @@ fn rust_c_ffi_and_plugin_lto() {
         let first = fs::read(&output).unwrap();
         assert_native_format(&first);
         run(cmd.env("PACKLD_JOBS", "1"));
-        assert_eq!(
-            blake3::hash(&first),
-            blake3::hash(&fs::read(&output).unwrap())
-        );
+        assert_eq!(digest(&first), digest(&fs::read(&output).unwrap()));
         assert_eq!(
             String::from_utf8_lossy(&run(&mut program(&output, root)).stdout).trim(),
             "ffi-lto"
