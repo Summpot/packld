@@ -471,15 +471,22 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
     // Keep enough ordinary padding to pack even with BCJ off.
     let mut calls = vec![0x90; 1 << 20];
     // At least four 256 KiB blocks per worker for the automatic PE path.
+    let mut step = 0u32;
     while calls.len() < 2 << 20 {
         let pos = calls.len() as u32;
         if cfg!(target_arch = "aarch64") {
             let bl = 0x9400_0000 | ((pos / 4).wrapping_neg() & 0x03ff_ffff);
             calls.extend_from_slice(&bl.to_le_bytes());
         } else {
+            // Vary spacing and targets like real x86-64 code so raw
+            // displacements lack a fixed stride while normalized targets repeat.
+            let target = ((step.wrapping_mul(7) ^ (step >> 3)) & 15) * 0x100;
             calls.push(0xe8);
-            calls.extend_from_slice(&(pos + 5).wrapping_neg().to_le_bytes());
+            calls.extend_from_slice(&target.wrapping_sub(pos + 5).to_le_bytes());
+            let pad = (step % 5) as usize;
+            calls.extend_from_slice(&[0x50, 0x58, 0x51, 0x59][..pad]);
         }
+        step += 1;
     }
     // Straddle vector boundaries with nested E8 bytes, invalid high
     // bytes and values that wrap at both ends of the signed 25-bit range.
