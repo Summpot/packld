@@ -72,7 +72,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked --no-fail-fast
-      - name: Build and exercise the host distribution
+      - name: Bootstrap and exercise the host distribution
         shell: bash
         env:
           TARGET: ${{ matrix.distribution }}
@@ -81,11 +81,12 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             export RUSTFLAGS="-Ctarget-feature=+crt-static -Clink-arg=/Brepro"
             suffix=.exe
+            extra=--static-crt
           else
-            export TARGET_CC=musl-gcc
             suffix=
+            extra=
           fi
-          cargo build --release --locked --target "$TARGET"
+          python3 tools/bootstrap.py --target "$TARGET" $extra
           driver="target/$TARGET/release/packld$suffix"
           "$driver" --packld-version
           rustc tests/fixtures/plain.rs --edition=2024 -Copt-level=2 -Clinker="$driver" -o "target/plain$suffix"

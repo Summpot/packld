@@ -77,26 +77,40 @@ def host_triple() -> str:
 def build_stage(
     root: Path,
     dest: Path,
+    target: str | None,
     linker: Path | None,
     jobs: int,
     static_crt: bool,
     offline: bool,
 ) -> Path:
-    exe = "packld.exe" if os.name == "nt" else "packld"
-    built = root / "target" / "release" / exe
+    triple = target or host_triple()
+    windows = "windows" in triple
+    exe = "packld.exe" if windows else "packld"
+    built = (
+        root / "target" / target / "release" / exe
+        if target
+        else root / "target" / "release" / exe
+    )
     if built.exists():
         built.unlink()
     env = os.environ.copy()
-    env.pop("PACKLD_DISABLE", None)
+    if linker is None:
+        env["PACKLD_DISABLE"] = "1"
+    else:
+        env.pop("PACKLD_DISABLE", None)
     env.pop("PACKLD_CODE", None)
     env["PACKLD_JOBS"] = str(jobs)
     env["PACKLD_TRACE"] = "1"
-    if static_crt and os.name == "nt":
-        env["RUSTFLAGS"] = "-Ctarget-feature=+crt-static"
+    if static_crt and windows:
+        flags = env.get("RUSTFLAGS", "")
+        if "+crt-static" not in flags:
+            env["RUSTFLAGS"] = f"{flags} -Ctarget-feature=+crt-static".strip()
     # Changing RUSTFLAGS between stages rebuilds dependencies with different
     # crate identities and can change ThinLTO code layout before linking.
     # Apply the stage linker only to the final binary being compared.
     cmd = ["cargo", "rustc", "--bin", "packld", "--locked", "--release"]
+    if target:
+        cmd.extend(["--target", target])
     if offline:
         cmd.append("--offline")
     if linker is not None:
@@ -109,6 +123,7 @@ def build_stage(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--target", default=None)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--static-crt", action="store_true")
     parser.add_argument("--jobs", type=int, default=8)
@@ -116,33 +131,39 @@ def main() -> int:
 
     root = Path(__file__).resolve().parent.parent
     host = host_triple()
-    boot = root / "target" / "bootstrap" / host
+    triple = args.target or host
+    windows = "windows" in triple
+    boot = root / "target" / "bootstrap" / triple
     if boot.exists():
         shutil.rmtree(boot)
     boot.mkdir(parents=True, exist_ok=True)
 
-    exe = "packld.exe" if os.name == "nt" else "packld"
+    exe = "packld.exe" if windows else "packld"
     s0_dir = boot / "stage0" / exe
     s1_dir = boot / "stage1" / exe
     s2_dir = boot / "stage2" / exe
 
-    print("Building stage 0 (native)...")
-    s0 = build_stage(root, s0_dir, None, 1, args.static_crt, args.offline)
+    print(f"Building stage 0 (native, {triple})...")
+    s0 = build_stage(root, s0_dir, args.target, None, 1, args.static_crt, args.offline)
     print(f"stage0: {s0.stat().st_size} bytes")
 
     print("Building stage 1 (linked by stage 0, 1 job)...")
-    s1 = build_stage(root, s1_dir, s0, 1, args.static_crt, args.offline)
+    s1 = build_stage(root, s1_dir, args.target, s0, 1, args.static_crt, args.offline)
     check_wx(s1)
     h1 = sha256(s1)
     print(f"stage1: {s1.stat().st_size} bytes sha256={h1}")
 
     print(f"Building stage 2 (linked by stage 1, {args.jobs} jobs)...")
-    s2 = build_stage(root, s2_dir, s1, args.jobs, args.static_crt, args.offline)
+    s2 = build_stage(root, s2_dir, args.target, s1, args.jobs, args.static_crt, args.offline)
     check_wx(s2)
     h2 = sha256(s2)
     print(f"stage2: {s2.stat().st_size} bytes sha256={h2}")
 
     assert h1 == h2, f"Stage 1 != Stage 2 SHA-256: {h1} vs {h2}"
+    assert s2.stat().st_size < s0.stat().st_size, (
+        f"Expected bootstrapped binary ({s2.stat().st_size}) to shrink below native ({s0.stat().st_size})"
+    )
+    subprocess.run([str(s2), "--packld-version"], check=True)
 
     # Verify stage 2 can link and run pure-code & embedded-asset Rust fixtures
     probe_out = boot / ("probe.exe" if os.name == "nt" else "probe")
@@ -176,6 +197,7 @@ def main() -> int:
     ratio = s2.stat().st_size / s0.stat().st_size * 100.0
     report = {
         "host": host,
+        "target": triple,
         "stage0_bytes": s0.stat().st_size,
         "stage1_bytes": s1.stat().st_size,
         "stage2_bytes": s2.stat().st_size,
