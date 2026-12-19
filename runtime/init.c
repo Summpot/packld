@@ -111,7 +111,7 @@ static void unpack(uintptr_t pos, uintptr_t end) {
         size_t size = info & ((UINT64_C(1) << 62) - 1);
         size_t length = pk_u64(record + 16);
         if (length > end - pos - 24) __builtin_trap();
-        pk_unpack_blocks(out, size, record + 24, length, pk_unshuffle);
+        pk_unpack_blocks(out, size, record + 24, length, pk_unpack_shuffled, NULL);
         pos += 24 + ((length + 7) & ~(size_t)7);
         if (info & (UINT64_C(1) << 62)) pos = restore_fields(out, size, pos, end);
         if ((info >> 63) && !seal(out, size)) __builtin_trap();

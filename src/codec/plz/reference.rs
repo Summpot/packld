@@ -1,8 +1,7 @@
 //! Test oracle using cumulative distributions and a bit-at-a-time reader.
 //! No packed slots, vector lookahead or shared output buffer.
 use super::{
-    ALIGN_LOG, DELTA, DIRECT, INITIAL, LANES, LITERAL_LOG, ORDER1, POSITION, PREVIOUS, REPEAT,
-    SEQUENCE_LOG,
+    ALIGN_LOG, DELTA, DIRECT, INITIAL, LANES, LITERAL_LOG, POSITION, PREVIOUS, REPEAT, SEQUENCE_LOG,
 };
 
 fn model(input: &mut &[u8], log: u32, alphabet: usize) -> Option<Vec<u32>> {
@@ -41,7 +40,7 @@ pub(super) fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
         return Some(vec![*byte; size]);
     }
     let mode = input[0];
-    if input.len() < 32 || !matches!(mode, DIRECT | DELTA | POSITION | PREVIOUS | ORDER1) {
+    if input.len() < 32 || !matches!(mode, DIRECT | DELTA | POSITION | PREVIOUS) {
         return None;
     }
     let nbits = u32::from_le_bytes(input[1..5].try_into().ok()?) as usize;
@@ -54,38 +53,14 @@ pub(super) fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
     let (body, tail) = input.split_at(input.len() - 4 * LANES);
     let (dict, mut data) = body[12..].split_at_checked(2 * count)?;
     let words = dict.as_chunks::<2>().0;
-    let mut map = [0; 256];
-    if mode == ORDER1 {
-        if count != 0 {
-            return None;
-        }
-        let (ids, rest) = data.split_at_checked(256)?;
-        map.copy_from_slice(ids);
-        data = rest;
-    }
     let mut tables = Vec::new();
-    for alphabet in [
-        33 + count,
-        33 + count,
-        33 + count,
-        33 + count,
-        80,
-        42,
-        42,
-        42,
-        42,
-    ] {
+    for alphabet in [33 + count, 80, 42, 42, 42, 42] {
         tables.push((SEQUENCE_LOG, model(&mut data, SEQUENCE_LOG, alphabet)?));
     }
     tables.push((ALIGN_LOG, model(&mut data, ALIGN_LOG, 16)?));
     let staged = if mode >= POSITION { 4 } else { 1 };
-    for i in 0..if mode == ORDER1 { 17 } else { staged } {
-        let log = if mode == ORDER1 && i < 16 {
-            8
-        } else {
-            LITERAL_LOG
-        };
-        tables.push((log, model(&mut data, log, 256)?));
+    for _ in 0..staged {
+        tables.push((LITERAL_LOG, model(&mut data, LITERAL_LOG, 256)?));
     }
     let (extras, refill) = data.split_at_checked(nbits.div_ceil(8))?;
     if !nbits.is_multiple_of(8) && *extras.last()? >> (nbits % 8) != 0 {
@@ -124,13 +99,13 @@ pub(super) fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
         Some(code)
     };
     let mut literals = Vec::<u8>::with_capacity(nlit);
-    for i in 0..if mode == ORDER1 { 0 } else { nlit } {
+    for i in 0..nlit {
         let table = match mode {
             POSITION => i % 4,
             PREVIOUS if i >= 4 => usize::from(literals[i - 4] / 64),
             _ => 0,
         };
-        literals.push(symbol(10 + table, i % 4)? as u8);
+        literals.push(symbol(7 + table, i % 4)? as u8);
     }
     let mut literals = literals.into_iter();
     let mut out = Vec::with_capacity(size);
@@ -142,12 +117,11 @@ pub(super) fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
             tag
         } else {
             tokens = tokens.checked_sub(1)?;
-            let prev = out.last().copied().unwrap_or(0);
-            symbol(usize::from((map[prev as usize] >> 4) & 3), 0)?
+            symbol(0, 0)?
         };
         let (l, m, code) = if l < 33 {
-            let m = symbol(4, 1)?;
-            let table = 5 + 2 * usize::from(m < 2) + usize::from(l == 0);
+            let m = symbol(1, 1)?;
+            let table = 2 + 2 * usize::from(m < 2) + usize::from(l == 0);
             (l, m, symbol(table, 2)?)
         } else {
             let w = u16::from_le_bytes(*words.get(l - 33)?) as usize;
@@ -173,24 +147,14 @@ pub(super) fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
                 ((1 + (slot & 1)) << width) + read(width)?
             };
             if code >= 11 {
-                value * 16 + symbol(9, 1)?
+                value * 16 + symbol(6, 1)?
             } else {
                 value
             }
         };
         remaining = remaining.checked_sub(ll)?;
         for _ in 0..ll {
-            let mut b = if mode == ORDER1 {
-                let p = out.last().copied().unwrap_or(0);
-                let v = symbol(10 + usize::from(map[p as usize] & 15), 3)?;
-                if v == 255 {
-                    symbol(26, 3)? as u8
-                } else {
-                    v as u8
-                }
-            } else {
-                literals.next()?
-            };
+            let mut b = literals.next()?;
             if mode == DELTA && out.len() >= recent[0] {
                 b = b.wrapping_add(out[out.len() - recent[0]]);
             }

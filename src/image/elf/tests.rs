@@ -266,7 +266,7 @@ fn separate_readonly_load_keeps_loader_pages_in_either_file_order() {
         );
         assert_eq!(stats.saved as usize, LEN - out.len());
         let entry = u64_le(&out, 24) as usize;
-        let stub = stats.target.stub(false);
+        let stub = stats.target.stub();
         let cfg = rx_off + (entry - rx_start) + stub.cfg_offset;
         assert_eq!(u64_le(&out, cfg), crate::image::STUB_MAGIC);
         assert_eq!(

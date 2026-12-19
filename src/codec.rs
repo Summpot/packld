@@ -2,7 +2,7 @@ mod block;
 mod plz;
 
 use anyhow::{Result, ensure};
-pub(crate) use block::{Filter, encode_block};
+pub(crate) use block::{encode_block, encode_split3};
 use flate2::{Compression, write::ZlibEncoder};
 pub(crate) use plz::encoder;
 use rayon::prelude::*;
@@ -399,7 +399,8 @@ mod tests {
         });
         assert!(blocks.is_empty());
         assert_eq!(constant, [0x52, 0x51]);
-        assert!(plz::direct(alphabet));
+        assert_eq!(alphabet[0], 0x50);
+        assert_eq!(alphabet[8], 0);
         assert!(structured[8] > 0);
         assert_eq!(random, &input[noise..]);
     }

@@ -81,22 +81,12 @@ impl Target {
         })
     }
 
-    pub fn stub(self, single: bool) -> Stub {
+    pub fn stub(self) -> Stub {
         let (range, cfg_offset, tls_offset) = match self {
-            Self::WindowsX64 if single => (
-                X86_64_WINDOWS_PLZ_SINGLE_STUB,
-                X86_64_WINDOWS_PLZ_SINGLE_STUB_CFG,
-                Some(X86_64_WINDOWS_PLZ_SINGLE_STUB_TLS),
-            ),
             Self::WindowsX64 => (
                 X86_64_WINDOWS_PLZ_STUB,
                 X86_64_WINDOWS_PLZ_STUB_CFG,
                 Some(X86_64_WINDOWS_PLZ_STUB_TLS),
-            ),
-            Self::WindowsArm64 if single => (
-                AARCH64_WINDOWS_PLZ_SINGLE_STUB,
-                AARCH64_WINDOWS_PLZ_SINGLE_STUB_CFG,
-                Some(AARCH64_WINDOWS_PLZ_SINGLE_STUB_TLS),
             ),
             Self::WindowsArm64 => (
                 AARCH64_WINDOWS_PLZ_STUB,

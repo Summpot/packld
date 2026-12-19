@@ -4,8 +4,6 @@
 #include "memory.h"
 
 #ifdef PACKLD_PLZ_PE
-// All PE stubs share the first 36 bytes. The compact x64 image ends
-// here, with relocation gaps immediately after the section descriptors.
 typedef struct __attribute__((packed)) {
     uint32_t self_rva, entry_rva, meta_rva, payload_rva;
     uint32_t payload_size, section_count, reloc_count;
@@ -91,4 +89,5 @@ int memcmp(const void *a, const void *b, size_t n) {
 }
 
 #include "blocks.h"
-__attribute__((visibility("hidden"))) void pk_unbcj(uint8_t *p, size_t len);
+__attribute__((visibility("hidden"))) PK_ABI void pk_unbcj(
+    uint8_t *p, size_t len, const uint8_t *src, size_t stored, void *ctx);

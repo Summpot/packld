@@ -81,6 +81,15 @@ static inline void pk_munmap(void *addr, size_t len) {
 
 void packld_elf_entry(void);
 
+__attribute__((visibility("hidden"))) PK_ABI void *pk_scratch_alloc(void *ctx, size_t len) {
+    (void)ctx;
+    return pk_mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+}
+__attribute__((visibility("hidden"))) PK_ABI void pk_scratch_free(void *ctx, void *ptr, size_t len) {
+    (void)ctx;
+    pk_munmap(ptr, len);
+}
+
 __attribute__((noinline, noreturn))
 void packld_elf_stage2(
     uintptr_t orig_sp,
@@ -108,7 +117,8 @@ void packld_elf_stage2(
         (size_t)cfg->target_raw_size,
         tmp + stub_pages,
         (size_t)cfg->payload_size,
-        pk_unbcj);
+        pk_unbcj,
+        NULL);
 
     if (cfg->ro_payload_size) {
         uint8_t *ro = (uint8_t *)(orig_cfg_va + cfg->ro_delta);
@@ -116,7 +126,7 @@ void packld_elf_stage2(
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != ro)
             __builtin_trap();
         pk_unpack_blocks(ro, cfg->ro_raw_size, tmp + stub_pages + cfg->payload_size,
-                         cfg->ro_payload_size, pk_unbcj);
+                         cfg->ro_payload_size, pk_unbcj, NULL);
         pk_mprotect(ro, cfg->ro_map_size, PROT_READ);
     }
 

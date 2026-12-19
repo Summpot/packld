@@ -329,8 +329,7 @@ pub fn pack(
         replay = relocs.replay;
         patched_reloc = Some(relocs.native);
     }
-    let plz_direct = plan.direct;
-    let stub = target.stub(plz_direct);
+    let stub = target.stub();
     let stub_tls_off = stub.tls_offset.expect("PE stub must expose tls_offset");
 
     // Layout new RVAs after all existing sections.
@@ -372,13 +371,15 @@ pub fn pack(
         b"VirtualProtect\0".as_slice(),
         b"FlushInstructionCache\0",
         b"VirtualUnlock\0",
+        b"VirtualAlloc\0",
+        b"VirtualFree\0",
         b"CreateThread\0",
         b"WaitForSingleObject\0",
         b"CloseHandle\0",
         b"GetProcessAffinityMask\0",
     ];
     if decode_jobs == 1 {
-        imports.truncate(3);
+        imports.truncate(5);
     }
     let ilt_off = pkdata.len();
     pkdata.resize(ilt_off + (imports.len() + 1) * 8, 0);
@@ -504,18 +505,16 @@ pub fn pack(
         put_u32(&mut pkstub, stub.cfg_offset + 4 * i, u32::try_from(value)?);
     }
     put_u64(&mut pkstub, stub.cfg_offset + 28, image_base);
-    if target != Target::WindowsX64 || !plz_direct {
-        let extra = [
-            u32::try_from(pkdata_rva + relocs_off)?,
-            decode_jobs as u32,
-            assets.rva,
-            assets.len,
-            assets.seals.len().try_into()?,
-            assets.trim_len,
-        ];
-        for (i, value) in extra.into_iter().enumerate() {
-            put_u32(&mut pkstub, stub.cfg_offset + 36 + 4 * i, value);
-        }
+    let extra = [
+        u32::try_from(pkdata_rva + relocs_off)?,
+        decode_jobs as u32,
+        assets.rva,
+        assets.len,
+        assets.seals.len().try_into()?,
+        assets.trim_len,
+    ];
+    for (i, value) in extra.into_iter().enumerate() {
+        put_u32(&mut pkstub, stub.cfg_offset + 36 + 4 * i, value);
     }
 
     // Build repacked output PE.
@@ -698,7 +697,6 @@ pub fn pack(
         return Ok(None);
     }
     let stats = CodeStats {
-        plz_direct,
         bcj_blocks,
         bcj_saved,
         parallel_assets: assets.count,

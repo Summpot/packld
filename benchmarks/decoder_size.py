@@ -29,27 +29,24 @@ def decoder_sizes(build):
         link_map = Path(tmp) / "decoder.map"
         for arch in ("x86_64", "aarch64"):
             for system in ("windows", "linux"):
-                variants = ("plz", "plz_single") if system == "windows" else ("plz",)
-                for variant in variants:
-                    key = f"{arch}-{system}-{variant}"
-                    obj = build / (key + "-dec.o")
-                    entry = "pk_plz_compact" if arch == "x86_64" and variant == "plz_single" else "packld_decode_v1"
-                    args = ["-r", "--gc-sections", "-u", entry]
-                    subprocess.run([*lld, *args, obj, f"-Map={link_map}",
-                                    "-o", Path(tmp) / "decoder.o"], check=True)
-                    sections = {"text": 0, "rodata": 0}
-                    for line in link_map.read_text(encoding="utf-8").splitlines():
-                        fields = line.split()
-                        if len(fields) == 5:
-                            name = fields[-1].split(".")
-                            if len(name) >= 2 and not name[0] and name[1] in sections:
-                                sections[name[1]] += int(fields[2], 16)
-                    tag = key.replace("-", "_").upper() + "_STUB"
-                    match = re.search(rf"const {tag}: .* = (\d+)\.\.(\d+);", ranges)
-                    if not match or not sections["text"]:
-                        raise ValueError(f"missing linked sections for {key}")
-                    results[key] = {**sections, "decoder": sum(sections.values()),
-                                    "stub": int(match[2]) - int(match[1])}
+                key = f"{arch}-{system}-plz"
+                obj = build / (key + "-dec.o")
+                args = ["-r", "--gc-sections", "-u", "packld_decode_v1"]
+                subprocess.run([*lld, *args, obj, f"-Map={link_map}",
+                                "-o", Path(tmp) / "decoder.o"], check=True)
+                sections = {"text": 0, "rodata": 0}
+                for line in link_map.read_text(encoding="utf-8").splitlines():
+                    fields = line.split()
+                    if len(fields) == 5:
+                        name = fields[-1].split(".")
+                        if len(name) >= 2 and not name[0] and name[1] in sections:
+                            sections[name[1]] += int(fields[2], 16)
+                tag = key.replace("-", "_").upper() + "_STUB"
+                match = re.search(rf"const {tag}: .* = (\d+)\.\.(\d+);", ranges)
+                if not match or not sections["text"]:
+                    raise ValueError(f"missing linked sections for {key}")
+                results[key] = {**sections, "decoder": sum(sections.values()),
+                                "stub": int(match[2]) - int(match[1])}
     return results
 
 

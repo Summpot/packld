@@ -1,18 +1,18 @@
-// PLZ v5. Lane one carries match lengths and alignments, leaving lane
-// three independent for inline Order-1 literals.
+// PLZ v5 (4-lane SIMD staged literals, no Order-1).
 #include <stddef.h>
 #include <stdint.h>
 #include "early.h"
 
-#ifdef PACKLD_PLZ_DIRECT
-#define PLZ_FULL 0
+#if defined(__x86_64__) && defined(PACKLD_PLZ_PE)
+#define PK_ABI __attribute__((ms_abi))
 #else
-#define PLZ_FULL 1
+#define PK_ABI
 #endif
-#ifdef __x86_64__
-#define PLZ_ABI __attribute__((sysv_abi))
-#else
-#define PLZ_ABI
+
+#if defined(__x86_64__)
+#include <nmmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 typedef unsigned char byte;
@@ -22,16 +22,12 @@ typedef struct {
 
 typedef struct {
     uint32_t x[4], base[4], previous;
-#if defined(PACKLD_PLZ_ASM) && defined(__x86_64__)
-    uint32_t tokens;
-    const byte *extras, *src;
-    byte *history_base;
-#endif
 } Ans;
 
-enum { DIRECT = 0x50, DELTA, REPEAT, POSITION, PREVIOUS, ORDER1, BATCH = 128 };
-enum { ALIGN_TABLE = 9 * 256, LITERAL_TABLE = ALIGN_TABLE + 64, ESCAPE_TABLE = LITERAL_TABLE + 16 * 256 };
-_Static_assert((ESCAPE_TABLE + 512) * 4 == 27904, "PLZ stack frame");
+enum { DIRECT = 0x50, DELTA, REPEAT, POSITION, PREVIOUS };
+// 1 LL + 1 ML + 4 distance (6 * 256) + 1 align4 (64) + up to 4 literal tables (4 * 512)
+enum { ALIGN_TABLE = 6 * 256, LITERAL_TABLE = ALIGN_TABLE + 64, TOTAL_SLOTS = LITERAL_TABLE + 4 * 512 };
+_Static_assert(TOTAL_SLOTS * 4 == 14592, "PLZ stack frame");
 
 static inline uint32_t load32(const byte *p) {
     uint32_t v;
@@ -65,16 +61,6 @@ static int read_table(Words *in, uint32_t *table, unsigned slots, unsigned alpha
     return 0;
 }
 
-#ifdef PACKLD_PLZ_ASM
-PLZ_ABI const byte *pk_plz_literals(Ans *, const uint32_t *, const byte *, const byte *, byte *, unsigned);
-#ifdef __x86_64__
-_Static_assert(offsetof(Ans, tokens) == 36 && offsetof(Ans, history_base) == 56, "PLZ sequence ABI");
-PLZ_ABI int pk_plz_run(const Ans *, const uint32_t *, const Words *, byte *, byte *, byte *);
-#else
-const byte *pk_plz_sequences(Ans *, const uint32_t *, const byte *, const byte *, byte *, unsigned, unsigned);
-#endif
-#endif
-
 // The 16-byte state trailer is readable lookahead. The logical end is
 // checked once per group, and again before consuming the next stream.
 static inline byte symbol(Words *in, uint32_t *state, const uint32_t *table, unsigned log) {
@@ -89,15 +75,116 @@ static inline byte symbol(Words *in, uint32_t *state, const uint32_t *table, uns
     return (byte)slot;
 }
 
-#if defined(__x86_64__) && defined(PACKLD_PLZ_ASM)
+#if defined(__x86_64__) || defined(__aarch64__)
+static const uint8_t pk_refill[16][8] = {
+#define PLZ_ROW(a, b, c, d, e, f, g, h) {a, b, c, d, e, f, g, h},
+#include "plz_refill.h"
+#undef PLZ_ROW
+};
+#endif
+
+#if defined(__x86_64__)
 static inline int fast_literals(void) {
     unsigned a, b, c, d;
     __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
     const unsigned required = (1u << 9) | (1u << 19) | (1u << 23);
     return (c & required) == required;
 }
-#elif defined(PACKLD_PLZ_ASM)
-#define fast_literals() 1
+
+static __attribute__((noinline, target("ssse3,sse4.1,popcnt"))) PK_ABI const byte *
+pk_plz_literals_simd(Ans *a, const uint32_t *table, const byte *next, const byte *end,
+                     byte *out, unsigned groups) {
+    __m128i v_x = _mm_loadu_si128((const __m128i *)a->x);
+    __m128i v_base = _mm_loadu_si128((const __m128i *)a->base);
+    __m128i v_ctx = v_base;
+    __m128i v_prev = _mm_set1_epi32((int)a->previous);
+    __m128i mask511 = _mm_set1_epi32(511);
+    __m128i zero = _mm_setzero_si128();
+    __m128i pack4 = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+
+    do {
+        if (next > end) return NULL;
+        __m128i v_idx = _mm_or_si128(_mm_and_si128(v_x, mask511), v_ctx);
+        v_x = _mm_srli_epi32(v_x, 9);
+        unsigned i0 = (unsigned)_mm_extract_epi16(v_idx, 0);
+        unsigned i1 = (unsigned)_mm_extract_epi16(v_idx, 2);
+        unsigned i2 = (unsigned)_mm_extract_epi16(v_idx, 4);
+        unsigned i3 = (unsigned)_mm_extract_epi16(v_idx, 6);
+        __m128i s01 = _mm_insert_epi32(_mm_cvtsi32_si128((int)table[i0]), (int)table[i1], 1);
+        __m128i s23 = _mm_insert_epi32(_mm_cvtsi32_si128((int)table[i2]), (int)table[i3], 1);
+        __m128i v_slot = _mm_unpacklo_epi64(s01, s23);
+        __m128i v_freq = _mm_srli_epi32(v_slot, 17);
+        __m128i v_off = _mm_and_si128(_mm_srli_epi32(v_slot, 8), mask511);
+        v_x = _mm_add_epi32(_mm_mullo_epi32(v_freq, v_x), v_off);
+
+        __m128i v_need = _mm_cmpeq_epi32(_mm_srli_epi32(v_x, 16), zero);
+        unsigned m = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(v_need));
+        uint64_t raw8, shuf8;
+        __builtin_memcpy_inline(&raw8, next, 8);
+        __builtin_memcpy_inline(&shuf8, pk_refill[m], 8);
+        next += 2u * (unsigned)__builtin_popcount(m);
+        __m128i v_low = _mm_cvtepu16_epi32(
+            _mm_shuffle_epi8(_mm_cvtsi64_si128((long long)raw8),
+                             _mm_cvtsi64_si128((long long)shuf8)));
+        v_x = _mm_or_si128(_mm_blendv_epi8(v_x, _mm_slli_epi32(v_x, 16), v_need), v_low);
+        v_ctx = _mm_or_si128(_mm_and_si128(_mm_slli_epi32(v_slot, 3), v_prev), v_base);
+
+        uint32_t four = (uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi8(v_slot, pack4));
+        __builtin_memcpy_inline(out, &four, 4);
+        out += 4;
+    } while (--groups);
+
+    _mm_storeu_si128((__m128i *)a->x, v_x);
+    return next;
+}
+#elif defined(__aarch64__)
+static inline int fast_literals(void) { return 1; }
+
+static __attribute__((noinline)) const byte *
+pk_plz_literals_simd(Ans *a, const uint32_t *table, const byte *next, const byte *end,
+                     byte *out, unsigned groups) {
+    uint32x4_t v_x = vld1q_u32(a->x);
+    uint32x4_t v_base = vld1q_u32(a->base);
+    uint32x4_t v_ctx = v_base;
+    uint32x4_t v_prev = vdupq_n_u32(a->previous);
+    uint32x4_t mask511 = vdupq_n_u32(511);
+    const uint32_t w_init[4] = {1, 2, 4, 8};
+    uint32x4_t weights = vld1q_u32(w_init);
+    const uint8_t p_init[8] = {0, 4, 8, 12, 128, 128, 128, 128};
+    uint8x8_t pack4 = vld1_u8(p_init);
+
+    do {
+        if (next > end) return NULL;
+        uint32x4_t v_idx = vorrq_u32(vandq_u32(v_x, mask511), v_ctx);
+        v_x = vshrq_n_u32(v_x, 9);
+        uint32x4_t v_slot = vdupq_n_u32(table[vgetq_lane_u32(v_idx, 0)]);
+        v_slot = vsetq_lane_u32(table[vgetq_lane_u32(v_idx, 1)], v_slot, 1);
+        v_slot = vsetq_lane_u32(table[vgetq_lane_u32(v_idx, 2)], v_slot, 2);
+        v_slot = vsetq_lane_u32(table[vgetq_lane_u32(v_idx, 3)], v_slot, 3);
+        uint32x4_t v_freq = vshrq_n_u32(v_slot, 17);
+        uint32x4_t v_off = vandq_u32(vshrq_n_u32(v_slot, 8), mask511);
+        v_x = vmlaq_u32(v_off, v_x, v_freq);
+
+        uint32x4_t v_need = vceqzq_u32(vshrq_n_u32(v_x, 16));
+        uint32_t m = vaddvq_u32(vandq_u32(v_need, weights));
+        uint64_t raw8;
+        __builtin_memcpy_inline(&raw8, next, 8);
+        next += 2u * (unsigned)__builtin_popcount(m);
+        uint8x16_t v_in = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(raw8), vdup_n_u64(0)));
+        uint8x8_t v_shuf = vld1_u8(pk_refill[m]);
+        uint32x4_t v_low = vmovl_u16(vreinterpret_u16_u8(vqtbl1_u8(v_in, v_shuf)));
+        v_x = vorrq_u32(vbslq_u32(v_need, vshlq_n_u32(v_x, 16), v_x), v_low);
+        v_ctx = vorrq_u32(vandq_u32(vshlq_n_u32(v_slot, 3), v_prev), v_base);
+
+        uint8x8_t v_b = vqtbl1_u8(vreinterpretq_u8_u32(v_slot), pack4);
+        uint32_t four = vget_lane_u32(vreinterpret_u32_u8(v_b), 0);
+        __builtin_memcpy_inline(out, &four, 4);
+        out += 4;
+    } while (--groups);
+
+    vst1q_u32(a->x, v_x);
+    return next;
+}
 #else
 #define fast_literals() 0
 #endif
@@ -105,9 +192,9 @@ static inline int fast_literals(void) {
 // The scalar tail also handles complete streams on pre-SSE4.1 CPUs.
 static int literals(Ans *a, const uint32_t *table, Words *in, byte *out, unsigned count) {
     unsigned i = 0;
-#ifdef PACKLD_PLZ_ASM
+#if defined(__x86_64__) || defined(__aarch64__)
     if (count >= 4 && fast_literals()) {
-        in->next = pk_plz_literals(a, table, in->next, in->end, out, count / 4);
+        in->next = pk_plz_literals_simd(a, table, in->next, in->end, out, count / 4);
         if (!in->next || in->next > in->end) return 0;
         i = count & ~3u;
     }
@@ -121,7 +208,6 @@ static int literals(Ans *a, const uint32_t *table, Words *in, byte *out, unsigne
     return 1;
 }
 
-#if !defined(PACKLD_PLZ_ASM) || !defined(__x86_64__)
 static inline unsigned take(uint64_t *data, uint32_t *bit, unsigned width) {
     unsigned base = 1u << width;
     unsigned value = (unsigned)*data & (base - 1);
@@ -146,53 +232,96 @@ static inline void match_copy(byte *p, unsigned d, size_t len, size_t gap) {
     }
     for (size_t i = 0; i < len; ++i) p[i] = (p - d)[i];
 }
-#endif
 
 static int read_models(Words *in, uint32_t *table, unsigned mode, unsigned nwords) {
-    unsigned order = mode == ORDER1;
-    unsigned model_count = order ? 27 : mode >= POSITION ? 14 : 11;
+    unsigned model_count = mode >= POSITION ? 11 : 8;
     for (unsigned i = 0; i < model_count; ++i) {
-        unsigned alphabet = i < 4 ? 33 + nwords : i == 4 ? 80 : i < 9 ? 42 : i == 9 ? 16 : 256;
-        unsigned slots = i == 9 ? 64 : i >= 10 && (!order || i == 26) ? 512 : 256;
+        unsigned alphabet = i == 0 ? 33 + nwords : i == 1 ? 80 : i < 6 ? 42 : i == 6 ? 16 : 256;
+        unsigned slots = i == 6 ? 64 : i >= 7 ? 512 : 256;
         if (!read_table(in, table, slots, alphabet)) return 0;
         table += slots;
     }
-
     return 1;
 }
 
 #ifdef PACKLD_PLZ_PE
-// The PE assembly wrapper probes the guard pages for the model tables.
-PLZ_ABI int pk_plz_probe(byte *, size_t, const byte *, size_t);
+// Probe each 4 KiB guard page before using the 14,592-byte model area.
+// The freestanding PE decoder cannot depend on compiler-rt stack probes.
+#ifdef __ELF__
+#define PK_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define PK_HIDDEN
+#endif
 
-int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
-    return pk_plz_probe(out, size, src, len);
+PK_HIDDEN __attribute__((noinline))
+PK_ABI int pk_plz_decode(byte *out, size_t size, const byte *src, size_t len,
+                         uint32_t *tables);
+
+__attribute__((naked))
+PK_ABI int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
+#ifdef __x86_64__
+    // 3 * 4096 + 2360 = 14648; +8 return address = 14656 (16-byte aligned).
+    // [rsp..rsp+31]: Win64 shadow space, [rsp+32]: arg5 (tables = rsp+48).
+    __asm__ volatile(
+        "movl $3, %%eax\n"
+        "1:\n"
+        "subq $4096, %%rsp\n"
+        "movb $0, (%%rsp)\n"
+        "decl %%eax\n"
+        "jne 1b\n"
+        "subq $2360, %%rsp\n"
+        "movb $0, (%%rsp)\n"
+        "leaq 48(%%rsp), %%rax\n"
+        "movq %%rax, 32(%%rsp)\n"
+        "call pk_plz_decode\n"
+        "addq $14648, %%rsp\n"
+        "ret\n"
+        ::: "memory");
+#else
+    // 3 * 4096 + 2304 = 14592 (16-byte aligned).
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n"
+        "mov w6, #3\n"
+        "1:\n"
+        "sub sp, sp, #1, lsl #12\n"
+        "str xzr, [sp]\n"
+        "subs w6, w6, #1\n"
+        "b.ne 1b\n"
+        "sub sp, sp, #2304\n"
+        "str xzr, [sp]\n"
+        "mov x4, sp\n"
+        "bl pk_plz_decode\n"
+        "add sp, sp, #3, lsl #12\n"
+        "add sp, sp, #2304\n"
+        "ldp x29, x30, [sp], #16\n"
+        "ret\n"
+        ::: "memory");
+#endif
 }
 
-PLZ_ABI int pk_plz_decode(byte *out, size_t size, const byte *src, size_t len,
-                          uint32_t *tables) {
+PK_HIDDEN __attribute__((noinline))
+PK_ABI int pk_plz_decode(byte *out, size_t size, const byte *src, size_t len,
+                         uint32_t *tables) {
 #else
 int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
-    uint32_t tables[ESCAPE_TABLE + 512];
+    uint32_t tables[TOTAL_SLOTS];
 #endif
     if (!size || size > (1u << 20) || !len || len > (1u << 20)) return 0;
     unsigned mode = src[0];
-    if (len == 2 && src[0] == REPEAT) {
+    if (len == 2 && mode == REPEAT) {
         memset(out, src[1], size);
         return 1;
     }
-    if (len < 28 || (mode != DIRECT && !(PLZ_FULL && mode == DELTA) &&
-                     mode != POSITION && mode != PREVIOUS && mode != ORDER1)) return 0;
+    if (len < 28 || (mode != DIRECT && mode != DELTA &&
+                     mode != POSITION && mode != PREVIOUS)) return 0;
     uint32_t nlit = load32(src + 5);
-    unsigned nwords = PLZ_FULL ? nlit >> 24 : 0;
-    if (PLZ_FULL) nlit &= 0xffffff;
+    unsigned nwords = nlit >> 24;
+    nlit &= 0xffffff;
     unsigned tokens = load32(src + 8) >> 8;
-    unsigned order = mode == ORDER1;
-    if (!tokens || (tokens - 1) * 2 > size || nlit > size || nwords > 223 ||
-        (order && nwords)) return 0;
+    if (!tokens || (tokens - 1) * 2 > size || nlit > size || nwords > 223) return 0;
     const byte *dict = src + 12;
     Words in = {dict, src + len - 16};
-    size_t prefix = 2 * nwords + order * 256;
+    size_t prefix = 2 * nwords;
     if (prefix > len - 28) return 0;
     in.next += prefix;
     if (!read_models(&in, tables, mode, nwords)) return 0;
@@ -206,62 +335,36 @@ int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
 
     Ans a;
     for (unsigned i = 0; i < 4; ++i) {
-        a.x[i] = load32(in.end + 4*i);
+        a.x[i] = load32(in.end + 4 * i);
         if (a.x[i] < 65536) return 0;
-        a.base[i] = mode == POSITION ? 512*i : 0;
+        a.base[i] = mode == POSITION ? 512 * i : 0;
     }
     a.previous = mode == PREVIOUS ? 1536 : 0;
     size_t lit = size - nlit;
-    if (!order && !literals(&a, tables + LITERAL_TABLE, &in, out + lit, nlit)) return 0;
+    if (!literals(&a, tables + LITERAL_TABLE, &in, out + lit, nlit)) return 0;
 
-#if defined(PACKLD_PLZ_ASM) && defined(__x86_64__)
-    a.tokens = tokens;
-    a.extras = extras;
-    a.src = src;
-    a.history_base = out;
-    return pk_plz_run(&a, tables, &in, out, out + lit, out + size);
-#else
-    unsigned delta = PLZ_FULL && mode == DELTA;
+    unsigned delta = mode == DELTA;
     uint32_t bit = 0;
     // pos <= lit <= size. Copying a literal advances both cursors.
     // A match consumes only the gap and cannot damage unread literals.
     size_t pos = 0;
     unsigned r0 = 1, r1 = 4, r2 = 8, r3 = 16;
     unsigned phrase = 0;
-#if defined(PACKLD_PLZ_ASM) && defined(__aarch64__)
-    byte batch[BATCH * 4];
-    unsigned used = 0, available = 0;
-#endif
     while (pos < size) {
         unsigned l = phrase, m = 0, code = 0, low = 0;
         if (!phrase) {
             if (!tokens) return 0;
-            unsigned row = order ? (dict[pos ? out[pos - 1] : 0] >> 4) & 3 : 0;
-#if defined(PACKLD_PLZ_ASM) && defined(__aarch64__)
-            if (used == available) {
-                unsigned n = order ? 1 : tokens < BATCH ? tokens : BATCH;
-                in.next = pk_plz_sequences(&a, tables, in.next, in.end, batch, n, row);
-                if (!in.next || in.next > in.end) return 0;
-                available = 4*n;
-                used = 0;
-            }
-            l = batch[used++];
-            m = batch[used++];
-            code = batch[used++];
-            low = batch[used++];
-#else
-            l = symbol(&in, &a.x[0], tables + row * 256, 8);
+            l = symbol(&in, &a.x[0], tables, 8);
             if (l < 33) {
-                m = symbol(&in, &a.x[1], tables + 4 * 256, 8);
-                unsigned dc = 5 + 2 * (m < 2) + (l == 0);
+                m = symbol(&in, &a.x[1], tables + 256, 8);
+                unsigned dc = 2 + 2 * (m < 2) + (l == 0);
                 code = symbol(&in, &a.x[2], tables + dc * 256, 8);
                 if (code >= 11) low = symbol(&in, &a.x[1], tables + ALIGN_TABLE, 6);
             }
             if (in.next > in.end) return 0;
-#endif
             --tokens;
         }
-        if (PLZ_FULL && l >= 33) {
+        if (l >= 33) {
             if (l - 33 >= nwords) return 0;
             uint16_t item;
             __builtin_memcpy_inline(&item, dict + (l - 33) * 2, 2);
@@ -289,15 +392,7 @@ int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
             if (code >= 11) distance = (distance << 4) | low;
         }
         if (bit > nbits || count > size - lit) return 0;
-        if (order) {
-            for (size_t j = pos; j < pos + count; ++j) {
-                unsigned ctx = dict[j ? out[j - 1] : 0] & 15;
-                byte b = symbol(&in, &a.x[3], tables + LITERAL_TABLE + ctx * 256, 8);
-                if (b == 255) b = symbol(&in, &a.x[3], tables + ESCAPE_TABLE, 9);
-                if (in.next > in.end) return 0;
-                out[j] = b;
-            }
-        } else if (!delta && count <= 16 && lit - pos >= 16 && size - lit >= 16) {
+        if (!delta && count <= 16 && lit - pos >= 16 && size - lit >= 16) {
             __builtin_memcpy_inline(out + pos, out + lit, 16);
         } else if (delta && count == 1) {
             unsigned value = out[lit];
@@ -327,5 +422,4 @@ int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
     }
     return !tokens && !phrase && lit == size && bit == nbits && in.next == in.end &&
            a.x[0] == 65536 && a.x[1] == 65536 && a.x[2] == 65536 && a.x[3] == 65536;
-#endif
 }

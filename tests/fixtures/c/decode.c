@@ -5,10 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef PACKLD_STUB_SINGLE
-#define packld_decode_v1 pk_plz_compact
-__attribute__((sysv_abi))
-#endif
 int packld_decode_v1(unsigned char *, size_t, const unsigned char *, size_t);
 
 int main(int argc, char **argv) {

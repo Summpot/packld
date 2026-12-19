@@ -73,17 +73,7 @@ fn options(args: &mut Vec<OsString>, config: &Config, plan: &Plan, stats: &Stats
             }
         }
     } else if plan.mingw && plan.policy.shared && stats.assets > 0 {
-        let mut hidden = vec![
-            "packld_decode_v1",
-            "pk_plz_decode",
-            "pk_plz_probe",
-            "pk_plz_literals",
-            if plan.arm {
-                "pk_plz_sequences"
-            } else {
-                "pk_plz_run"
-            },
-        ];
+        let mut hidden = vec!["packld_decode_v1", "pk_plz_decode"];
         hidden.extend(stats.keep.iter().map(String::as_str));
         for name in hidden {
             extra.push(linker_arg(
@@ -636,7 +626,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
                 && config.trace
             {
                 eprintln!(
-                    "packld: code_raw={} code_packed={} code_saved={} target={:?} code_prefix={} decode_jobs={} bcj_blocks={} bcj_saved={} parallel_assets={} plz_direct={} image_ms={:.3}{}",
+                    "packld: code_raw={} code_packed={} code_saved={} target={:?} code_prefix={} decode_jobs={} bcj_blocks={} bcj_saved={} parallel_assets={} image_ms={:.3}{}",
                     code_stats.raw,
                     code_stats.packed,
                     code_stats.saved,
@@ -646,7 +636,6 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
                     code_stats.bcj_blocks,
                     code_stats.bcj_saved,
                     code_stats.parallel_assets,
-                    u8::from(code_stats.plz_direct),
                     img_start.elapsed().as_secs_f64() * 1000.0,
                     encoder::timings()
                 );

@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 const FILTERED: u32 = 1 << 31;
 pub(crate) type Filter = fn(&mut [u8]) -> bool;
+pub(crate) type Split3 = fn(&[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>);
 
 pub(crate) struct Block<'a> {
     data: Cow<'a, [u8]>,
@@ -49,10 +50,6 @@ impl<'a> Block<'a> {
             raw: input.len(),
             saved: 0,
         }
-    }
-
-    pub fn plz_direct(&self) -> bool {
-        self.data.len() == self.raw || super::plz::direct(&self.data)
     }
 
     pub fn span(&self) -> usize {
@@ -139,6 +136,48 @@ pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
         Block::literal(input)
     };
     block.select(encoded, true);
+    block
+}
+
+pub(crate) fn encode_split3<'a>(input: &'a [u8], split: Split3) -> Block<'a> {
+    let timer = encoder::BCJ_TRIAL.time();
+    let (main, targets, disps) = split(input);
+    if targets.is_empty() && disps.is_empty() {
+        drop(timer);
+        return Block::local(input);
+    }
+    debug_assert_eq!(main.len() + targets.len() + disps.len(), input.len());
+    let pack_sub = |sub: &[u8]| -> Vec<u8> {
+        if sub.is_empty() {
+            return Vec::new();
+        }
+        let encoded = plz::compress(sub, sub.len());
+        if !encoded.is_empty() && encoded.len() < sub.len() {
+            encoded
+        } else {
+            sub.to_vec()
+        }
+    };
+    let m = pack_sub(&main);
+    let t = pack_sub(&targets);
+    let d = pack_sub(&disps);
+    let mut combined = Vec::with_capacity(24 + m.len() + t.len() + d.len());
+    for word in [
+        main.len() as u32,
+        m.len() as u32,
+        targets.len() as u32,
+        t.len() as u32,
+        disps.len() as u32,
+        d.len() as u32,
+    ] {
+        combined.extend_from_slice(&word.to_le_bytes());
+    }
+    combined.extend_from_slice(&m);
+    combined.extend_from_slice(&t);
+    combined.extend_from_slice(&d);
+    drop(timer);
+    let mut block = Block::local(input);
+    block.select(combined, true);
     block
 }
 

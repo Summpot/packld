@@ -11,12 +11,11 @@ Multi-byte integers are little-endian except for the two-byte frequency encoding
 | Mode | One byte, listed below |
 | Extra bit count | Unsigned 32-bit integer |
 | Literal count | Unsigned 24-bit integer, at most the output length |
-| Dictionary word count | One byte, 0–223, zero for Order-1 |
+| Dictionary word count | One byte, 0–223 |
 | Token count | Unsigned 24-bit integer, 1 to `floor(output_length / 2) + 1` |
 | Phrase dictionary | The declared number of 16-bit words |
-| Context map | 256 bytes for Order-1 only |
-| Sequence models | Four literal length tables, one match length table, four distance tables and one alignment table |
-| Literal models | Tables in context order, followed by the escape table for Order-1 |
+| Sequence models | One literal length table, one match length table, four distance tables and one alignment table |
+| Literal models | One or four 512-slot tables in context order |
 | Extra bits | Low bit first, zero-padded to a byte boundary |
 | Refill words | Unsigned 16-bit integers in decoder consumption order |
 | Starting states | Four unsigned 32-bit integers |
@@ -31,25 +30,18 @@ Each literal length symbol counts as a token. A phrase consumes one token regard
 | `51` | Residual | 0 |
 | `53` | Position | `i & 3` |
 | `54` | Previous byte in the same lane | `literal[i - 4] >> 6`, or 0 for the first four literals |
-| `55` | Inline Order-1 | `map[previous] & 15` |
 
-The first four modes stage literals at the end of the output buffer. Here `i` is the ordinal in the literal stream. Matches consume no literal positions. A residual is the difference modulo 256 from the byte at the most recent match distance. The prediction is zero when the source precedes the start of the block. Update recent distances only after emitting the literals.
-
-Order-1 writes each literal directly to its final position. The predecessor is the immediately preceding output byte, including the last byte of a match, or zero at the start of a block. The encoder compares `previous >> 4` against grouping predecessor bytes with similar successor distributions. The low four map bits select one of 16 literal tables. Bits 4 and 5 independently select a literal length table using the predecessor at the start of a sequence.
-
-Each primary Order-1 row has 256 slots. Symbol 255 signals one more symbol from a shared 512-slot table. This table holds byte 255 and infrequent bytes omitted from individual rows. The escape applies only once.
+All four modes stage literals at the end of the output buffer and decode four literals at a time with SIMD. Here `i` is the ordinal in the literal stream. Matches consume no literal positions. A residual is the difference modulo 256 from the byte at the most recent match distance. The prediction is zero when the source precedes the start of the block. Update recent distances only after emitting the literals.
 
 ## Models
 
 | Model | Tables | Symbols | Slots per table |
 | --- | ---: | --- | ---: |
-| Literal length or phrase | 4 | 0–32 plus one tag per dictionary word | 256 |
+| Literal length or phrase | 1 | 0–32 plus one tag per dictionary word | 256 |
 | Match length minus two | 1 | 0–79 | 256 |
 | Distance | 4 | 0–41 | 256 |
 | `align4` | 1 | 0–15 | 64 |
 | Staged literal | 1 or 4 | 0–255 | 512 |
-| Order-1 literal | 16 | 0–255 | 256 |
-| Escaped byte | 1 | 0–255 | 512 |
 
 Read frequencies in symbol order until all slots are filled. Trailing zeros are implicit. Reject an interval extending past the last slot, an incomplete table or a symbol outside the alphabet.
 
@@ -64,10 +56,10 @@ For a table of `N` slots and a state `x`, find the interval `[start, start + fre
 
 ## Decoding order
 
-1. In staged modes, decode literal `i` in lane `i & 3`. A complete group takes its refill words in ascending lane order. A partial final group updates only the active lanes. Order-1 skips this step.
-2. Decode a literal length symbol `l` in lane 0. Staged modes use table zero. A phrase tag expands into triples without further sequence symbols.
+1. Decode literal `i` in lane `i & 3`. A complete group takes its refill words in ascending lane order. A partial final group updates only the active lanes.
+2. Decode a literal length symbol `l` in lane 0. A phrase tag expands into triples without further sequence symbols.
 3. For ordinary triples, decode match symbol `m` in lane 1 and the distance code in lane 2. Select distance table `2 * (m < 2) + (l == 0)`, treating true as one. For codes 11 and above decode `align4` in lane 1.
-4. Consume extra bits in literal length, match length and distance order. Emit the literal run. Order-1 uses lane 3 for each primary symbol and any escape. All lanes share one refill stream.
+4. Consume extra bits in literal length, match length and distance order. Emit the literal run. All lanes share one refill stream.
 5. If the literals complete the output, both remaining symbols must be zero. Otherwise update the recent distances and copy the match forward, allowing overlap. A match can finish the block without a terminal token.
 
 Finish exactly at the output length. Reject any unconsumed token, literal, extra bit, refill word or dictionary continuation. A match must stay within already decoded bytes and leave room for every remaining literal.
@@ -100,12 +92,12 @@ A literal length symbol `s >= 33` starts a phrase at dictionary word `s - 33`. E
 
 SSE4.1 and NEON kernels decode groups of four staged literals. A four-bit mask identifies lanes that need a refill. A shuffle distributes the selected words from an eight-byte load and the cursor advances by twice the population count. The state trailer supplies readable lookahead. The scalar path handles tails and x86-64 processors without SSSE3, SSE4.1 and POPCNT.
 
-The decoder uses stack-resident tables and needs no heap allocation. PE kernels probe guard pages. The compact single-worker PE decoder accepts raw copies, repeats and dictionary-free modes `50`, `53`, `54` and `55`. The full decoder also supports residuals and phrases.
+The decoder uses stack-resident tables and needs no heap allocation. PE kernels probe guard pages. Every target uses the same full PLZ decoder.
 
 The encoder seeds its models with a lazy parse. Sparse matches and trivial parses skip backward search. The backward search follows up to 128 links per chain for inputs up to 64 KiB, and 64 for longer inputs. To justify a second pass, the first must reduce the smallest serialized size by at least 1% for blocks up to 64 KiB, 1/28 for blocks through 512 KiB, or 1/16 for larger blocks.
 
-Each backward pass freezes the preceding parse's recent offsets and normalized prices in units of 1/64 bit. The match finder considers two-byte matches at recent distances or within 1,024 bytes. Distance prices include the selected row, raw bits and alignment symbol. Order-1 literal prices use the actual predecessor at every candidate position, including positions covered by a match in the preceding parse.
+Each backward pass freezes the preceding parse's recent offsets and normalized prices in units of 1/64 bit. The match finder considers two-byte matches at recent distances or within 1,024 bytes. Distance prices include the selected row, raw bits and alignment symbol.
 
-For a literal run from `i` to `j`, the suffix cost is the literal prefix-sum difference plus the run length price and the cheapest match at `j` including its own suffix. Empty runs have a separate distance model. Range minima cover each extended length bucket. The encoder serializes each candidate with its actual history. A fixed Order-1 trial within 1/32 of the best staged size qualifies for learned groups. When learned rows beat staging and at least one in 32 literals escapes across 32,768 or more literals, the encoder also tries denser primary rows.
+For a literal run from `i` to `j`, the suffix cost is the literal prefix-sum difference plus the run length price and the cheapest match at `j` including its own suffix. Empty runs have a separate distance model. Range minima cover each extended length bucket. The encoder serializes each candidate with its actual history.
 
-All parses of an independent block share one size budget. The encoder considers streams up to 0.5% larger than the smallest aligned stream, rounding the allowance down to whole eight-byte units. It scores candidates using aligned size, sequence and literal work, table setup and escape counts. The size floor for further searches always comes from the smallest stream.
+All parses of an independent block share one size budget. The encoder considers streams up to 0.5% larger than the smallest aligned stream, rounding the allowance down to whole eight-byte units. It scores candidates using aligned size, sequence and literal work, and table setup. The size floor for further searches always comes from the smallest stream.

@@ -8,12 +8,9 @@ fn compress(input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn plz_selects_staged_and_order1_literals_across_workers() {
+fn plz_is_deterministic_across_workers() {
     use rayon::prelude::*;
 
-    // Vary how often the next byte stays in the same group of 16.
-    // A weak dependency favors staged literals. A strong one pays for
-    // the Order-1 header and its extra decode work.
     let inputs = [96, 156].map(|strength| {
         let mut seed = 1u32;
         let mut prev = 0;
@@ -41,15 +38,12 @@ fn plz_selects_staged_and_order1_literals_across_workers() {
     assert_eq!(blocks, encode(8));
     let stats = plz::encoder::timings();
     assert!(stats.contains("finder_ms=") && !stats.contains("finder_ms=0.000"));
-    assert_eq!(blocks[0][0], 0x50);
-    assert_eq!(blocks[1][0], 0x55);
     for (raw, packed) in inputs.iter().zip(blocks) {
-        assert!(packed.len() < raw.len() && plz::direct(&packed));
+        assert!(packed.len() < raw.len());
         assert_eq!(plz::decompress(&packed, raw.len()), *raw);
         case(&mut batch, raw, &packed, true);
     }
-    check(false, batch.clone());
-    check(true, batch);
+    check(batch);
 }
 
 #[test]
@@ -63,14 +57,12 @@ fn plz_rust_and_c_decoders_agree() {
         seed as u8
     };
     let mut flags = [false; 6];
-    let mut direct = Vec::new();
     let mut roundtrip = |raw: &[u8]| {
         let encoded = compress(raw);
         if encoded.len() < raw.len() {
             flags[(encoded[0] - 0x50) as usize] = true;
             assert_eq!(plz::decompress(&encoded, raw.len()), raw);
             case(&mut batch, raw, &encoded, true);
-            case(&mut direct, raw, &encoded, plz::direct(&encoded));
         }
     };
     assert!(compress(&[]).is_empty());
@@ -117,8 +109,7 @@ fn plz_rust_and_c_decoders_agree() {
         }
     }
     assert!(flags[..3].iter().all(|&used| used), "{flags:?}");
-    check(true, direct);
-    check(false, batch);
+    check(batch);
 }
 
 #[test]
@@ -151,7 +142,7 @@ fn plz_interleaves_lanes_and_consumes_the_literal_tail() {
         }
     }
     assert!(residues.into_iter().all(|used| used));
-    check(false, batch);
+    check(batch);
 }
 
 #[test]
@@ -170,7 +161,7 @@ fn plz_is_deterministic_across_length_buckets() {
         assert_eq!(plz::decompress(&dense, data.len()), data);
         case(&mut batch, &data, &dense, true);
     }
-    check(false, batch);
+    check(batch);
 }
 
 #[test]
@@ -183,7 +174,6 @@ fn plz_selects_phrases_and_plain_literals_by_content() {
     }
     let packed = compress(&records);
     assert!(packed[8] > 0);
-    assert!(!plz::direct(&packed));
     assert_eq!(plz::decompress(&packed, records.len()), records);
     assert_eq!(compress(&records), packed);
     case(&mut batch, &records, &packed, true);
@@ -198,7 +188,6 @@ fn plz_selects_phrases_and_plain_literals_by_content() {
         })
         .collect::<Vec<_>>();
     let packed = compress(&small);
-    assert!(plz::direct(&packed));
     assert_eq!(
         u32::from_le_bytes(packed[5..9].try_into().unwrap()) as usize,
         small.len()
@@ -206,7 +195,7 @@ fn plz_selects_phrases_and_plain_literals_by_content() {
     assert!(packed.len() < small.len() * 3 / 8);
     assert_eq!(plz::decompress(&packed, small.len()), small);
     case(&mut batch, &small, &packed, true);
-    check(false, batch);
+    check(batch);
 }
 
 // Single-symbol distributions isolate token, bit and dictionary bounds.
@@ -223,9 +212,7 @@ fn constant_models(buf: &mut Vec<u8>, [ll, ml, distance]: [u8; 3], low: u8, byte
             buf.extend([128 + (slots >> 8) as u8, slots as u8]);
         }
     };
-    for _ in 0..4 {
-        model(ll, 256);
-    }
+    model(ll, 256);
     model(ml, 256);
     for _ in 0..4 {
         model(distance, 256);
@@ -250,7 +237,6 @@ fn plz_phrase_bounds_and_suffixes() {
         b
     };
     let mut full = Vec::new();
-    let mut direct = Vec::new();
     let mut longest = vec![0; 223];
     longest[222] = 0x8001;
     for (packed, n, valid) in [
@@ -267,10 +253,8 @@ fn plz_phrase_bounds_and_suffixes() {
             assert_eq!(plz::decompress(&packed, n), raw);
         }
         case(&mut full, &raw, &packed, valid);
-        case(&mut direct, &raw, &packed, false);
     }
-    check(false, full);
-    check(true, direct);
+    check(full);
 }
 
 #[test]
@@ -299,7 +283,7 @@ fn plz_direct_and_extended_lengths_share_a_wire_value() {
             case(&mut batch, &raw, &block, false);
         }
     }
-    check(false, batch);
+    check(batch);
 }
 
 #[test]
@@ -339,7 +323,7 @@ fn plz_decodes_full_width_extra_bits() {
     assert_eq!(plz::decompress(&packed, size), raw[..size]);
     case(&mut batch, &raw[..size], &packed, true);
     case(&mut batch, &raw[..size], &fields(21), false);
-    check(false, batch);
+    check(batch);
 }
 
 #[test]
@@ -391,8 +375,7 @@ fn plz_rejects_incomplete_or_inconsistent_blocks() {
         case(&mut batch, &raw, &invalid, false);
     }
     case(&mut batch, &raw[1..], &packed, false);
-    check(true, batch.clone());
-    check(false, batch);
+    check(batch);
 }
 
 #[test]
@@ -412,7 +395,6 @@ fn plz_context_tables_cover_all_lanes_and_partial_groups() {
             let bytes = &raw[..8192 + tail];
             let packed = compress(bytes);
             assert_eq!(packed[0], tag);
-            assert!(plz::direct(&packed));
             assert_eq!(plz::decompress(&packed, bytes.len()), bytes);
             case(&mut batch, bytes, &packed, true);
             for len in [12, 27, 31, 64, packed.len() - 17, packed.len() - 1] {
@@ -423,37 +405,7 @@ fn plz_context_tables_cover_all_lanes_and_partial_groups() {
             case(&mut batch, bytes, &invalid, false);
         }
     }
-    check(true, batch.clone());
-    check(false, batch);
-}
-
-#[test]
-fn plz_inline_literals_follow_matches_and_reject_truncated_models() {
-    let mut seed = 73u32;
-    let mut raw = vec![0x67u8];
-    for i in 1..65536 {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let prev = raw[i - 1];
-        raw.push(if i > 100 && i % 29 < 9 {
-            raw[i - 97]
-        } else {
-            (prev.wrapping_add(0x30) & 0xf0) | (seed as u8 & 15)
-        });
-    }
-    let encoded = compress(&raw);
-    assert_eq!(encoded[0], 0x55);
-    assert!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()) >> 8 > 1);
-    assert_eq!(plz::decompress(&encoded, raw.len()), raw);
-    let mut batch = Vec::new();
-    case(&mut batch, &raw, &encoded, true);
-    for end in [32, 267, 268, 384, encoded.len() - 18, encoded.len() - 1] {
-        assert!(plz::try_decompress(&encoded[..end], raw.len()).is_none());
-        case(&mut batch, &raw, &encoded[..end], false);
-    }
-    check(true, batch.clone());
-    check(false, batch);
+    check(batch);
 }
 
 #[test]
@@ -483,6 +435,5 @@ fn plz_two_byte_matches_and_distance_slots() {
         assert_eq!(plz::decompress(&block, raw.len()), raw);
         case(&mut batch, &raw, &block, true);
     }
-    check(true, batch.clone());
-    check(false, batch);
+    check(batch);
 }

@@ -528,7 +528,6 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
             "finder_ms=",
             "initial_parse_ms=",
             "reparse_ms=",
-            "cluster_ms=",
             "rans_emit_ms=",
             "bcj_trial_ms=",
             "shuffle_trial_ms=",
@@ -540,7 +539,6 @@ fn block_local_filters_round_trip_calls_and_embedded_data() {
         assert_eq!(trace.contains("shuffle_saved=0 "), mode == "off", "{trace}");
         if MSVC && jobs == "8" && mode == "auto" {
             assert!(trace.contains("parallel_assets=2 "), "{trace}");
-            assert!(trace.contains("plz_direct=0 "), "{trace}");
         }
         assert_eq!(
             trace.contains("bcj_blocks=0 bcj_saved=0 "),
@@ -796,12 +794,14 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
             "VirtualProtect",
             "FlushInstructionCache",
             "VirtualUnlock",
+            "VirtualAlloc",
+            "VirtualFree",
             "CreateThread",
             "WaitForSingleObject",
             "CloseHandle",
             "GetProcessAffinityMask",
         ];
-        assert_eq!(imports, &expected[..if cap > 1 { 7 } else { 3 }]);
+        assert_eq!(imports, &expected[..if cap > 1 { 9 } else { 5 }]);
         run(&mut program(root.join(&exe), root));
     }
 }

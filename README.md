@@ -173,17 +173,17 @@ If a linker order file or profile places frequently used functions first, set `P
 
 [Adaptive PLZ](src/codec/plz.md) is the only algorithm for static data and code. You can leave `PACKLD_ALGORITHM` unset or set it to `plz`. Only ELF DWARF sections use zlib, through the pure Rust backend of `flate2`, so standard debugging tools can read them.
 
-PLZ adjusts its search depth to the block size and skips backward parsing when matches are sparse. A second backward pass runs only if the first saves enough bytes. The encoder samples data for correlated changes before trying delta shuffle and learns literal groups when fixed Order-1 tables are competitive.
+PLZ adjusts its search depth to the block size and skips backward parsing when matches are sparse. A second backward pass runs only if the first saves enough bytes. The encoder samples data for correlated changes before trying delta shuffle, and separates x86-64 code into instruction, normalized target, and displacement streams (with BCJ filtering for AArch64).
 
-For independent blocks, PLZ can spend up to 0.5% over the smallest eight-byte-aligned stream to reduce decode time. It estimates work from sequence counts, table setup, literal mode and Order-1 escapes. When escapes are frequent, a denser primary table can save extra lookups. The decisions use integer counts and are independent of worker scheduling.
+For independent blocks, PLZ can spend up to 0.5% over the smallest eight-byte-aligned stream to reduce decode time. It estimates work from sequence counts, table setup and literal mode. The decisions use integer counts and are independent of worker scheduling.
 
-With `PACKLD_TRACE=1`, both stages report `finder_ms`, `initial_parse_ms`, `reparse_ms`, `cluster_ms`, `rans_emit_ms`, `bcj_trial_ms` and `shuffle_trial_ms`. These times include nested work and concurrent workers, so they can overlap. Use `prelink_ms` and `image_ms` for elapsed time.
+With `PACKLD_TRACE=1`, both stages report `finder_ms`, `initial_parse_ms`, `reparse_ms`, `rans_emit_ms`, `bcj_trial_ms` and `shuffle_trial_ms`. These times include nested work and concurrent workers, so they can overlap. Use `prelink_ms` and `image_ms` for elapsed time.
 
 Compression settings apply at link time. Cargo can reuse an existing binary when only `PACKLD_*` variables change. Use a fresh target directory for each configuration when comparing builds.
 
-PLZ v5 chooses literal models per block. Inline Order-1 uses the preceding output byte, including bytes produced by matches. Direct and position-based modes can decode four literals at a time using SIMD. Four recent distances and two-byte matches help compress short repeated sequences. Uniform blocks use a two-byte repeat. The encoder counts table overhead and padding and keeps raw blocks when compression saves no space.
+PLZ v5 chooses staged literal models (`DIRECT`, `DELTA`, `POSITION`, `PREVIOUS`) per block and decodes four literals at a time using SIMD C intrinsics (SSE4.1/POPCNT on x86-64, NEON on AArch64, with a scalar fallback on pre-SSE4.1 CPUs). Four recent distances and two-byte matches help compress short repeated sequences. Uniform blocks use a two-byte repeat. The encoder counts table overhead and padding and keeps raw blocks when compression saves no space.
 
-For single-worker PE startup, the linker selects a compact stub when all blocks use raw copies, repeats or dictionary-free direct, position, same-lane or Order-1 literals. This stub omits the worker queue. The image trace reports `plz_direct=1` for this case. The full decoder also supports residual prediction and phrase dictionaries. Both decoders build tables on the stack. Each executable carries its matching decoder, so existing programs need no conversion.
+Each executable carries the unified PLZ decoder, which builds its 14.25 KiB tables on the stack and supports all modes including residual prediction and phrase dictionaries.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

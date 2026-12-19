@@ -370,7 +370,7 @@ pub fn pack(
     if table_size > 65536 {
         return Ok(None);
     }
-    let stub = target.stub(false);
+    let stub = target.stub();
     if !code.fit(
         if library { 0 } else { stub.bytes.len() },
         page_align,
@@ -480,7 +480,6 @@ pub fn pack(
     }
 
     let stats = CodeStats {
-        plz_direct: false,
         bcj_blocks: code.payload.bcj_blocks,
         bcj_saved: code.payload.bcj_saved,
         parallel_assets: 0,

@@ -63,7 +63,6 @@ counters!(
     FINDER,
     INITIAL_PARSE,
     REPARSE,
-    CLUSTER,
     RANS_EMIT,
     BCJ_TRIAL,
     SHUFFLE_TRIAL

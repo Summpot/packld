@@ -12,7 +12,6 @@ const PDATA_DELTA: u32 = 1;
 pub(super) struct Plan {
     pub payload: Vec<u8>,
     pub descriptors: Vec<RestoreSection>,
-    pub direct: bool,
     decode_jobs: usize,
     target: Target,
 }
@@ -37,7 +36,6 @@ impl Plan {
                 filter_kind: 0,
             }],
             payload: code.bytes,
-            direct: decode_jobs == 1 && code.plz_direct,
             decode_jobs,
             target,
         }
@@ -121,11 +119,6 @@ impl Plan {
                     let mut overhead = 32 + alignment + if last { 0 } else { 40 };
                     if protect == RW {
                         overhead += raw / 8 + raw / 128 + 5;
-                        if self.direct && !compressed.plz_direct {
-                            let stub =
-                                |direct| align_up(self.target.stub(direct).bytes.len(), alignment);
-                            overhead += stub(false).saturating_sub(stub(true));
-                        }
                     }
                     if filter == PDATA_DELTA || removed > compressed.bytes.len() + overhead {
                         let extent = if last {
@@ -143,7 +136,6 @@ impl Plan {
                             final_protect: protect,
                             filter_kind: filter,
                         });
-                        self.direct &= compressed.plz_direct;
                         self.payload.extend_from_slice(&compressed.bytes);
                         output.push(Section {
                             virtual_size: extent,

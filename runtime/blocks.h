@@ -2,7 +2,13 @@
 #include <stdint.h>
 #include "early.h"
 
-int packld_decode_v1(uint8_t *, size_t, const uint8_t *, size_t);
+#if defined(__x86_64__) && defined(PACKLD_PLZ_PE)
+#define PK_ABI __attribute__((ms_abi))
+#else
+#define PK_ABI
+#endif
+
+PK_ABI int packld_decode_v1(uint8_t *, size_t, const uint8_t *, size_t);
 
 static inline uint64_t pk_u64(const uint8_t *p) {
     uint64_t v;
@@ -14,7 +20,7 @@ typedef struct {
     uint32_t stored, raw, span, filtered;
 } PkBlock;
 
-typedef void (*PkInverse)(uint8_t *, size_t);
+typedef void (PK_ABI *PkFiltered)(uint8_t *out, size_t raw, const uint8_t *src, size_t stored, void *ctx);
 
 static inline PkBlock pk_read_block(const uint8_t *src, size_t src_left, size_t out_left) {
     if (src_left < 8) {
@@ -32,14 +38,14 @@ static inline PkBlock pk_read_block(const uint8_t *src, size_t src_left, size_t 
 }
 
 static inline __attribute__((always_inline)) void pk_unpack_block(
-    uint8_t *out, const uint8_t *src, PkBlock block, PkInverse inverse
+    uint8_t *out, const uint8_t *src, PkBlock block, PkFiltered filtered, void *ctx
 ) {
     if (block.stored == block.raw) {
         PACKLD_COPY(out, src + 8, block.raw);
+    } else if (block.filtered) {
+        filtered(out, block.raw, src + 8, block.stored, ctx);
     } else if (!packld_decode_v1(out, block.raw, src + 8, block.stored)) {
         __builtin_trap();
-    } else if (block.filtered) {
-        inverse(out, block.raw);
     }
 }
 
@@ -48,11 +54,12 @@ static void pk_unpack_blocks(
     size_t out_size,
     const uint8_t *src,
     size_t src_len,
-    PkInverse inverse
+    PkFiltered filtered,
+    void *ctx
 ) {
     while (src_len) {
         PkBlock block = pk_read_block(src, src_len, out_size);
-        pk_unpack_block(out, src, block, inverse);
+        pk_unpack_block(out, src, block, filtered, ctx);
         src += block.span;
         src_len -= block.span;
         out += block.raw;

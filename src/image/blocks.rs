@@ -2,7 +2,7 @@
 //! bytes. The high bit of the stored size marks a filtered compressed block.
 use super::CODE_BLOCK_SIZE;
 use crate::{
-    codec::{self, Filter},
+    codec::{self},
     config::Bcj,
     pack::Target,
 };
@@ -10,23 +10,28 @@ use rayon::prelude::*;
 
 pub(super) struct Payload {
     pub bytes: Vec<u8>,
-    pub plz_direct: bool,
     pub bcj_blocks: usize,
     pub bcj_saved: usize,
 }
 
 pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> Payload {
     let try_bcj = bcj != Bcj::Off;
-    let transform: Filter = if target.arm() { arm_bl } else { x86_call };
     // A single decoder can use a longer history without reducing the
     // number of work items available to parallel startup.
     let block_size = if jobs == 1 { 1 << 20 } else { CODE_BLOCK_SIZE };
     let parts = input
         .par_chunks(block_size)
-        .map(|block| codec::encode_block(block, try_bcj.then_some(transform)))
+        .map(|block| {
+            if !try_bcj {
+                codec::encode_block(block, None)
+            } else if target.arm() {
+                codec::encode_block(block, Some(arm_bl))
+            } else {
+                codec::encode_split3(block, x86_split3)
+            }
+        })
         .collect::<Vec<_>>();
     let total = parts.iter().map(|b| b.span()).sum();
-    let plz_direct = parts.iter().all(|b| b.plz_direct());
     let mut bytes = Vec::with_capacity(total);
     let mut bcj_blocks = 0;
     let mut bcj_saved = 0;
@@ -39,46 +44,70 @@ pub(super) fn compress(input: &[u8], target: Target, bcj: Bcj, jobs: usize) -> P
     }
     Payload {
         bytes,
-        plz_direct,
         bcj_blocks,
         bcj_saved,
     }
 }
 
-// Consume the complete operand even outside the signed 25-bit window.
-// Neither scan can then mistake a rewritten byte for a nested opcode.
-fn x86_call(bytes: &mut [u8]) -> bool {
-    let mut changed = false;
+// Prefix-free x86-64 stream separation matching runtime/bcj.c:
+// - targets (BCJ-normalized): E8, FF 15/25, REX + {8d,8b,89,3b,39} + RIP-relative ModRM
+// - disps (raw 4-byte): E9, 0F 80..8F, REX + {8d,8b,89,3b,39} + [reg+disp32] ModRM
+// Prefix bytes stay in `main`, guaranteeing a lossless bijection on any byte stream.
+fn match_x86(s: &[u8]) -> Option<(usize, bool)> {
+    match s {
+        [0xe8, _, _, _, _, ..] => Some((1, true)),
+        [0xe9, _, _, _, _, ..] => Some((1, false)),
+        [0x0f, 0x80..=0x8f, _, _, _, _, ..] => Some((2, false)),
+        [0xff, 0x15 | 0x25, _, _, _, _, ..] => Some((2, true)),
+        [
+            0x40..=0x4f,
+            0x8d | 0x8b | 0x89 | 0x3b | 0x39,
+            m,
+            _,
+            _,
+            _,
+            _,
+            ..,
+        ] if m & 0xc7 == 5 => Some((3, true)),
+        [
+            0x40..=0x4f,
+            0x8d | 0x8b | 0x89 | 0x3b | 0x39,
+            m,
+            _,
+            _,
+            _,
+            _,
+            ..,
+        ] if (m & 0xc0) == 0x80 && (m & 7) != 4 => Some((3, false)),
+        _ => None,
+    }
+}
+
+fn x86_split3(bytes: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut main = Vec::with_capacity(bytes.len());
+    let mut targets = Vec::new();
+    let mut disps = Vec::new();
     let mut pos = 0;
-    while pos + 5 <= bytes.len() {
-        pos += match &bytes[pos..] {
-            [0xe8, ..] => 5,
-            [0xff, 0x15 | 0x25, _, _, _, _, ..] => 6,
-            [
-                0x40..=0x4f,
-                0x8d | 0x8b | 0x89 | 0x3b | 0x39,
-                m,
-                _,
-                _,
-                _,
-                _,
-                ..,
-            ] if m & 0xc7 == 5 => 7,
-            _ => {
-                pos += 1;
-                continue;
+    while pos < bytes.len() {
+        if let Some((p, is_target)) = match_x86(&bytes[pos..]) {
+            main.extend_from_slice(&bytes[pos..pos + p]);
+            pos += p + 4;
+            let mut v = u32::from_le_bytes(bytes[pos - 4..pos].try_into().unwrap());
+            if is_target {
+                if v.wrapping_add(1 << 24) < 1 << 25 {
+                    let target = v.wrapping_add(pos as u32);
+                    v = (((target << 7) as i32) >> 7) as u32;
+                }
+                targets.extend_from_slice(&v.to_le_bytes());
+            } else {
+                disps.extend_from_slice(&v.to_le_bytes());
             }
-        };
-        let field = &mut bytes[pos - 4..pos];
-        let v = u32::from_le_bytes(field[..].try_into().unwrap());
-        if v.wrapping_add(1 << 24) < 1 << 25 {
-            let target = v.wrapping_add(pos as u32);
-            let signed = ((target << 7) as i32) >> 7;
-            field.copy_from_slice(&signed.to_le_bytes());
-            changed = true;
+        } else {
+            main.push(bytes[pos]);
+            pos += 1;
         }
     }
-    changed
+    (main, targets, disps)
 }
 
 // B/BL use instruction units. ADRP splits its page displacement between
@@ -129,7 +158,6 @@ mod tests {
     fn random_blocks_round_trip_through_runtime_inverses() {
         use std::{fs, process::Command};
         let tmp = tempfile::tempdir().unwrap();
-        let exe = tmp.path().join("bcj.exe");
         let input = tmp.path().join("input");
         let output = tmp.path().join("output");
         let mut seed = 0x87cdb62bu32;
@@ -139,10 +167,10 @@ mod tests {
             seed ^= seed << 5;
             seed as u8
         };
-        for (arm, asm) in [(false, false), (true, false), (false, true)] {
-            if asm && !cfg!(target_arch = "x86_64") {
-                continue;
-            }
+        for arm in [false, true] {
+            let exe = tmp
+                .path()
+                .join(if arm { "bcj_arm.exe" } else { "bcj_x86.exe" });
             let mut cc = Command::new(std::env::var_os("PACKLD_CLANG").unwrap_or("clang".into()));
             if cfg!(target_env = "msvc") {
                 let arch = std::env::consts::ARCH;
@@ -153,9 +181,7 @@ mod tests {
                     }
                 }
             }
-            cc.arg(if asm {
-                "-DPACKLD_TEST_ASM_BCJ"
-            } else if arm {
+            cc.arg(if arm {
                 "-DPACKLD_TEST_ARM_BCJ"
             } else {
                 "-DPACKLD_TEST_X86_BCJ"
@@ -163,12 +189,9 @@ mod tests {
             assert!(
                 cc.args([
                     "-O2",
+                    "-Iruntime",
                     "-D_CRT_SECURE_NO_WARNINGS",
-                    if asm {
-                        "runtime/bcj_x86_64.S"
-                    } else {
-                        "runtime/bcj.c"
-                    },
+                    "runtime/bcj.c",
                     "tests/fixtures/c/bcj.c",
                     "-o"
                 ])
@@ -186,14 +209,21 @@ mod tests {
                         continue;
                     }
                     let start = (random() % 16) as usize;
-                    let op: &[u8] = match i % 4 {
+                    let op: &[u8] = match i % 7 {
                         0 => &[0xe8],
-                        1 => &[0xff, 0x15],
-                        2 => &[0xff, 0x25],
-                        _ => &[
+                        1 => &[0xe9],
+                        2 => &[0x0f, 0x80 | (random() & 15)],
+                        3 => &[0xff, 0x15],
+                        4 => &[0xff, 0x25],
+                        5 => &[
                             0x40 | (random() & 15),
                             [0x8d, 0x8b, 0x89, 0x3b, 0x39][i % 5],
                             5 | (random() & 0x38),
+                        ],
+                        _ => &[
+                            0x40 | (random() & 15),
+                            [0x8d, 0x8b, 0x89, 0x3b, 0x39][i % 5],
+                            0x80 | (random() & 0x38) | ([0, 1, 2, 3, 5, 6, 7][i % 7]),
                         ],
                     };
                     chunk[start..start + op.len()].copy_from_slice(op);
@@ -202,11 +232,19 @@ mod tests {
                 original.extend_from_slice(&bytes);
                 if arm {
                     arm_bl(&mut bytes);
+                    encoded.extend_from_slice(&(len as u32).to_le_bytes());
+                    encoded.extend_from_slice(&bytes);
                 } else {
-                    x86_call(&mut bytes);
+                    let (m, t, d) = x86_split3(&bytes);
+                    assert_eq!(m.len() + t.len() + d.len(), len);
+                    encoded.extend_from_slice(&(len as u32).to_le_bytes());
+                    encoded.extend_from_slice(&(m.len() as u32).to_le_bytes());
+                    encoded.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                    encoded.extend_from_slice(&(d.len() as u32).to_le_bytes());
+                    encoded.extend_from_slice(&m);
+                    encoded.extend_from_slice(&t);
+                    encoded.extend_from_slice(&d);
                 }
-                encoded.extend_from_slice(&(len as u32).to_le_bytes());
-                encoded.extend_from_slice(&bytes);
             }
             fs::write(&input, encoded).unwrap();
             assert!(
@@ -222,19 +260,22 @@ mod tests {
             assert_eq!(
                 restored.iter().zip(original).position(|(&a, b)| a != b),
                 None,
-                "arm={arm} asm={asm}"
+                "arm={arm}"
             );
         }
     }
 
     #[test]
     fn rip_relative_and_adrp_wrap_at_operand_boundaries() {
-        let mut x86 = [
+        let x86 = [
             0x4f, 0x89, 0x3d, 0xff, 0xff, 0xff, 0, 0xff, 0x25, 0xf3, 0xff, 0xff, 0xff,
         ];
-        assert!(x86_call(&mut x86));
-        assert_eq!(&x86[3..7], &0xff00_0006u32.to_le_bytes());
-        assert_eq!(&x86[9..], &[0; 4]);
+        let (m, t, d) = x86_split3(&x86);
+        assert_eq!(m, [0x4f, 0x89, 0x3d, 0xff, 0x25]);
+        assert_eq!(&t[0..4], &0xff00_0006u32.to_le_bytes());
+        assert_eq!(&t[4..8], &[0; 4]);
+        assert!(d.is_empty());
+
         let mut arm = vec![0; 4096];
         arm.extend_from_slice(&0xf0ff_ffffu32.to_le_bytes());
         assert!(arm_bl(&mut arm));
@@ -243,18 +284,18 @@ mod tests {
 
     #[test]
     fn x86_skips_nested_opcodes_and_leaves_partial_operands_untouched() {
-        let mut bytes = [
+        let bytes = [
             0xe8, 0xff, 0xff, 0xff, 0, // wraps to negative
-            0xe8, 0xe8, 0, 0, 0x7f, // invalid high byte
-            0xe8, 0xe8, 0, 0, 0xff, // nested candidate
-            0xe8, 0, 0, 0, // truncated
+            0xe8, 0xe8, 0, 0, 0x7f, // invalid high byte -> kept verbatim in targets
+            0xe8, 0xe8, 0, 0, 0xff, // nested candidate -> wraps
+            0xe8, 0, 0, 0, // truncated -> kept in main
         ];
-        let original = bytes;
-        assert!(x86_call(&mut bytes));
-        assert_eq!(&bytes[1..5], &0xff00_0004u32.to_le_bytes());
-        assert_eq!(&bytes[5..10], &original[5..10]);
-        assert_eq!(&bytes[11..15], &0xff00_00f7u32.to_le_bytes());
-        assert_eq!(&bytes[15..], &original[15..]);
+        let (m, t, d) = x86_split3(&bytes);
+        assert_eq!(m, [0xe8, 0xe8, 0xe8, 0xe8, 0, 0, 0]);
+        assert_eq!(&t[0..4], &0xff00_0004u32.to_le_bytes());
+        assert_eq!(&t[4..8], &[0xe8, 0, 0, 0x7f]);
+        assert_eq!(&t[8..12], &0xff00_00f7u32.to_le_bytes());
+        assert!(d.is_empty());
     }
 
     #[test]
@@ -271,32 +312,6 @@ mod tests {
             [0x9400_0000, 0x9400_0000, 0x1400_0001, 0x9400_0003]
         );
         assert_eq!(tail, [1, 2, 3]);
-    }
-
-    #[test]
-    fn plz_direct_requires_every_block_to_fit_the_subset() {
-        let encode = |bytes: &[u8]| compress(bytes, Target::WindowsX64, Bcj::Off, 2);
-        let mut seed = 17u32;
-        let mut input = (0..CODE_BLOCK_SIZE)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                seed as u8
-            })
-            .collect::<Vec<_>>();
-        input.resize(CODE_BLOCK_SIZE * 2, 0);
-        let direct = encode(&input);
-        assert!(direct.plz_direct);
-        assert_eq!(direct.bytes.len(), 8 + CODE_BLOCK_SIZE + 16);
-        for n in 0..4096 {
-            input.extend_from_slice(
-                format!("key={n:05} parent={} value={n:05}\n", n % 73).as_bytes(),
-            );
-        }
-        let full = encode(&input);
-        assert!(!full.plz_direct);
-        assert!(full.bytes.starts_with(&direct.bytes));
     }
 
     #[test]
@@ -328,9 +343,9 @@ mod tests {
         assert_eq!(filtered.bcj_blocks, 1);
         assert_eq!(plain.bytes.len() - filtered.bytes.len(), filtered.bcj_saved);
         assert_eq!(filtered.bytes, pack(Bcj::On, 8).bytes);
-        // Repeated E8 00 00 00 00 occupies more space after conversion.
+        // Repeated E8 00 00 00 00 compresses better unfiltered than after normalization.
         let calls = [0xe8, 0, 0, 0, 0].repeat(8192);
-        let b = codec::encode_block(&calls, Some(x86_call));
+        let b = codec::encode_split3(&calls, x86_split3);
         assert_eq!(b.saved, 0);
         let mut bytes = Vec::new();
         b.append_to(&mut bytes);

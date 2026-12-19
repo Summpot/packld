@@ -87,7 +87,6 @@ impl RestoreSection {
 
 #[derive(Debug)]
 pub struct CodeStats {
-    pub plz_direct: bool,
     pub raw: u64,
     pub packed: u64,
     pub saved: u64,

@@ -1,7 +1,7 @@
 //! Match selection for PLZ blocks.
 use super::{
-    ALIGN_LOG, ALIGNED, DELTA, LITERAL_LOG, ORDER1, RECENT, SEQUENCE_LOG, Table, context,
-    distance_code, encoder, previous_byte, remember,
+    ALIGN_LOG, ALIGNED, DELTA, LITERAL_LOG, RECENT, SEQUENCE_LOG, Table, context, distance_code,
+    encoder, remember,
 };
 
 use std::cell::Cell;
@@ -375,24 +375,17 @@ fn prices(table: &Table, log: u32) -> [u32; 256] {
 }
 
 pub(super) struct Prices {
-    ll: [[u32; 256]; 4],
+    ll: [u32; 256],
     ml: [u32; 256],
     distance: [[u32; 256]; 4],
     align: [u32; 256],
     literal: Vec<[u32; 256]>,
-    map: [u8; 256],
     mode: u8,
     history: Vec<[usize; 4]>,
 }
 
 impl Prices {
-    pub(super) fn new(
-        tables: &[Table],
-        bytes: &[Table],
-        mode: u8,
-        parsed: &[Sequence],
-        map: [u8; 256],
-    ) -> Self {
+    pub(super) fn new(tables: &[Table], bytes: &[Table], mode: u8, parsed: &[Sequence]) -> Self {
         let mut recent = RECENT;
         let history = parsed
             .iter()
@@ -403,28 +396,11 @@ impl Prices {
             })
             .collect();
         Self {
-            ll: std::array::from_fn(|i| prices(&tables[i], SEQUENCE_LOG)),
-            ml: prices(&tables[4], SEQUENCE_LOG),
-            distance: std::array::from_fn(|i| prices(&tables[5 + i], SEQUENCE_LOG)),
-            align: prices(&tables[9], ALIGN_LOG),
-            literal: if mode == ORDER1 {
-                let fallback = prices(bytes.last().unwrap(), LITERAL_LOG);
-                bytes[..bytes.len() - 1]
-                    .iter()
-                    .map(|t| {
-                        let mut row = prices(t, 8);
-                        for i in 0..256 {
-                            if i == 255 || t[i].1 == 0 {
-                                row[i] = row[255] + fallback[i];
-                            }
-                        }
-                        row
-                    })
-                    .collect()
-            } else {
-                bytes.iter().map(|t| prices(t, LITERAL_LOG)).collect()
-            },
-            map,
+            ll: prices(&tables[0], SEQUENCE_LOG),
+            ml: prices(&tables[1], SEQUENCE_LOG),
+            distance: std::array::from_fn(|i| prices(&tables[2 + i], SEQUENCE_LOG)),
+            align: prices(&tables[6], ALIGN_LOG),
+            literal: bytes.iter().map(|t| prices(t, LITERAL_LOG)).collect(),
             mode,
             history,
         }
@@ -528,11 +504,7 @@ impl Finder<'_> {
                 } else {
                     b
                 };
-                let model = if prices.mode == ORDER1 {
-                    (prices.map[previous_byte(self.bytes, i) as usize] & 15) as usize
-                } else {
-                    context(prices.mode, literals.len(), literals)
-                };
+                let model = context(prices.mode, literals.len(), literals);
                 prefix.push(prefix[i] + prices.literal[model][symbol as usize]);
                 if i - start < s.literals as usize {
                     literals.push(b);
@@ -556,8 +528,7 @@ impl Finder<'_> {
         }
         let mut bound = [u32::MAX; 22];
         for w in (4..=20).rev() {
-            bound[w] = bound[w + 1]
-                .min(prices.ll.iter().map(|t| t[12 + w]).min().unwrap() + BIT * w as u32);
+            bound[w] = bound[w + 1].min(prices.ll[12 + w] + BIT * w as u32);
         }
         suffix.insert(n, 0);
         let terminal = prefix[n] + prices.ml[0] + prices.distance[2][0];
@@ -618,8 +589,7 @@ impl Finder<'_> {
                 let value = score[0].saturating_add(prefix[i]);
                 matches.insert(i, value);
                 cheapest = cheapest.min(value);
-                let ll =
-                    &prices.ll[(prices.map[previous_byte(self.bytes, i) as usize] >> 4) as usize];
+                let ll = &prices.ll;
                 let mut best = score[1].saturating_add(prefix[i] + ll[0]);
                 choice[i] = i as u32;
                 let mut l = 1;
@@ -704,13 +674,12 @@ mod tests {
             distance: 1,
         }];
         let mut model = Prices {
-            ll: [[0; 256]; 4],
+            ll: [0; 256],
             ml: [0; 256],
             distance: [[0; 256]; 4],
             align: [0; 256],
-            literal: vec![[8 * BIT; 256]; 16],
-            map: std::array::from_fn(|i| (i >> 4) as u8),
-            mode: ORDER1,
+            literal: vec![[8 * BIT; 256]],
+            mode: super::super::DIRECT,
             history: vec![RECENT],
         };
         let pair = finder.reparse(&model, &seed);
@@ -719,7 +688,7 @@ mod tests {
             (32, 2, 32)
         );
         model.align[0] = 10 * BIT;
-        model.literal[1][0] = BIT;
+        model.literal[0][0] = BIT;
         let literals = finder.reparse(&model, &seed);
         assert_eq!((literals[0].literals, literals[0].matched), (34, 0));
     }

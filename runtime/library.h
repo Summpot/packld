@@ -1,9 +1,18 @@
 // Native AOT shared objects restore code before any application constructors.
 #include "icache.h"
-#include "bcj.c"
 
 extern void *malloc(size_t);
 extern void free(void *);
+static PK_ABI void *pk_scratch_alloc(void *ctx, size_t len) {
+    (void)ctx;
+    return PACKLD_IMPORT(malloc)(len);
+}
+static PK_ABI void pk_scratch_free(void *ctx, void *ptr, size_t len) {
+    (void)ctx;
+    (void)len;
+    PACKLD_IMPORT(free)(ptr);
+}
+#include "bcj.c"
 #ifdef PACKLD_AOT_ZIG
 // Zig omits the CRT _init and rejects -Wl,-init. Use the first init_array
 // slot, which also works on musl targets that ignore DT_INIT.
@@ -49,7 +58,7 @@ void packld_aot_init(void) {
 #else
         if (PACKLD_IMPORT(mprotect)(text, mapped, 3 /* READ | WRITE */)) __builtin_trap();
 #endif
-        pk_unpack_blocks(text, raw, copy, stored, pk_unbcj);
+        pk_unpack_blocks(text, raw, copy, stored, pk_unbcj, NULL);
         pk_flush_icache((uintptr_t)text, raw);
         if (PACKLD_IMPORT(mprotect)(text, mapped, 5 /* READ | EXEC */)) __builtin_trap();
         PACKLD_IMPORT(free)(copy);

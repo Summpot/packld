@@ -1,9 +1,14 @@
 // Inverse of src/image/blocks.rs.
 #include <stdint.h>
 #include <stddef.h>
+#include "blocks.h"
 
 #if (defined(__aarch64__) && !defined(PACKLD_TEST_X86_BCJ)) || defined(PACKLD_TEST_ARM_BCJ)
-void pk_unbcj(uint8_t *p, size_t len) {
+PK_ABI void pk_unbcj(uint8_t *p, size_t len, const uint8_t *src, size_t stored, void *ctx) {
+    (void)ctx;
+    if (src && !packld_decode_v1(p, len, src, stored)) {
+        __builtin_trap();
+    }
     for (size_t i = 0; i < len / 4; ++i) {
         uint32_t pos = (uint32_t)i;
         uint32_t v;
@@ -26,51 +31,150 @@ void pk_unbcj(uint8_t *p, size_t len) {
 
 static inline unsigned candidates(const uint8_t *p) {
     __m128i b = _mm_loadu_si128((const __m128i *)p);
-    __m128i rex = _mm_cmpeq_epi8(_mm_and_si128(b, _mm_set1_epi8(-16)), _mm_set1_epi8(0x40));
-    __m128i call = _mm_cmpeq_epi8(b, _mm_set1_epi8((char)0xe8));
-    __m128i indirect = _mm_cmpeq_epi8(b, _mm_set1_epi8(-1));
-    return (unsigned)_mm_movemask_epi8(_mm_or_si128(rex, _mm_or_si128(call, indirect)));
+    __m128i rex = _mm_cmpeq_epi8(_mm_and_si128(b, _mm_set1_epi8((char)0xf0)), _mm_set1_epi8(0x40));
+    __m128i jmp = _mm_cmpeq_epi8(_mm_and_si128(b, _mm_set1_epi8((char)0xfe)), _mm_set1_epi8((char)0xe8));
+    __m128i jcc = _mm_cmpeq_epi8(b, _mm_set1_epi8(0x0f));
+    __m128i ind = _mm_cmpeq_epi8(b, _mm_set1_epi8((char)0xff));
+    return (unsigned)_mm_movemask_epi8(
+        _mm_or_si128(_mm_or_si128(rex, jmp), _mm_or_si128(jcc, ind)));
 }
 #endif
 
-static inline size_t restore(uint8_t *p, size_t i, size_t left) {
-    size_t next;
-    if (p[i] == 0xe8) {
-        next = i + 5;
-    } else if (p[i] == 0xff && left >= 6 && (p[i+1] == 0x15 || p[i+1] == 0x25)) {
-        next = i + 6;
-    } else if ((p[i] & 0xf0) == 0x40 && left >= 7 && (p[i+2] & 0xc7) == 5) {
-        uint8_t op = p[i+1];
-        if (op != 0x8d && op != 0x8b && op != 0x89 && op != 0x3b && op != 0x39)
-            return i + 1;
-        next = i + 7;
-    } else {
-        return i + 1;
-    }
+static inline uint32_t pk_u32(const uint8_t *p) {
     uint32_t v;
-    __builtin_memcpy_inline(&v, p + next - 4, 4);
-    if (v + 0x01000000u < 0x02000000u) {
-        v = (uint32_t)((int32_t)((v - (uint32_t)next) << 7) >> 7);
-        __builtin_memcpy_inline(p + next - 4, &v, 4);
-    }
-    return next;
+    __builtin_memcpy_inline(&v, p, 4);
+    return v;
 }
 
-void pk_unbcj(uint8_t *p, size_t len) {
-    size_t i = 0;
-#ifdef __x86_64__
-    // Leave six bytes for a RIP-relative operand at the last lane. Discard
-    // all hits within a consumed instruction, even across a vector boundary.
-    while (len - i >= 22) {
-        size_t base = i;
-        unsigned hits = candidates(p + base);
-        while (hits) {
-            i = restore(p, base + __builtin_ctz(hits), 7);
-            hits &= ~0u << (i - base);
-        }
-        if (i < base + 16) i = base + 16;
+static inline void pk_unpack_sub(uint8_t *dst, size_t raw, const uint8_t *src, size_t stored) {
+    if (!raw) {
+        if (stored) __builtin_trap();
+        return;
     }
+    if (stored == raw) {
+        PACKLD_COPY(dst, src, raw);
+    } else if (!stored || stored > raw || !packld_decode_v1(dst, raw, src, stored)) {
+        __builtin_trap();
+    }
+}
+
+// Prefix-free match for x86-64 stream separation:
+// 1 = BCJ target (E8, FF 15/25, REX + op + RIP-relative ModRM)
+// 2 = raw disp32 (E9, 0F 80..8F, REX + op + [reg+disp32] ModRM)
+static inline int match_x64(const uint8_t *out, size_t mpos, size_t opos, size_t raw, size_t *plen) {
+    uint8_t b0 = out[mpos];
+    size_t left = raw - opos;
+    if ((b0 & 0xf0u) == 0x40u) {
+        if (left >= 7 && mpos + 2 < raw) {
+            uint8_t op = out[mpos + 1];
+            if (op == 0x8d || op == 0x8b || op == 0x89 || op == 0x3b || op == 0x39) {
+                uint8_t m = out[mpos + 2];
+                if ((m & 0xc7u) == 5u) { *plen = 3; return 1; }
+                if ((m & 0xc0u) == 0x80u && (m & 7u) != 4u) { *plen = 3; return 2; }
+            }
+        }
+    } else if (b0 == 0xe8) {
+        if (left >= 5) { *plen = 1; return 1; }
+    } else if (b0 == 0xe9) {
+        if (left >= 5) { *plen = 1; return 2; }
+    } else if (b0 == 0x0f) {
+        if (left >= 6 && mpos + 1 < raw && (uint8_t)(out[mpos + 1] - 0x80u) < 16u) {
+            *plen = 2;
+            return 2;
+        }
+    } else if (b0 == 0xff) {
+        if (left >= 6 && mpos + 1 < raw && (out[mpos + 1] == 0x15 || out[mpos + 1] == 0x25)) {
+            *plen = 2;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+PK_ABI void pk_unsplit_x64(
+    uint8_t *out, size_t raw, size_t m_raw,
+    const uint8_t *t_buf, size_t t_raw,
+    const uint8_t *d_buf, size_t d_raw
+) {
+    size_t opos = 0, mpos = raw - m_raw;
+    const uint8_t *tp = t_buf, *t_end = t_buf + t_raw;
+    const uint8_t *dp = d_buf, *d_end = d_buf + d_raw;
+    while (mpos < raw) {
+#ifdef __x86_64__
+        while (mpos + 16 <= raw) {
+            unsigned hits = candidates(out + mpos);
+            if (!hits) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(out + mpos));
+                _mm_storeu_si128((__m128i *)(out + opos), v);
+                opos += 16;
+                mpos += 16;
+                continue;
+            }
+            unsigned skip = (unsigned)__builtin_ctz(hits);
+            for (unsigned k = 0; k < skip; ++k) out[opos + k] = out[mpos + k];
+            opos += skip;
+            mpos += skip;
+            break;
+        }
+        if (mpos >= raw) break;
 #endif
-    while (len - i >= 5) i = restore(p, i, len - i);
+        size_t plen = 0;
+        int kind = match_x64(out, mpos, opos, raw, &plen);
+        if (!kind) {
+            out[opos++] = out[mpos++];
+            continue;
+        }
+        for (size_t k = 0; k < plen; ++k) out[opos + k] = out[mpos + k];
+        mpos += plen;
+        opos += plen + 4;
+        uint32_t v;
+        if (kind == 1) {
+            if ((size_t)(t_end - tp) < 4) __builtin_trap();
+            v = pk_u32(tp);
+            tp += 4;
+            if (v + 0x01000000u < 0x02000000u) {
+                v = (uint32_t)((int32_t)((v - (uint32_t)opos) << 7) >> 7);
+            }
+        } else {
+            if ((size_t)(d_end - dp) < 4) __builtin_trap();
+            v = pk_u32(dp);
+            dp += 4;
+        }
+        __builtin_memcpy_inline(out + opos - 4, &v, 4);
+    }
+    if (opos != raw || mpos != raw || tp != t_end || dp != d_end) {
+        __builtin_trap();
+    }
+}
+
+#ifndef PACKLD_AOT_LIBRARY
+__attribute__((visibility("hidden"))) PK_ABI void *pk_scratch_alloc(void *ctx, size_t len);
+__attribute__((visibility("hidden"))) PK_ABI void pk_scratch_free(void *ctx, void *ptr, size_t len);
+#endif
+
+PK_ABI void pk_unbcj(uint8_t *out, size_t raw, const uint8_t *src, size_t stored, void *ctx) {
+    if (stored < 24) __builtin_trap();
+    uint32_t m_raw = pk_u32(src + 0), m_stored = pk_u32(src + 4);
+    uint32_t t_raw = pk_u32(src + 8), t_stored = pk_u32(src + 12);
+    uint32_t d_raw = pk_u32(src + 16), d_stored = pk_u32(src + 20);
+    if ((t_raw & 3u) || (d_raw & 3u) || t_raw > raw || d_raw > raw - t_raw ||
+        m_raw != raw - t_raw - d_raw ||
+        m_stored > stored - 24 || t_stored > stored - 24 - m_stored ||
+        d_stored != stored - 24 - m_stored - t_stored) {
+        __builtin_trap();
+    }
+    const uint8_t *p = src + 24;
+    pk_unpack_sub(out + (raw - m_raw), m_raw, p, m_stored);
+    p += m_stored;
+    size_t td_raw = (size_t)t_raw + (size_t)d_raw;
+    uint8_t *scratch = NULL;
+    if (td_raw) {
+        scratch = (uint8_t *)pk_scratch_alloc(ctx, td_raw);
+        if (!scratch) __builtin_trap();
+        pk_unpack_sub(scratch, t_raw, p, t_stored);
+        pk_unpack_sub(scratch + t_raw, d_raw, p + t_stored, d_stored);
+    }
+    pk_unsplit_x64(out, raw, m_raw, scratch, t_raw, scratch ? scratch + t_raw : NULL, d_raw);
+    if (scratch) pk_scratch_free(ctx, scratch, td_raw);
 }
 #endif

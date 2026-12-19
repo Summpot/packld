@@ -9,6 +9,8 @@
 
 typedef int(PK_MS_ABI *fn_VirtualProtect)(void *, size_t, uint32_t, uint32_t *);
 typedef int(PK_MS_ABI *fn_FlushInstructionCache)(void *, const void *, size_t);
+typedef void *(PK_MS_ABI *fn_VirtualAlloc)(void *, size_t, uint32_t, uint32_t);
+typedef int(PK_MS_ABI *fn_VirtualFree)(void *, size_t, uint32_t);
 
 typedef uint32_t(PK_MS_ABI *fn_ThreadProc)(void *);
 typedef void *(PK_MS_ABI *fn_CreateThread)(void *, size_t, fn_ThreadProc, void *, uint32_t, uint32_t *);
@@ -22,6 +24,8 @@ typedef struct {
     fn_VirtualProtect virtual_protect;
     fn_FlushInstructionCache flush_icache;
     int(PK_MS_ABI *virtual_unlock)(void *, size_t);
+    fn_VirtualAlloc virtual_alloc;
+    fn_VirtualFree virtual_free;
     fn_CreateThread create_thread;
     fn_WaitForSingleObject wait;
     fn_CloseHandle close_handle;
@@ -29,6 +33,8 @@ typedef struct {
     void *iat_end;
 } PkMeta;
 
+#define MEM_COMMIT_RESERVE 0x3000u
+#define MEM_RELEASE 0x8000u
 #define PAGE_READONLY 0x02u
 #define PAGE_READWRITE 0x04u
 #define PAGE_EXECUTE_READ 0x20u
@@ -39,6 +45,7 @@ typedef struct {
 // All PE section lengths fit in 32 bits. Claim the compressed and raw offsets
 // as a pair so no worker ever needs to wait for a preceding block to finish.
 typedef struct {
+    PkMeta *meta;
     const PkRestoreSection *sections;
     const uint8_t *payload;
     uint8_t *base;
@@ -48,6 +55,17 @@ typedef struct {
     uint32_t asset_pos;
     uint64_t cursor[96]; // PE section limit, enforced by the packer
 } PkQueue;
+
+__attribute__((visibility("hidden"))) PK_ABI void *pk_scratch_alloc(void *ctx, size_t len) {
+    PkMeta *meta = ctx;
+    return meta->virtual_alloc(NULL, len, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+}
+
+__attribute__((visibility("hidden"))) PK_ABI void pk_scratch_free(void *ctx, void *ptr, size_t len) {
+    (void)len;
+    PkMeta *meta = ctx;
+    meta->virtual_free(ptr, 0, MEM_RELEASE);
+}
 
 // Run the independent asset records first so that the smaller code
 // blocks can balance out different record sizes. Addresses in the stream
@@ -67,7 +85,7 @@ static void pk_assets(PkQueue *q) {
             if (info & (UINT64_C(1) << 62)) __builtin_trap();
             size_t size = info & ~(UINT64_C(1) << 63);
             uint8_t *out = (uint8_t *)(uintptr_t)pk_u64(record);
-            pk_unpack_blocks(out, size, record + 24, len, pk_unshuffle);
+            pk_unpack_blocks(out, size, record + 24, len, pk_unpack_shuffled, NULL);
         }
     }
 }
@@ -92,7 +110,7 @@ static uint32_t PK_MS_ABI pk_worker(void *arg) {
             if (__atomic_compare_exchange_n(
                     &q->cursor[i], &cur, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
                 uint8_t *out = q->base + s->target_rva + s->native_prefix;
-                pk_unpack_block(out + written, src, block, pk_unbcj);
+                pk_unpack_block(out + written, src, block, pk_unbcj, q->meta);
             }
         }
     }
@@ -128,17 +146,14 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     const PkRestoreSection *sections = (const PkRestoreSection *)(payload + cfg->payload_size);
     const PkRestoreSection *code = sections;
     uint32_t old;
-#ifdef PACKLD_STUB_SINGLE
-    const uint32_t first = 0;
-#else
-    const uint32_t first = 1;
     // Each destination is a disjoint page run in an original section.
-    for (uint32_t i = first; i < cfg->section_count; ++i)
+    for (uint32_t i = 1; i < cfg->section_count; ++i)
         pk_prepare(meta, base, &sections[i]);
     unsigned n = pk_jobs(meta, cfg->decode_jobs);
     // A parallel image can still start on one CPU. The entry thread must
     // drain both queues even if no helper can be started.
     PkQueue q = {
+        .meta = meta,
         .sections = sections,
         .payload = payload,
         .base = base,
@@ -158,14 +173,9 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
         if (meta->wait(handles[i], UINT32_MAX) != 0) __builtin_trap();
         meta->close_handle(handles[i]);
     }
-#endif
-    for (uint32_t i = first; i < cfg->section_count; ++i) {
+    for (uint32_t i = 1; i < cfg->section_count; ++i) {
         const PkRestoreSection *s = &sections[i];
         uint8_t *out = base + s->target_rva + s->native_prefix;
-#ifdef PACKLD_STUB_SINGLE
-        pk_prepare(meta, base, s);
-        pk_unpack_blocks(out, s->raw_size, payload + s->payload_off, s->payload_size, pk_unbcj);
-#endif
         if (s->filter_kind == PDATA_DELTA) {
             uint32_t begin = 0, unwind = 0;
             uint32_t *row = (uint32_t *)out;
@@ -192,13 +202,11 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
             __builtin_memcpy_inline(base + rva, &value, sizeof(value));
         }
     }
-#ifndef PACKLD_STUB_SINGLE
     const uint32_t *span = (const uint32_t *)(sections + cfg->section_count);
     for (uint32_t i = 0; i < cfg->seal_count; ++i, span += 2) {
         if (!meta->virtual_protect(base + span[0], span[1], PAGE_READONLY, &old))
             __builtin_trap();
     }
-#endif
     // Publish code only after its data and exception table are read-only.
     for (uint32_t i = cfg->section_count; i; --i) {
         const PkRestoreSection *s = &sections[i-1];
@@ -212,10 +220,8 @@ static void pk_restore(const PackldStubConfig *cfg, PkMeta *meta) {
     // Unlocked pages leave the working set even when VirtualUnlock reports
     // ERROR_NOT_LOCKED. The image mappings themselves remain intact.
     meta->virtual_unlock((void *)payload, meta->trim_len);
-#ifndef PACKLD_STUB_SINGLE
     if (cfg->assets_len)
         meta->virtual_unlock(base + cfg->assets_rva - 8, cfg->assets_trim_len);
-#endif
 }
 
 // TLS callbacks pass a module handle. The entry shim passes NULL after

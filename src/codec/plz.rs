@@ -1,8 +1,6 @@
 //! PLZ v5 uses four rANS lanes for literals, lengths and distances.
 //! See plz.md for the wire format and runtime/plz.c for the decoder.
 
-#[path = "plz/contexts.rs"]
-mod contexts;
 #[path = "plz/encoder.rs"]
 pub(crate) mod encoder;
 #[path = "plz/parse.rs"]
@@ -28,15 +26,9 @@ const DELTA: u8 = 0x51;
 const REPEAT: u8 = 0x52;
 const POSITION: u8 = 0x53;
 const PREVIOUS: u8 = 0x54;
-const ORDER1: u8 = 0x55;
-const ORDER_BITS: u32 = 4;
 const ALIGN_LOG: u32 = 6;
 const ALIGNED: usize = 11;
 const RECENT: [usize; 4] = [1, 4, 8, 16];
-
-fn previous_byte(input: &[u8], pos: usize) -> u8 {
-    if pos == 0 { 0 } else { input[pos - 1] }
-}
 
 fn context(mode: u8, i: usize, literals: &[u8]) -> usize {
     match mode {
@@ -131,43 +123,41 @@ struct Rans {
     header: Vec<u8>,
 }
 
-// The first four tables code literal lengths. Only inline streams
-// condition the run length on the preceding output byte.
+// Table 0: literal lengths/phrases, 1: match lengths, 2..=5: distances, 6: align4.
 type Models = Vec<Table>;
 
 fn distance_table([l, m, _]: SequenceCode) -> usize {
-    5 + 2 * usize::from(m < 2) + usize::from(l == 0)
+    2 + 2 * usize::from(m < 2) + usize::from(l == 0)
 }
 
 impl Rans {
-    fn sequences(&mut self, sequences: &[SequenceCode], align: &[u8], runs: &[u8]) -> Models {
-        let mut counts = vec![[0; 256]; 10];
-        for (i, &item) in sequences.iter().enumerate() {
+    fn sequences(&mut self, sequences: &[SequenceCode], align: &[u8]) -> Models {
+        let mut counts = vec![[0; 256]; 7];
+        for &item in sequences {
             let [l, m, d] = item;
-            let row = runs.get(i).copied().unwrap_or(0);
-            counts[row as usize][l as usize] += 1;
+            counts[0][l as usize] += 1;
             if l < phrases::FIRST {
-                counts[4][m as usize] += 1;
+                counts[1][m as usize] += 1;
                 counts[distance_table(item)][d as usize] += 1;
             }
         }
         for &low in align {
-            counts[9][low as usize] += 1;
+            counts[6][low as usize] += 1;
         }
         counts
             .into_iter()
             .enumerate()
-            .map(|(i, c)| self.counted_table(c, if i == 9 { ALIGN_LOG } else { SEQUENCE_LOG }))
+            .map(|(i, c)| self.counted_table(c, if i == 6 { ALIGN_LOG } else { SEQUENCE_LOG }))
             .collect()
     }
 
-    fn sequence(&mut self, item: SequenceCode, tables: &[Table], align: &mut &[u8], run: usize) {
+    fn sequence(&mut self, item: SequenceCode, tables: &[Table], align: &mut &[u8]) {
         if item[0] < phrases::FIRST {
             if item[2] as usize >= ALIGNED {
                 self.emit(
                     1,
                     ALIGN_LOG,
-                    tables[9][*align.split_off_last().unwrap() as usize],
+                    tables[6][*align.split_off_last().unwrap() as usize],
                 );
             }
             self.emit(
@@ -175,16 +165,16 @@ impl Rans {
                 SEQUENCE_LOG,
                 tables[distance_table(item)][item[2] as usize],
             );
-            self.emit(1, SEQUENCE_LOG, tables[4][item[1] as usize]);
+            self.emit(1, SEQUENCE_LOG, tables[1][item[1] as usize]);
         }
-        self.emit(0, SEQUENCE_LOG, tables[run][item[0] as usize]);
+        self.emit(0, SEQUENCE_LOG, tables[0][item[0] as usize]);
     }
 
     fn staged(sequences: &[SequenceCode], mut align: &[u8]) -> (Self, Models) {
         let mut seq = Self::new([INITIAL; LANES]);
-        let tables = seq.sequences(sequences, align, &[]);
+        let tables = seq.sequences(sequences, align);
         for &item in sequences.iter().rev() {
-            seq.sequence(item, &tables, &mut align, 0);
+            seq.sequence(item, &tables, &mut align);
         }
         debug_assert!(align.is_empty());
         (seq, tables)
@@ -265,8 +255,6 @@ impl Rans {
 
 #[derive(Default)]
 struct Stream {
-    first: Vec<u8>,
-    contexts: Vec<u8>,
     align: Vec<u8>,
     literals: Vec<u8>,
     residuals: Vec<u8>,
@@ -293,82 +281,6 @@ impl Stream {
         base + width as u8
     }
 
-    // The primary rows have 256 slots. Folding rare bytes into a shared
-    // escape distribution leaves enough slots for the common symbols.
-    fn order1_models(
-        &self,
-        rans: &mut Rans,
-        sequences: &[SequenceCode],
-        map: &[u8; 256],
-        dense: bool,
-    ) -> (Models, Models) {
-        rans.header.extend_from_slice(map);
-        let runs: Vec<_> = self.first.iter().map(|&p| map[p as usize] >> 4).collect();
-        let tables = rans.sequences(sequences, &self.align, &runs);
-        let mut counts = vec![[0u32; 256]; 1 << ORDER_BITS];
-        for (&ctx, &b) in self.contexts.iter().zip(&self.literals) {
-            counts[(map[ctx as usize] & 15) as usize][b as usize] += 1;
-        }
-        let mut escaped = [0; 256];
-        let mut models = Vec::new();
-        for mut row in counts {
-            let total = row.iter().sum::<u32>();
-            escaped[255] += row[255];
-            for b in 0..255 {
-                // A short stream has fewer chances to repay a row entry.
-                // Large streams retain symbols worth half a slot or more.
-                let rare = if dense {
-                    // A quarter slot and two occurrences buy fewer serial escapes.
-                    u64::from(row[b]) * 1024 < u64::from(total) || row[b] < 2
-                } else if self.literals.len() < 32768 {
-                    row[b] * 160 < total || row[b] < 8
-                } else {
-                    u64::from(row[b]) * 512 < u64::from(total) || row[b] < 3
-                };
-                if rare {
-                    escaped[b] += row[b];
-                    row[255] += row[b];
-                    row[b] = 0;
-                }
-            }
-            models.push(rans.counted_table(row, 8));
-        }
-        models.push(rans.counted_table(escaped, LITERAL_LOG));
-        (tables, models)
-    }
-
-    fn emit_order1(
-        &self,
-        rans: &mut Rans,
-        sequences: &[SequenceCode],
-        parsed: &[Sequence],
-        map: &[u8; 256],
-        tables: &[Table],
-        models: &[Table],
-    ) -> usize {
-        let mut escapes = 0;
-        let mut end = self.literals.len();
-        let mut align = self.align.as_slice();
-        for (i, (item, &codes)) in parsed.iter().zip(sequences).enumerate().rev() {
-            for _ in 0..item.literals {
-                end -= 1;
-                let row = &models[(map[self.contexts[end] as usize] & 15) as usize];
-                let b = self.literals[end] as usize;
-                if b == 255 || row[b].1 == 0 {
-                    escapes += 1;
-                    rans.emit(3, LITERAL_LOG, models.last().unwrap()[b]);
-                    rans.emit(3, 8, row[255]);
-                } else {
-                    rans.emit(3, 8, row[b]);
-                }
-            }
-            let run = map[self.first[i] as usize] >> 4;
-            rans.sequence(codes, tables, &mut align, run as usize);
-        }
-        debug_assert!(align.is_empty() && end == 0);
-        escapes
-    }
-
     fn record(&mut self, input: &[u8], parsed: &[Sequence]) -> Vec<SequenceCode> {
         let mut lengths = [0u32; 64];
         for item in parsed {
@@ -384,12 +296,10 @@ impl Stream {
         let sequences = parsed
             .iter()
             .map(|item| {
-                self.first.push(previous_byte(input, pos));
                 let l = item.literals as usize;
                 let m = item.match_value();
                 self.literals.extend_from_slice(&input[pos..pos + l]);
                 for i in pos..pos + l {
-                    self.contexts.push(previous_byte(input, i));
                     let prediction = if i >= recent[0] {
                         input[i - recent[0]]
                     } else {
@@ -436,7 +346,7 @@ impl Stream {
     ) -> Option<Prices> {
         let _timer = encoder::RANS_EMIT.time();
         let sequences = self.record(input, parsed);
-        let (mut seq, mut tables) = Rans::staged(&sequences, &self.align);
+        let (mut seq, tables) = Rans::staged(&sequences, &self.align);
         let mut dict = Vec::new();
         let mut tokens = sequences.len();
         let mut symbols = sequences.len() * 3;
@@ -481,69 +391,12 @@ impl Stream {
                 mode = kind;
                 byte_tables = models;
             }
-            let work =
-                sequence_work + literal_work(kind, n, 0, seq.header.len() + lit.header.len());
+            let work = sequence_work + literal_work(kind, n, seq.header.len() + lit.header.len());
             candidates.add(fixed + size, work, || {
                 self.finish(kind, tokens, &dict, &seq, lit)
             });
         }
-        // Price the next parse from the smallest model. A speed preference
-        // must not suppress a competitive learned map or change its prices.
-        let mut smallest = baseline;
-        let mut map = [0; 256];
-        if n >= 1024 && dict.is_empty() {
-            // Both maps index the actual predecessor, including the last
-            // byte of a match. Compare high bits with learned groups using
-            // the complete header and refill stream of each candidate.
-            let high_bits = std::array::from_fn(|p| (p as u8) >> (8 - ORDER_BITS));
-            let mut compare = |trial_map: [u8; 256], dense| {
-                let mut order = Rans::new([INITIAL; LANES]);
-                let (seq_models, models) =
-                    self.order1_models(&mut order, &sequences, &trial_map, dense);
-                let escapes = self.emit_order1(
-                    &mut order,
-                    &sequences,
-                    parsed,
-                    &trial_map,
-                    &seq_models,
-                    &models,
-                );
-                let size = order.size();
-                if size < smallest {
-                    smallest = size;
-                    mode = ORDER1;
-                    map = trial_map;
-                    tables = seq_models;
-                    byte_tables = models;
-                }
-                let work =
-                    sequence_work + literal_work(ORDER1, n, escapes, order.header.len() - 256);
-                candidates.add(fixed + size, work, || {
-                    self.finish(ORDER1, tokens, &[], Rans::new(order.states), order)
-                });
-                (size, escapes)
-            };
-            // A fixed row trial includes the map and escape-table costs.
-            // Give learned rows 3% headroom to recover a small deficit.
-            let combine =
-                |group: [u8; 256], ll: [u8; 256]| std::array::from_fn(|p| group[p] | (ll[p] << 4));
-            let (size, _) = compare(high_bits, false);
-            if size <= baseline + baseline / 32 {
-                let runs: Vec<_> = sequences.iter().map(|s| s[0]).collect();
-                let ll = contexts::cluster(&self.first, &runs, 4);
-                let learned = combine(
-                    contexts::cluster(&self.contexts, &self.literals, 1 << ORDER_BITS),
-                    ll,
-                );
-                let (size, escapes) = compare(learned, false);
-                // A denser primary table can remove dependent lookups
-                // when staging would sacrifice too much space.
-                if n >= 32768 && size < baseline && escapes * 32 >= n {
-                    compare(learned, true);
-                }
-            }
-        }
-        estimate.then(|| Prices::new(&tables, &byte_tables, mode, parsed, map))
+        estimate.then(|| Prices::new(&tables, &byte_tables, mode, parsed))
     }
 
     fn finish(
@@ -589,14 +442,13 @@ impl Stream {
 // predecessor chain. An escape adds a branch and a dependent lookup.
 // Table setup scales with both encoded frequencies and expanded slots.
 // The ten sequence tables have the same slot count in every candidate.
-fn literal_work(mode: u8, n: usize, escapes: usize, header: usize) -> usize {
+fn literal_work(mode: u8, n: usize, header: usize) -> usize {
     let (cost, slots) = match mode {
-        ORDER1 => (4, 16 * 256 + 512),
         DELTA => (4, 512), // SIMD followed by scalar prediction
         POSITION | PREVIOUS => (2, 4 * 512),
         _ => (2, 512),
     };
-    cost * n + 6 * escapes + 3 * header + slots / 2
+    cost * n + 3 * header + slots / 2
 }
 
 struct Candidate {
@@ -650,11 +502,6 @@ impl Candidates {
             .unwrap()
             .bytes
     }
-}
-
-pub(super) fn direct(encoded: &[u8]) -> bool {
-    encoded[0] == REPEAT
-        || (matches!(encoded[0], DIRECT | POSITION | PREVIOUS | ORDER1) && encoded[8] == 0)
 }
 
 // Compare actual stored costs before applying the decode preference.

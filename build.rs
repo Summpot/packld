@@ -44,21 +44,6 @@ fn compile_unit(
     extra_flags: &[&str],
 ) {
     let mut cc = Command::new(tc.clang);
-    if src.ends_with(".S") {
-        let status = cc
-            .arg(format!("--target={triple}"))
-            .args(["-c", "-Iruntime"])
-            .args(extra_flags)
-            .arg(src)
-            .arg("-o")
-            .arg(out_obj)
-            .status()
-            .unwrap();
-        assert!(status.success(), "could not assemble {src} for {triple}");
-        return;
-    }
-    let plz = src == "runtime/plz.c";
-    let assembly = out_obj.with_extension("s");
     cc.arg(format!("--target={triple}"))
         .args([
             "-Oz",
@@ -70,12 +55,13 @@ fn compile_unit(
             "-funwind-tables",
             "-DNDEBUG",
             "-Iruntime/include",
+            "-Iruntime",
+            "-c",
         ])
         .args(extra_flags);
-    if plz {
-        cc.args(["-S", "-DPACKLD_PLZ_ASM"]);
-    } else {
-        cc.arg("-c");
+    if os == "windows" && src == "runtime/plz.c" {
+        // Freestanding PE objects probe guard pages inline instead of calling __chkstk.
+        cc.arg("-mno-stack-arg-probe");
     }
     if arch == "aarch64" {
         // Freestanding objects have no compiler runtime for outlined atomics.
@@ -92,33 +78,10 @@ fn compile_unit(
     let status = cc
         .arg(src)
         .arg("-o")
-        .arg(if plz { &assembly } else { out_obj })
+        .arg(out_obj)
         .status()
         .expect("Clang is required to build packld runtime objects");
     assert!(status.success(), "could not compile {src} for {triple}");
-    if plz {
-        // Stage A needs a single relocatable COFF or ELF unit. Assemble
-        // the compiler output and the kernels into the same .text so the
-        // entire early decoder stays inside the native executable prefix.
-        let joined = out_obj.with_extension("asm.S");
-        let file = assembly.file_name().unwrap().to_str().unwrap();
-        fs::write(
-            &joined,
-            format!(".include \"{file}\"\n#include \"plz_{arch}.S\"\n"),
-        )
-        .unwrap();
-        let status = Command::new(tc.clang)
-            .arg(format!("--target={triple}"))
-            .args(["-c", "-Iruntime", "-I"])
-            .arg(out_obj.parent().unwrap())
-            .args(extra_flags)
-            .arg(joined)
-            .arg("-o")
-            .arg(out_obj)
-            .status()
-            .unwrap();
-        assert!(status.success(), "could not assemble PLZ for {triple}");
-    }
 }
 
 fn build_stub(
@@ -126,7 +89,6 @@ fn build_stub(
     out: &Path,
     arch: &str,
     os: &str,
-    variant: &str,
 ) -> (Vec<u8>, usize, Option<usize>) {
     let triple = format!("{arch}-unknown-linux-gnu");
     let mut cflags = vec![
@@ -143,55 +105,41 @@ fn build_stub(
     if os == "windows" {
         cflags.push("-DPACKLD_PLZ_PE");
     }
-    match variant {
-        "plz_single" => cflags.extend(["-DPACKLD_STUB_SINGLE", "-DPACKLD_PLZ_DIRECT"]),
-        "plz" => {}
-        _ => unreachable!(),
-    }
     if arch == "aarch64" {
         cflags.push("-ffixed-x18");
     } else if os == "windows" {
-        // Only the handwritten loops use XMM registers. This keeps the
-        // Win64 callbacks from spilling XMM6..15 around every SysV call.
-        cflags.extend(["-mno-red-zone", "-mgeneral-regs-only"]);
+        cflags.push("-mno-red-zone");
     }
 
-    let compact = variant == "plz_single" && arch == "x86_64";
-    let stub_src = if compact {
-        "runtime/stub_pe_x86_64.S"
-    } else if os == "windows" {
+    let mut stub_flags = cflags.clone();
+    if arch == "x86_64" && os == "windows" {
+        // Keep Win64 stub callbacks off XMM so they never spill XMM6..15.
+        // The decoder and BCJ units use ms_abi and preserve XMM6..15 themselves.
+        stub_flags.push("-mgeneral-regs-only");
+    }
+
+    let stub_src = if os == "windows" {
         "runtime/stub_pe.c"
     } else {
         "runtime/stub_elf.c"
     };
-    let dec_src = if compact {
-        "runtime/plz_x86_64.S"
-    } else {
-        "runtime/plz.c"
-    };
-    let stub_obj = out.join(format!("{arch}-{os}-{variant}-stub.o"));
-    let dec_obj = out.join(format!("{arch}-{os}-{variant}-dec.o"));
-    let bcj_obj = out.join(format!("{arch}-{os}-{variant}-bcj.o"));
-    let linked = out.join(format!("{arch}-{os}-{variant}-stub.elf"));
+    let dec_src = "runtime/plz.c";
+    let stub_obj = out.join(format!("{arch}-{os}-plz-stub.o"));
+    let dec_obj = out.join(format!("{arch}-{os}-plz-dec.o"));
+    let bcj_obj = out.join(format!("{arch}-{os}-plz-bcj.o"));
+    let linked = out.join(format!("{arch}-{os}-plz-stub.elf"));
 
-    for (src, obj) in [(stub_src, &stub_obj), (dec_src, &dec_obj)] {
-        compile_unit(tc, &triple, arch, "stub", src, obj, &cflags);
-    }
-    if !compact {
-        compile_unit(
-            tc,
-            &triple,
-            arch,
-            "stub",
-            if arch == "x86_64" {
-                "runtime/bcj_x86_64.S"
-            } else {
-                "runtime/bcj.c"
-            },
-            &bcj_obj,
-            &cflags,
-        );
-    }
+    compile_unit(tc, &triple, arch, "stub", stub_src, &stub_obj, &stub_flags);
+    compile_unit(tc, &triple, arch, "stub", dec_src, &dec_obj, &cflags);
+    compile_unit(
+        tc,
+        &triple,
+        arch,
+        "stub",
+        "runtime/bcj.c",
+        &bcj_obj,
+        &cflags,
+    );
     let entry = if os == "windows" {
         "packld_pe_entry"
     } else {
@@ -201,7 +149,7 @@ fn build_stub(
     cmd.args([
         "-flavor",
         "gnu",
-        if compact { "-static" } else { "-pie" },
+        "-pie",
         "-Bsymbolic",
         "--no-undefined",
         "--gc-sections",
@@ -211,26 +159,16 @@ fn build_stub(
     if os == "windows" {
         cmd.args(["-u", "packld_pe_tls"]);
     }
-    if compact {
-        // The compact image is a single .text section without ELF dynamic
-        // metadata. Retain its link-time relocations to verify PIC below.
-        cmd.arg("--emit-relocs");
-    }
     cmd.args(["-T", "runtime/stub.ld"])
         .arg(&stub_obj)
-        .arg(&dec_obj);
-    if !compact {
-        cmd.arg(&bcj_obj);
-    }
+        .arg(&dec_obj)
+        .arg(&bcj_obj);
     let status = cmd
         .arg("-o")
         .arg(&linked)
         .status()
         .expect("rust-lld or ld.lld is required to link packld code stubs");
-    assert!(
-        status.success(),
-        "could not link stub {arch}-{os}-{variant}"
-    );
+    assert!(status.success(), "could not link stub {arch}-{os}-plz");
 
     let elf_bytes = fs::read(&linked).unwrap();
     let elf = ElfFile64::<LE>::parse(elf_bytes.as_slice()).unwrap();
@@ -242,21 +180,21 @@ fn build_stub(
                 name,
                 ".rela.dyn" | ".rel.dyn" | ".got" | ".got.plt" | ".plt"
             ),
-            "stub {arch}-{os}-{variant} has forbidden dynamic section {name}"
+            "stub {arch}-{os}-plz has forbidden dynamic section {name}"
         );
         assert!(
             !sec.elf_section_header().sh_type.get(LE).eq(&SHT_NOBITS) || name.is_empty(),
-            "stub {arch}-{os}-{variant} has forbidden NOBITS section {name}"
+            "stub {arch}-{os}-plz has forbidden NOBITS section {name}"
         );
         assert!(
             !matches!(name, ".data" | ".bss") && !name.starts_with(".data."),
-            "stub {arch}-{os}-{variant} has writable section {name}"
+            "stub {arch}-{os}-plz has writable section {name}"
         );
     }
     assert_eq!(
         elf.dynamic_relocations().map_or(0, |it| it.count()),
         0,
-        "stub {arch}-{os}-{variant} must have zero dynamic relocations"
+        "stub {arch}-{os}-plz must have zero dynamic relocations"
     );
 
     let text = elf
@@ -264,17 +202,6 @@ fn build_stub(
         .expect("missing .text in stub ELF");
     assert_eq!(text.address(), 0, "stub .text must start at vaddr 0");
     let text_data = text.data().unwrap();
-    if compact {
-        for (_, fixup) in text.relocations() {
-            assert!(
-                matches!(
-                    fixup.kind(),
-                    object::RelocationKind::Relative | object::RelocationKind::PltRelative
-                ),
-                "non-relative compact PE reference: {fixup:?}"
-            );
-        }
-    }
     let mut blob = text_data.to_vec();
     if let Some(rodata) = elf.section_by_name(".rodata") {
         let ro_addr = rodata.address() as usize;
@@ -284,7 +211,7 @@ fn build_stub(
     }
     assert!(
         blob.len() >= 512,
-        "stub {arch}-{os}-{variant} blob too small ({} bytes) - decoder likely stripped",
+        "stub {arch}-{os}-plz blob too small ({} bytes) - decoder likely stripped",
         blob.len()
     );
 
@@ -414,22 +341,17 @@ fn main() {
                 writeln!(ranges, "const {name}: &[(usize, usize)] = &{pieces:?};").unwrap();
             }
 
-            for variant in ["plz", "plz_single"] {
-                if variant == "plz_single" && os != "windows" {
-                    continue;
-                }
-                let (blob, cfg_off, tls_off) = build_stub(&tc, &out, arch, os, variant);
-                let name = format!("{arch}_{os}_{variant}_STUB").to_ascii_uppercase();
-                let (start, end) = bundle.append(&blob);
-                writeln!(
-                    ranges,
-                    "const {name}: std::ops::Range<usize> = {start}..{end};"
-                )
-                .unwrap();
-                writeln!(ranges, "const {name}_CFG: usize = {cfg_off};").unwrap();
-                if let Some(tls) = tls_off {
-                    writeln!(ranges, "const {name}_TLS: usize = {tls};").unwrap();
-                }
+            let (blob, cfg_off, tls_off) = build_stub(&tc, &out, arch, os);
+            let name = format!("{arch}_{os}_PLZ_STUB").to_ascii_uppercase();
+            let (start, end) = bundle.append(&blob);
+            writeln!(
+                ranges,
+                "const {name}: std::ops::Range<usize> = {start}..{end};"
+            )
+            .unwrap();
+            writeln!(ranges, "const {name}_CFG: usize = {cfg_off};").unwrap();
+            if let Some(tls) = tls_off {
+                writeln!(ranges, "const {name}_TLS: usize = {tls};").unwrap();
             }
         }
     }
