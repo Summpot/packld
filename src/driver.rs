@@ -434,6 +434,12 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
         args = args::expand_linker_lists(args);
     }
     let mut plan = Plan::parse_link(&args, flavor, &config, aot_zig.is_some());
+    let lib_alias = args::is_lib_alias(&argv0);
+    if lib_alias {
+        plan.query = true;
+    } else if plan.flavor == Flavor::Ld {
+        args::apply_argv0_target(&argv0, &mut plan);
+    }
     let rust_linker = backend::rust_linker(&mut plan, &config, &mut args);
     let converted = plan.flavor != flavor;
     let flavor = plan.flavor;
@@ -538,7 +544,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     let zig_cc = aot_zig.is_some() && flavor == Flavor::Cc;
     let mut cmd = aot_zig
         .or(rust_linker)
-        .unwrap_or_else(|| backend::command(&plan, &config, bitcode, &mut args));
+        .unwrap_or_else(|| backend::command(&plan, &config, bitcode, lib_alias, &mut args));
     let zigbuild = backend::is_zig(&cmd);
     if !config.disabled && !plan.query {
         let zig = zig_cc || zigbuild;

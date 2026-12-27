@@ -708,15 +708,19 @@ fn eager_pe_mixed_assets_unwind_and_trim_sources() {
             assert!(section(".pdata").data().unwrap().is_empty());
             assert!(section(".rdata").data().unwrap().len() < 256 * 1024);
         }
-        let meta = section(".pkmeta").data().unwrap();
+        let meta_sec = section(".pkmeta");
+        let meta = meta_sec.data().unwrap();
+        let meta_rva = meta_sec.address() - file.relative_address_base();
         let trim = u32::from_le_bytes(meta[4..8].try_into().unwrap());
         let imports = file
             .data_directory(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)
             .unwrap();
         let data = section(".pkdata").address() - file.relative_address_base();
-        assert_eq!(
-            data + u64::from(trim),
-            u64::from(imports.virtual_address.get(LE))
+        assert_eq!(data + u64::from(trim), meta_rva);
+        assert!(u64::from(imports.virtual_address.get(LE)) >= meta_rva);
+        assert!(
+            u64::from(imports.virtual_address.get(LE)) + u64::from(imports.size.get(LE))
+                <= meta_rva + meta.len() as u64
         );
         run(&mut program(root.join(&exe), root));
     }
@@ -812,8 +816,9 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
         assert!(has_stored_block, "missing raw block for {jobs} jobs");
         // Resolve only the stub's IAT. The application can import its own
         // memory and thread functions independently.
-        let meta = file.section_by_name(".pkmeta").unwrap().data().unwrap();
-        let data_rva = data.address() - file.relative_address_base();
+        let meta_sec = file.section_by_name(".pkmeta").unwrap();
+        let meta = meta_sec.data().unwrap();
+        let meta_rva = meta_sec.address() - file.relative_address_base();
         let imports: Vec<_> = meta[8..]
             .as_chunks::<8>()
             .0
@@ -821,7 +826,7 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
             .map(|&slot| u64::from_le_bytes(slot))
             .take_while(|&rva| rva != 0)
             .map(|rva| {
-                let name = &payload[(rva - data_rva) as usize + 2..];
+                let name = &meta[(rva - meta_rva) as usize + 2..];
                 std::ffi::CStr::from_bytes_until_nul(name)
                     .unwrap()
                     .to_str()

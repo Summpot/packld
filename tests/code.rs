@@ -78,7 +78,7 @@ fn pe_sections_restore_pointers_unwind_and_page_protections() {
                 assert_eq!(backing, 0, "{output}");
             } else {
                 assert!(
-                    backing < 32768 && backing.is_multiple_of(4096),
+                    backing < 32768 && backing.is_multiple_of(512),
                     "{output} {name} {backing}"
                 );
             }

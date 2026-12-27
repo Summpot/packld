@@ -290,6 +290,19 @@ pub fn pack(
         }
     }
 
+    let (reloc_dir_rva, reloc_dir_size) = dir(5);
+    let reloc_table = if reloc_dir_size != 0 {
+        let Some(off) = rva_to_off(&sections, reloc_dir_rva) else {
+            return Ok(None);
+        };
+        let Some(table) = bytes.get(off..off + reloc_dir_size) else {
+            return Ok(None);
+        };
+        Some(table)
+    } else {
+        None
+    };
+
     let code = blocks::compress(scope, text_bytes, target, config.bcj, decode_jobs);
     let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
     let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs);
@@ -298,7 +311,7 @@ pub fn pack(
         && let Some(ranges) =
             loader::native_ranges(bytes, &sections, image_base, dir, &orig_imports)
     {
-        if ranges.iter().any(|r| {
+        if ranges.pages.iter().any(|r| {
             overlaps(
                 text.virtual_addr + prefix,
                 text_bytes.len(),
@@ -308,21 +321,22 @@ pub fn pack(
         }) {
             return Ok(None);
         }
-        plan.data_sections(scope, bytes, &sections, &ranges, dir(3), file_align)?
+        plan.data_sections(
+            scope,
+            bytes,
+            &sections,
+            &ranges,
+            reloc_table,
+            dir(3),
+            file_align,
+        )?
     } else {
         sections.clone()
     };
-    let (reloc_dir_rva, reloc_dir_size) = dir(5);
     let mut patched_reloc = None;
     let mut reloc_count = 0;
     let mut replay = Vec::new();
-    if reloc_dir_size != 0 {
-        let Some(off) = rva_to_off(&sections, reloc_dir_rva) else {
-            return Ok(None);
-        };
-        let Some(table) = bytes.get(off..off + reloc_dir_size) else {
-            return Ok(None);
-        };
+    if let Some(table) = reloc_table {
         let Some(relocs) = restore::relocations(table, &plan) else {
             return Ok(None);
         };
@@ -356,16 +370,12 @@ pub fn pack(
     }
     let relocs_off = pkdata.len();
     pkdata.extend_from_slice(&replay);
-    // Payloads, descriptors and replay gaps expire at entry.
-    // Keep all loader-visible tables on separate pages from that prefix.
-    pkdata.resize(align_up(pkdata.len(), PAGE_SIZE), 0);
+    // Keep only expired payload, descriptors and replay gaps in .pkdata.
+    // Loader-visible import and relocation tables live in .pkmeta, which
+    // already sits on its own page, eliminating the 4 KiB gap in .pkdata.
+    let trim_len = align_up(pkdata.len(), PAGE_SIZE);
 
-    let imp_dir_off = pkdata.len();
-    let new_imp_dir_size = orig_imports.len() + 20 + 20;
-    pkdata.extend_from_slice(&orig_imports);
-    let new_desc_off = pkdata.len();
-    pkdata.resize(pkdata.len() + 40, 0); // new KERNEL32 descriptor + 20-byte null terminator
-    pkdata.resize(align_up(pkdata.len(), 8), 0);
+    let pkmeta_rva = align_up(pkdata_rva + pkdata.len(), section_align);
 
     // IAT order must match PkMeta in runtime/stub_pe.c.
     let mut imports = vec![
@@ -382,63 +392,12 @@ pub fn pack(
     if decode_jobs == 1 {
         imports.truncate(5);
     }
-    let ilt_off = pkdata.len();
-    pkdata.resize(ilt_off + (imports.len() + 1) * 8, 0);
 
-    let dll_name_off = pkdata.len();
-    pkdata.extend_from_slice(b"KERNEL32.dll\0");
-    pkdata.resize(align_up(pkdata.len(), 2), 0);
-
-    let mut hint_rvas = vec![0u64; imports.len()];
-    for (idx, name) in imports.iter().enumerate() {
-        let off = pkdata.len();
-        hint_rvas[idx] = (pkdata_rva + off) as u64;
-        pkdata.extend_from_slice(&0u16.to_le_bytes());
-        pkdata.extend_from_slice(name);
-        pkdata.resize(align_up(pkdata.len(), 2), 0);
-    }
-
-    for (idx, &rva) in hint_rvas.iter().enumerate() {
-        put_u64(&mut pkdata, ilt_off + idx * 8, rva);
-    }
-
-    // A small residual relocation directory can share the last file
-    // block of .pkdata. TLS callbacks also require a new relocation block
-    // for the callback addresses in .pkmeta.
-    let mut ext_reloc_rva_size = patched_reloc.as_ref().map(|r| (reloc_dir_rva, r.len()));
-    let mut tls_cb_reloc_slot_rvas = Vec::new();
-    let pkdata_pre_reloc_len = align_up(pkdata.len(), 8);
-    let reloc_in_padding = if tls_cb_field_file_off.is_none()
-        && let Some(reloc) = patched_reloc.as_ref()
-        && !reloc.is_empty()
-        && pkdata_pre_reloc_len + reloc.len() <= align_up(pkdata.len(), file_align)
-    {
-        pkdata.resize(pkdata_pre_reloc_len, 0);
-        ext_reloc_rva_size = Some((pkdata_rva + pkdata.len(), reloc.len()));
-        pkdata.extend_from_slice(reloc);
-        true
-    } else {
-        false
-    };
-    let pkdata_vsize_est = if tls_cb_field_file_off.is_some()
-        && let Some(rel_buf) = patched_reloc.as_ref()
-    {
-        let base_len = rel_buf.len();
-        let n_cbs = 1 + orig_tls_cbs.len();
-        let blk_len = align_up(8 + n_cbs * 2, 4);
-        pkdata_pre_reloc_len + base_len + blk_len
-    } else {
-        pkdata.len()
-    };
-
-    let pkmeta_rva = align_up(pkdata_rva + pkdata_vsize_est, section_align);
     // State + trim length, then the null-terminated IAT.
     let mut pkmeta = vec![0u8; 8 + (imports.len() + 1) * 8];
-    put_u32(&mut pkmeta, 4, imp_dir_off.try_into()?);
-    for (idx, &rva) in hint_rvas.iter().enumerate() {
-        put_u64(&mut pkmeta, 8 + idx * 8, rva);
-    }
+    put_u32(&mut pkmeta, 4, trim_len.try_into()?);
 
+    let mut tls_cb_reloc_slot_rvas = Vec::new();
     let mut new_tls_cb_rva = None;
     if tls_cb_field_file_off.is_some() {
         let cb_off = pkmeta.len();
@@ -453,40 +412,84 @@ pub fn pack(
         pkmeta.extend_from_slice(&0u64.to_le_bytes());
     }
 
+    pkmeta.resize(align_up(pkmeta.len(), 8), 0);
+    let imp_dir_off = pkmeta.len();
+    let new_imp_dir_size = orig_imports.len() + 20 + 20;
+    pkmeta.extend_from_slice(&orig_imports);
+    let new_desc_off = pkmeta.len();
+    pkmeta.resize(pkmeta.len() + 40, 0); // new KERNEL32 descriptor + 20-byte null terminator
+    pkmeta.resize(align_up(pkmeta.len(), 8), 0);
+
+    let ilt_off = pkmeta.len();
+    pkmeta.resize(ilt_off + (imports.len() + 1) * 8, 0);
+
+    let dll_name_off = pkmeta.len();
+    pkmeta.extend_from_slice(b"KERNEL32.dll\0");
+    pkmeta.resize(align_up(pkmeta.len(), 2), 0);
+
+    let mut hint_rvas = vec![0u64; imports.len()];
+    for (idx, name) in imports.iter().enumerate() {
+        let off = pkmeta.len();
+        hint_rvas[idx] = (pkmeta_rva + off) as u64;
+        pkmeta.extend_from_slice(&0u16.to_le_bytes());
+        pkmeta.extend_from_slice(name);
+        pkmeta.resize(align_up(pkmeta.len(), 2), 0);
+    }
+
+    for (idx, &rva) in hint_rvas.iter().enumerate() {
+        put_u64(&mut pkmeta, ilt_off + idx * 8, rva);
+        put_u64(&mut pkmeta, 8 + idx * 8, rva);
+    }
+
+    // Patch new KERNEL32.dll IMAGE_IMPORT_DESCRIPTOR.
+    put_u32(&mut pkmeta, new_desc_off, (pkmeta_rva + ilt_off) as u32);
+    put_u32(
+        &mut pkmeta,
+        new_desc_off + 12,
+        (pkmeta_rva + dll_name_off) as u32,
+    );
+    put_u32(&mut pkmeta, new_desc_off + 16, (pkmeta_rva + 8) as u32);
+
+    // Place a small residual relocation directory in .pkmeta's trailing file
+    // block. TLS callbacks also append a relocation block for the callback
+    // addresses stored at the start of .pkmeta.
+    let mut ext_reloc_rva_size = patched_reloc.as_ref().map(|r| (reloc_dir_rva, r.len()));
+    let pkmeta_pre_reloc_len = align_up(pkmeta.len(), 8);
+    let mut reloc_in_pkmeta = false;
     if let Some(rel_buf) = patched_reloc.as_ref()
         && !tls_cb_reloc_slot_rvas.is_empty()
     {
-        pkdata.resize(pkdata_pre_reloc_len, 0);
-        let ext_off = pkdata.len();
-        pkdata.extend_from_slice(rel_buf);
+        pkmeta.resize(pkmeta_pre_reloc_len, 0);
+        let ext_off = pkmeta.len();
+        pkmeta.extend_from_slice(rel_buf);
         let page_rva = tls_cb_reloc_slot_rvas[0] & !0xfffusize;
-        let blk_start = pkdata.len();
-        pkdata.extend_from_slice(&(page_rva as u32).to_le_bytes());
-        pkdata.extend_from_slice(&0u32.to_le_bytes());
+        let blk_start = pkmeta.len();
+        pkmeta.extend_from_slice(&(page_rva as u32).to_le_bytes());
+        pkmeta.extend_from_slice(&0u32.to_le_bytes());
         for &slot_rva in &tls_cb_reloc_slot_rvas {
             ensure!(
                 (slot_rva & !0xfffusize) == page_rva,
                 "TLS callback array spans multiple 4KiB pages"
             );
             let entry = (IMAGE_REL_BASED_DIR64 << 12) | ((slot_rva & 0xfff) as u16);
-            pkdata.extend_from_slice(&entry.to_le_bytes());
+            pkmeta.extend_from_slice(&entry.to_le_bytes());
         }
-        while !(pkdata.len() - blk_start).is_multiple_of(4) {
-            pkdata.extend_from_slice(&0u16.to_le_bytes());
+        while !(pkmeta.len() - blk_start).is_multiple_of(4) {
+            pkmeta.extend_from_slice(&0u16.to_le_bytes());
         }
-        let blk_size = (pkdata.len() - blk_start) as u32;
-        put_u32(&mut pkdata, blk_start + 4, blk_size);
-        ext_reloc_rva_size = Some((pkdata_rva + ext_off, pkdata.len() - ext_off));
+        let blk_size = (pkmeta.len() - blk_start) as u32;
+        put_u32(&mut pkmeta, blk_start + 4, blk_size);
+        ext_reloc_rva_size = Some((pkmeta_rva + ext_off, pkmeta.len() - ext_off));
+        reloc_in_pkmeta = true;
+    } else if let Some(reloc) = patched_reloc.as_ref()
+        && !reloc.is_empty()
+        && pkmeta_pre_reloc_len + reloc.len() <= align_up(pkmeta.len(), file_align)
+    {
+        pkmeta.resize(pkmeta_pre_reloc_len, 0);
+        ext_reloc_rva_size = Some((pkmeta_rva + pkmeta.len(), reloc.len()));
+        pkmeta.extend_from_slice(reloc);
+        reloc_in_pkmeta = true;
     }
-
-    // Patch new KERNEL32.dll IMAGE_IMPORT_DESCRIPTOR.
-    put_u32(&mut pkdata, new_desc_off, (pkdata_rva + ilt_off) as u32);
-    put_u32(
-        &mut pkdata,
-        new_desc_off + 12,
-        (pkdata_rva + dll_name_off) as u32,
-    );
-    put_u32(&mut pkdata, new_desc_off + 16, (pkmeta_rva + 8) as u32);
 
     // Patch StubConfig in .pkstub.
     let mut pkstub = stub.bytes.to_vec();
@@ -549,7 +552,7 @@ pub fn pack(
                 && s.virtual_size == reloc_dir_size
                 && s.raw_size >= reloc_dir_size
         }) {
-            reloc.raw_size = if reloc_in_padding || tls_cb_field_file_off.is_some() {
+            reloc.raw_size = if reloc_in_pkmeta {
                 0
             } else {
                 align_up(rel_buf.len(), file_align)
@@ -685,7 +688,7 @@ pub fn pack(
     put_u32(&mut out, opt_off + 64, 0); // CheckSum
 
     // Update IMPORT, clear BOUND_IMPORT, keep original IAT directory intact, update BASERELOC if extended.
-    put_u32(&mut out, dirs_off + 8, (pkdata_rva + imp_dir_off) as u32);
+    put_u32(&mut out, dirs_off + 8, (pkmeta_rva + imp_dir_off) as u32);
     put_u32(&mut out, dirs_off + 12, new_imp_dir_size as u32);
     put_u32(&mut out, dirs_off + 11 * 8, 0);
     put_u32(&mut out, dirs_off + 11 * 8 + 4, 0);

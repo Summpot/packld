@@ -9,13 +9,33 @@ fn at<'a>(bytes: &'a [u8], sections: &[Section], rva: usize) -> Option<&'a [u8]>
     bytes.get(s.raw_ptr + (rva - s.virtual_addr)..s.raw_ptr + s.raw_size)
 }
 
+pub(super) struct NativeRanges {
+    pub pages: Vec<Range<usize>>,
+    pub exact: Vec<Range<usize>>,
+}
+
+fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(prev) = merged.last_mut()
+            && range.start <= prev.end
+        {
+            prev.end = prev.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
 pub(super) fn native_ranges(
     bytes: &[u8],
     sections: &[Section],
     image_base: u64,
     dir: impl Fn(usize) -> (usize, usize),
     imports: &[u8],
-) -> Option<Vec<Range<usize>>> {
+) -> Option<NativeRanges> {
     let mut native = Vec::new();
     let rva = |va: u64| {
         usize::try_from(va.checked_sub(image_base)?)
@@ -142,22 +162,13 @@ pub(super) fn native_ranges(
     }
     // Loader fields in the zero-filled tail can share a page with the
     // last initialized bytes. Round before intersecting with the raw data.
+    let exact = merge(native.clone());
     for range in &mut native {
         range.start &= !(PAGE_SIZE - 1);
         range.end = align_up(range.end, PAGE_SIZE);
     }
-    native.sort_unstable_by_key(|r| r.start);
-    let mut pages: Vec<Range<usize>> = Vec::new();
-    for range in native {
-        if let Some(prev) = pages.last_mut()
-            && range.start <= prev.end
-        {
-            prev.end = prev.end.max(range.end);
-        } else {
-            pages.push(range);
-        }
-    }
-    Some(pages)
+    let pages = merge(native);
+    Some(NativeRanges { pages, exact })
 }
 
 #[cfg(test)]
@@ -189,9 +200,9 @@ mod tests {
         dirs[10] = (0xb000, 320);
         put_u32(&mut bytes, 0xa000, 320);
         put_u64(&mut bytes, 0xa000 + 88, base + 0xcffc);
-        let pages = native_ranges(&bytes, &[section], base, |i| dirs[i], &[]).unwrap();
+        let ranges = native_ranges(&bytes, &[section], base, |i| dirs[i], &[]).unwrap();
         assert_eq!(
-            pages,
+            ranges.pages,
             [
                 0x1000..0x2000,
                 0x3000..0x6000,
@@ -200,6 +211,8 @@ mod tests {
                 0xb000..0xe000,
             ]
         );
+        assert!(ranges.exact.iter().any(|r| r.start == 0x1000 && r.end == 0x1030));
+        assert!(ranges.exact.iter().any(|r| r.start == 0x4ff0 && r.end == 0x5022));
         dirs[13] = (0x6000, 32);
         assert!(native_ranges(&bytes, &[section], base, |i| dirs[i], &[]).is_none());
     }

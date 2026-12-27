@@ -38,7 +38,17 @@ fn unversioned(name: &str) -> &str {
 }
 
 fn msvc_backend(name: &str) -> bool {
-    matches!(unversioned(name), "lld-link" | "link" | "radlink")
+    matches!(
+        unversioned(name),
+        "lld-link"
+            | "link"
+            | "lib"
+            | "radlink"
+            | "mold-link"
+            | "mold-lib"
+            | "packld-link"
+            | "packld-lib"
+    )
 }
 
 fn raw_backend(name: &str) -> bool {
@@ -51,6 +61,9 @@ fn raw_backend(name: &str) -> bool {
             | "ld.mold"
             | "ld.wild"
             | "ld.packld"
+            | "packld-ld"
+            | "packld-mingw"
+            | "mingw"
             | "rust-lld"
             | "lld"
             | "mold"
@@ -61,9 +74,10 @@ fn raw_backend(name: &str) -> bool {
         || base.ends_with("-ld.lld")
         || base.ends_with("-ld.mold")
         || base.ends_with("-ld.wild")
+        || base.ends_with("-ld.packld")
 }
 
-fn stem(path: &OsStr) -> String {
+pub fn stem(path: &OsStr) -> String {
     let name = Path::new(path)
         .file_name()
         .unwrap_or_default()
@@ -72,9 +86,47 @@ fn stem(path: &OsStr) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_owned()
 }
 
+pub fn unversioned_stem(path: &OsStr) -> String {
+    let name = stem(path);
+    unversioned(&name).to_owned()
+}
+
+pub fn is_lib_alias(argv0: &OsStr) -> bool {
+    matches!(stem(argv0).as_str(), "lib" | "packld-lib")
+}
+
+pub fn apply_argv0_target(argv0: &OsStr, plan: &mut Plan) {
+    let name = stem(argv0);
+    let base = unversioned(&name);
+    if matches!(base, "mingw" | "packld-mingw") {
+        plan.mingw = true;
+    } else if let Some(prefix) = base
+        .strip_suffix("-ld.packld")
+        .or_else(|| base.strip_suffix("-ld"))
+    {
+        if prefix.contains("-mingw32") || prefix.contains("-windows-") {
+            plan.mingw = true;
+        } else if prefix.contains("-linux-") {
+            plan.mingw = false;
+        }
+        if prefix.starts_with("aarch64-") || prefix.starts_with("arm64-") {
+            plan.arm = true;
+        } else if prefix.starts_with("x86_64-") {
+            plan.arm = false;
+        }
+    }
+}
+
 pub fn infer(argv0: &OsStr, args: &[OsString], config: &Config) -> Flavor {
     if let Some(flavor) = config.flavor {
         return flavor;
+    }
+    let program = stem(argv0);
+    if msvc_backend(&program) {
+        return Flavor::Msvc;
+    }
+    if raw_backend(&program) {
+        return Flavor::Ld;
     }
     let backend = config.real.as_deref().map(stem).unwrap_or_default();
     if msvc_backend(&backend) {
@@ -99,7 +151,7 @@ pub fn infer(argv0: &OsStr, args: &[OsString], config: &Config) -> Flavor {
     {
         return Flavor::Msvc;
     }
-    if raw_backend(&backend) || raw_backend(&stem(argv0)) {
+    if raw_backend(&backend) {
         return Flavor::Ld;
     }
     if !backend.is_empty() {
@@ -785,6 +837,11 @@ mod tests {
             ("aarch64-linux-gnu-ld.wild", Flavor::Ld),
             ("lld-link", Flavor::Msvc),
             ("lld-link-19", Flavor::Msvc),
+            ("mold-link", Flavor::Msvc),
+            ("mold-lib.exe", Flavor::Msvc),
+            ("packld-link.exe", Flavor::Msvc),
+            ("packld-lib", Flavor::Msvc),
+            ("lib.exe", Flavor::Msvc),
             (r"C:\tools\radlink.exe", Flavor::Msvc),
             ("clang", Flavor::Cc),
             ("clang-19", Flavor::Cc),
@@ -797,6 +854,51 @@ mod tests {
                 expected,
                 "{real}"
             );
+        }
+        for (argv0, expected) in [
+            ("link", Flavor::Msvc),
+            ("link.exe", Flavor::Msvc),
+            ("lib", Flavor::Msvc),
+            ("packld-link", Flavor::Msvc),
+            ("packld-link.exe", Flavor::Msvc),
+            ("packld-lib", Flavor::Msvc),
+            ("packld-lib.exe", Flavor::Msvc),
+            ("ld.packld", Flavor::Ld),
+            ("packld-ld", Flavor::Ld),
+            ("packld-mingw", Flavor::Ld),
+            ("mingw.exe", Flavor::Ld),
+            ("x86_64-w64-mingw32-ld", Flavor::Ld),
+            ("aarch64-linux-gnu-ld.packld", Flavor::Ld),
+        ] {
+            let mut cfg = config();
+            // Explicit argv0 frontend aliases win over PACKLD_REAL_LINKER.
+            cfg.real = Some(OsString::from(if expected == Flavor::Ld {
+                "mold-link.exe"
+            } else {
+                "mold.exe"
+            }));
+            assert_eq!(
+                infer(OsStr::new(argv0), &args(&[]), &cfg),
+                expected,
+                "{argv0}"
+            );
+            cfg.flavor = Some(Flavor::Cc);
+            assert_eq!(infer(OsStr::new(argv0), &args(&[]), &cfg), Flavor::Cc);
+        }
+        assert!(is_lib_alias(OsStr::new("lib.exe")));
+        assert!(is_lib_alias(OsStr::new(r"C:\bin\packld-lib.exe")));
+        assert!(!is_lib_alias(OsStr::new("packld-link.exe")));
+        for (argv0, arm, mingw) in [
+            ("mingw", cfg!(target_arch = "aarch64"), true),
+            ("packld-mingw.exe", cfg!(target_arch = "aarch64"), true),
+            ("x86_64-w64-mingw32-ld", false, true),
+            ("aarch64-w64-mingw32-ld.packld", true, true),
+            ("x86_64-linux-gnu-ld", false, false),
+            ("aarch64-linux-gnu-ld.packld", true, false),
+        ] {
+            let mut plan = Plan::parse(&args(&[]), Flavor::Ld, &config());
+            apply_argv0_target(OsStr::new(argv0), &mut plan);
+            assert_eq!((plan.arm, plan.mingw), (arm, mingw), "{argv0}");
         }
     }
 

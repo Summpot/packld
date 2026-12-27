@@ -61,10 +61,14 @@ int main(void) {
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const IMAGE_SECTION_HEADER *s = sections + i;
         if (!memcmp(s->Name, ".pkdata", 8)) {
-            DWORD imports = dir[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-            if (imports <= s->VirtualAddress || imports >= s->VirtualAddress + s->Misc.VirtualSize ||
-                !trimmed(base + s->VirtualAddress, imports - s->VirtualAddress)) return 1;
+            DWORD length = (s->Misc.VirtualSize + 4095u) & ~4095u;
+            if (!trimmed(base + s->VirtualAddress, length)) return 1;
             checked++;
+        }
+        if (!memcmp(s->Name, ".pkmeta", 8)) {
+            DWORD imports = dir[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            if (imports < s->VirtualAddress || imports >= s->VirtualAddress + s->Misc.VirtualSize)
+                return 1;
         }
         if (!memcmp(s->Name, ".pkld", 6)) {
             if (!trimmed(base + s->VirtualAddress, s->Misc.VirtualSize & ~4095u)) return 2;

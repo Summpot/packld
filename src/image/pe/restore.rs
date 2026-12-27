@@ -1,8 +1,7 @@
-use super::{PAGE_SIZE, Section, align_up, blocks, overlaps, put_u32, u16_le, u32_le};
+use super::{PAGE_SIZE, Section, align_up, blocks, loader::NativeRanges, overlaps, put_u32, u16_le, u32_le};
 use crate::{codec::encoder, config::Bcj, image::RestoreSection, pack::Target};
 use anyhow::Result;
 use object::pe::*;
-use std::ops::Range;
 
 const RX: u32 = 0x20;
 const R: u32 = 2;
@@ -44,12 +43,16 @@ impl Plan {
     // Each removed run is the suffix of one PE section. Splitting at the
     // next native page preserves all original addresses, including pointers
     // inside TLS, LoadConfig, debug records and the import lookup tables.
+    // Within read-only sections, the retained prefix is trimmed down to
+    // file_align past the last loader byte so the rest of that page can
+    // still be compressed and restored in place.
     pub fn data_sections(
         &mut self,
         scope: &mut encoder::Scope<'_>,
         bytes: &[u8],
         sections: &[Section],
-        native: &[Range<usize>],
+        native: &NativeRanges,
+        reloc_table: Option<&[u8]>,
         exception: (usize, usize),
         alignment: usize,
     ) -> Result<Vec<Section>> {
@@ -83,20 +86,40 @@ impl Plan {
             let base = s.virtual_addr;
             let end = base + size;
             let mut start = base;
-            for range in native.iter().chain(std::iter::once(&(end..end))) {
+            for range in native.pages.iter().chain(std::iter::once(&(end..end))) {
                 if range.end <= start {
                     continue;
                 }
                 let stop = range.start.min(end);
-                let prefix = start - remaining.virtual_addr;
-                let raw = stop.saturating_sub(start);
+                let page_prefix = start - remaining.virtual_addr;
+                let prefix = if protect == R && filter == 0 && page_prefix > 0 && alignment > 0 {
+                    let last_native = native
+                        .exact
+                        .iter()
+                        .filter(|r| r.start < start && r.end > remaining.virtual_addr)
+                        .map(|r| r.end.min(start))
+                        .max()
+                        .unwrap_or(remaining.virtual_addr);
+                    let trimmed =
+                        align_up(last_native - remaining.virtual_addr, alignment).min(page_prefix);
+                    clamp_prefix_for_relocs(
+                        reloc_table,
+                        remaining.virtual_addr,
+                        trimmed,
+                        page_prefix,
+                        alignment,
+                    )
+                } else {
+                    page_prefix
+                };
+                let raw = stop.saturating_sub(remaining.virtual_addr + prefix);
                 let eligible = if filter == PDATA_DELTA {
                     start == base && stop == end && raw != 0
                 } else {
                     raw >= PAGE_SIZE && (protect != RW || stop == end)
                 };
                 if eligible {
-                    let pos = s.raw_ptr + (start - base);
+                    let pos = s.raw_ptr + (remaining.virtual_addr + prefix - base);
                     let original = &bytes[pos..pos + raw];
                     let mut deltas;
                     let input = if filter == PDATA_DELTA {
@@ -170,6 +193,65 @@ impl Plan {
             }
         }
         Ok(output)
+    }
+}
+
+fn clamp_prefix_for_relocs(
+    table: Option<&[u8]>,
+    base: usize,
+    mut prefix: usize,
+    max_prefix: usize,
+    alignment: usize,
+) -> usize {
+    let Some(table) = table else {
+        return max_prefix;
+    };
+    if prefix >= max_prefix {
+        return max_prefix;
+    }
+    loop {
+        let boundary = base + prefix;
+        let mut next = prefix;
+        let mut pos = 0;
+        while pos < table.len() {
+            let Some(header) = table.get(pos..pos + 8) else {
+                return max_prefix;
+            };
+            let page = u32_le(header, 0) as usize;
+            let size = u32_le(header, 4) as usize;
+            if size < 8 || !size.is_multiple_of(2) {
+                return max_prefix;
+            }
+            let Some(entries) = table.get(pos + 8..pos + size) else {
+                return max_prefix;
+            };
+            for entry in entries.as_chunks::<2>().0 {
+                let field = u16_le(entry, 0);
+                let kind = field >> 12;
+                if kind == 0 {
+                    continue;
+                }
+                let Some(rva) = page.checked_add(usize::from(field & 0xfff)) else {
+                    return max_prefix;
+                };
+                if rva >= base + max_prefix {
+                    continue;
+                }
+                if kind != IMAGE_REL_BASED_DIR64 {
+                    if rva >= boundary {
+                        next = max_prefix;
+                    }
+                } else if rva < boundary && rva.saturating_add(8) > boundary {
+                    next = next.max(align_up(rva + 8 - base, alignment));
+                }
+            }
+            pos += size;
+        }
+        next = next.min(max_prefix);
+        if next == prefix {
+            return prefix;
+        }
+        prefix = next;
     }
 }
 
