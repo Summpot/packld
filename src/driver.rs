@@ -21,6 +21,7 @@ use std::{
 
 mod aot;
 mod backend;
+mod mold;
 #[cfg(windows)]
 mod msvc;
 
@@ -434,12 +435,6 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
         args = args::expand_linker_lists(args);
     }
     let mut plan = Plan::parse_link(&args, flavor, &config, aot_zig.is_some());
-    let lib_alias = args::is_lib_alias(&argv0);
-    if lib_alias {
-        plan.query = true;
-    } else if plan.flavor == Flavor::Ld {
-        args::apply_argv0_target(&argv0, &mut plan);
-    }
     let rust_linker = backend::rust_linker(&mut plan, &config, &mut args);
     let converted = plan.flavor != flavor;
     let flavor = plan.flavor;
@@ -544,7 +539,7 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
     let zig_cc = aot_zig.is_some() && flavor == Flavor::Cc;
     let mut cmd = aot_zig
         .or(rust_linker)
-        .unwrap_or_else(|| backend::command(&plan, &config, bitcode, lib_alias, &mut args));
+        .unwrap_or_else(|| backend::command(&plan, &config, bitcode, &mut args));
     let zigbuild = backend::is_zig(&cmd);
     if !config.disabled && !plan.query {
         let zig = zig_cc || zigbuild;
@@ -603,13 +598,23 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
         );
     }
     #[cfg(windows)]
-    let status = if flavor == Flavor::Msvc && !plan.query && msvc::is_link(cmd.get_program()) {
+    let status = if mold::is_mold(cmd.get_program())
+        && let Some(arg0) = mold::target_arg0(flavor, plan.mingw, plan.arm)
+    {
+        mold::spawn(&cmd, arg0)
+    } else if flavor == Flavor::Msvc && !plan.query && msvc::is_link(cmd.get_program()) {
         msvc::run(&mut cmd)
     } else {
         cmd.status()
     };
     #[cfg(not(windows))]
-    let status = cmd.status();
+    let status = if mold::is_mold(cmd.get_program())
+        && let Some(arg0) = mold::target_arg0(flavor, plan.mingw, plan.arm)
+    {
+        mold::spawn(&cmd, arg0)
+    } else {
+        cmd.status()
+    };
     let status =
         status.with_context(|| format!("running {:?} (PACKLD_REAL_LINKER)", cmd.get_program()))?;
     if status.success() {

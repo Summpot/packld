@@ -1,6 +1,6 @@
 [package]
 name = "packld"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.89"
 description = "A Rust linker driver for static data and executable code compression on Linux and Windows"
@@ -23,7 +23,7 @@ find-msvc-tools = "0.1"
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "coff", "pe", "archive", "std", "unaligned"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Console", "Win32_System_Threading"] }
 
 [build-dependencies]
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf", "std", "unaligned"] }

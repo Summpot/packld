@@ -1,5 +1,6 @@
+use super::mold;
 use crate::{
-    args::{self, Plan},
+    args::Plan,
     config::{Config, Flavor},
 };
 use std::{
@@ -122,59 +123,40 @@ pub(super) fn rust_linker(
     Some(cmd)
 }
 
-fn is_link_frontend(program: &OsStr) -> bool {
-    matches!(
-        args::unversioned_stem(program).as_str(),
-        "link" | "mold-link" | "lld-link" | "radlink"
-    )
-}
-
 pub(super) fn command(
     plan: &Plan,
     config: &Config,
     bitcode: bool,
-    lib_alias: bool,
     args: &mut Vec<OsString>,
 ) -> Command {
     if plan.flavor == Flavor::Msvc {
         let arch = if plan.arm { "aarch64" } else { "x86_64" };
-        let tool = find_msvc_tools::find_tool(arch, if lib_alias { "lib.exe" } else { "link.exe" });
-        let cmd = if config.real.is_none()
+        let tool = find_msvc_tools::find_tool(arch, "link.exe");
+        let real = config
+            .real
+            .as_deref()
+            .filter(|r| !mold::is_mold(r) || mold::target_arg0(plan.flavor, false, plan.arm).is_some());
+        if real.is_none()
             && !bitcode
             && let Some(msvc) = &tool
         {
-            msvc.to_command()
-        } else {
-            let mut cmd = Command::new(
-                config
-                    .real
-                    .as_deref()
-                    .unwrap_or_else(|| OsStr::new("lld-link")),
-            );
-            if let Some(msvc) = tool {
-                for (key, value) in msvc.env() {
-                    if config.real.is_some() && key == "LIB" && env::var_os("LIB").is_some() {
-                        continue;
-                    }
-                    cmd.env(key, value);
+            return msvc.to_command();
+        }
+        let mut cmd = Command::new(real.unwrap_or_else(|| OsStr::new("lld-link")));
+        if let Some(msvc) = tool {
+            for (key, value) in msvc.env() {
+                if real.is_some() && key == "LIB" && env::var_os("LIB").is_some() {
+                    continue;
                 }
+                cmd.env(key, value);
             }
-            cmd
-        };
-        if lib_alias
-            && is_link_frontend(cmd.get_program())
-            && !args.first().is_some_and(|s| {
-                s.to_str().is_some_and(|a| {
-                    a.strip_prefix(['/', '-'])
-                        .is_some_and(|k| k.eq_ignore_ascii_case("lib"))
-                })
-            })
-        {
-            args.insert(0, OsString::from("/lib"));
         }
         return cmd;
     }
-    if let Some(real) = &config.real {
+    let mold_real = config.real.as_deref().filter(|r| mold::is_mold(r));
+    if let Some(real) = &config.real
+        && mold_real.is_none()
+    {
         if cfg!(windows) && real == "ld.lld" {
             return Command::new("ld.lld.exe");
         }
@@ -194,6 +176,11 @@ pub(super) fn command(
         format!("{arch}-linux-{abi}")
     };
     if plan.flavor == Flavor::Ld {
+        if let Some(real) = mold_real
+            && mold::target_arg0(plan.flavor, plan.mingw, plan.arm).is_some()
+        {
+            return Command::new(real);
+        }
         let lld = args.first().is_some_and(|s| s == "-flavor");
         if lld || plan.mingw || bitcode || !native_linux {
             if !lld
@@ -211,13 +198,27 @@ pub(super) fn command(
     }
     let explicit_target = explicit_target(args);
     let cross = plan.mingw || !native_linux || musl;
+    let use_mold_cc = mold_real.is_some() && !(plan.mingw && plan.arm);
     let clang = |mut cmd: Command, args: &mut Vec<OsString>| {
         if !explicit_target && plan.mingw {
             cmd.arg(format!("--target={arch}-w64-windows-gnu"));
         } else if !explicit_target && cross {
             cmd.arg(format!("--target={prefix}"));
         }
-        if (bitcode || (cross && !plan.mingw)) && !explicit_linker(args) {
+        if use_mold_cc && !explicit_linker(args) {
+            if let Some(real) = mold_real
+                && (cfg!(windows) && !plan.mingw
+                    || Path::new(real).components().count() > 1
+                    || Path::new(real).is_absolute())
+            {
+                let path = mold::resolve_program(real).unwrap_or_else(|| Path::new(real).to_path_buf());
+                let mut flag = OsString::from("--ld-path=");
+                flag.push(path);
+                cmd.arg(flag);
+            } else {
+                cmd.arg("-fuse-ld=mold");
+            }
+        } else if (bitcode || (cross && !plan.mingw)) && !explicit_linker(args) {
             cmd.arg("-fuse-ld=lld");
         }
         // Clang ignores -no-pie for a static link and warns on stderr.
@@ -404,36 +405,6 @@ mod tests {
             "musl-gcc"
         );
         assert!(target_cc("x86_64-unknown-linux-gnu", get).is_none());
-    }
-
-    #[test]
-    fn lib_alias_prepends_lib_flag_only_for_link_frontends() {
-        let mut cfg = Config {
-            real: Some(OsString::from("mold-link.exe")),
-            flavor: None,
-            code: crate::config::Code::Auto,
-            bcj: crate::config::Bcj::Auto,
-            shuffle: true,
-            data: crate::config::Data::Auto,
-            min_bytes: None,
-            jobs: 1,
-            decode_jobs: 1,
-            code_prefix: 0,
-            deterministic: true,
-            trace: false,
-            disabled: false,
-        };
-        let mut args = vec![OsString::from("/out:a.lib"), OsString::from("a.obj")];
-        let plan = Plan::parse(&args, Flavor::Msvc, &cfg);
-        let cmd = command(&plan, &cfg, false, true, &mut args);
-        assert_eq!(cmd.get_program(), "mold-link.exe");
-        assert_eq!(args[0], "/lib");
-
-        cfg.real = Some(OsString::from("mold-lib.exe"));
-        let mut args = vec![OsString::from("/out:a.lib"), OsString::from("a.obj")];
-        let cmd = command(&plan, &cfg, false, true, &mut args);
-        assert_eq!(cmd.get_program(), "mold-lib.exe");
-        assert_eq!(args[0], "/out:a.lib");
     }
 
     #[test]
