@@ -73,6 +73,7 @@ fn musl_ld_args(args: &[OsString]) -> Option<Vec<OsString>> {
     while let Some(arg) = args.next() {
         match arg.to_str()? {
             "-nostartfiles" | "-nodefaultlibs" | "-m64" | "-no-pie" | "-fuse-ld=lld" => {}
+            "-mfix-cortex-a53-843419" => out.push("--fix-cortex-a53-843419".into()),
             "-static-pie" => out.extend(
                 ["-static", "-pie", "--no-dynamic-linker", "-z", "text"].map(OsString::from),
             ),
@@ -288,6 +289,21 @@ pub(super) fn command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_musl_link_preserves_the_cortex_a53_workaround() {
+        let args = [
+            "-mfix-cortex-a53-843419",
+            "a.o",
+            "-static",
+            "-nodefaultlibs",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            musl_ld_args(&args).unwrap(),
+            ["--fix-cortex-a53-843419", "a.o", "-static"]
+        );
+    }
 
     #[test]
     fn direct_musl_link_requires_static_rustc_arguments() {
