@@ -16,13 +16,7 @@ use std::{
 };
 
 pub(super) fn is_mold(program: &OsStr) -> bool {
-    let name = Path::new(program)
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    stem == "mold"
+    crate::args::linker_stem(program) == "mold"
 }
 
 pub(super) fn target_arg0(flavor: Flavor, mingw: bool, arm: bool) -> Option<&'static str> {

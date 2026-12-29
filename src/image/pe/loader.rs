@@ -211,8 +211,18 @@ mod tests {
                 0xb000..0xe000,
             ]
         );
-        assert!(ranges.exact.iter().any(|r| r.start == 0x1000 && r.end == 0x1030));
-        assert!(ranges.exact.iter().any(|r| r.start == 0x4ff0 && r.end == 0x5022));
+        assert!(
+            ranges
+                .exact
+                .iter()
+                .any(|r| r.start == 0x1000 && r.end == 0x1030)
+        );
+        assert!(
+            ranges
+                .exact
+                .iter()
+                .any(|r| r.start == 0x4ff0 && r.end == 0x5022)
+        );
         dirs[13] = (0x6000, 32);
         assert!(native_ranges(&bytes, &[section], base, |i| dirs[i], &[]).is_none());
     }

@@ -132,10 +132,9 @@ pub(super) fn command(
     if plan.flavor == Flavor::Msvc {
         let arch = if plan.arm { "aarch64" } else { "x86_64" };
         let tool = find_msvc_tools::find_tool(arch, "link.exe");
-        let real = config
-            .real
-            .as_deref()
-            .filter(|r| !mold::is_mold(r) || mold::target_arg0(plan.flavor, false, plan.arm).is_some());
+        let real = config.real.as_deref().filter(|r| {
+            !mold::is_mold(r) || mold::target_arg0(plan.flavor, false, plan.arm).is_some()
+        });
         if real.is_none()
             && !bitcode
             && let Some(msvc) = &tool
@@ -211,7 +210,8 @@ pub(super) fn command(
                     || Path::new(real).components().count() > 1
                     || Path::new(real).is_absolute())
             {
-                let path = mold::resolve_program(real).unwrap_or_else(|| Path::new(real).to_path_buf());
+                let path =
+                    mold::resolve_program(real).unwrap_or_else(|| Path::new(real).to_path_buf());
                 let mut flag = OsString::from("--ld-path=");
                 flag.push(path);
                 cmd.arg(flag);

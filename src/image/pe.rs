@@ -305,7 +305,7 @@ pub fn pack(
 
     let code = blocks::compress(scope, text_bytes, target, config.bcj, decode_jobs);
     let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
-    let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs);
+    let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs, file_align);
     let mut layout = if section_align == PAGE_SIZE
         && file_align <= PAGE_SIZE
         && let Some(ranges) =
@@ -321,15 +321,7 @@ pub fn pack(
         }) {
             return Ok(None);
         }
-        plan.data_sections(
-            scope,
-            bytes,
-            &sections,
-            &ranges,
-            reloc_table,
-            dir(3),
-            file_align,
-        )?
+        plan.data_sections(scope, bytes, &sections, &ranges, reloc_table, dir(3))?
     } else {
         sections.clone()
     };

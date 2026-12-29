@@ -1,4 +1,6 @@
-use super::{PAGE_SIZE, Section, align_up, blocks, loader::NativeRanges, overlaps, put_u32, u16_le, u32_le};
+use super::{
+    PAGE_SIZE, Section, align_up, blocks, loader::NativeRanges, overlaps, put_u32, u16_le, u32_le,
+};
 use crate::{codec::encoder, config::Bcj, image::RestoreSection, pack::Target};
 use anyhow::Result;
 use object::pe::*;
@@ -13,6 +15,7 @@ pub(super) struct Plan {
     pub descriptors: Vec<RestoreSection>,
     decode_jobs: usize,
     target: Target,
+    file_align: usize,
 }
 
 impl Plan {
@@ -22,6 +25,7 @@ impl Plan {
         code: blocks::Payload,
         target: Target,
         decode_jobs: usize,
+        file_align: usize,
     ) -> Self {
         Self {
             descriptors: vec![RestoreSection {
@@ -37,6 +41,7 @@ impl Plan {
             payload: code.bytes,
             decode_jobs,
             target,
+            file_align,
         }
     }
 
@@ -54,8 +59,8 @@ impl Plan {
         native: &NativeRanges,
         reloc_table: Option<&[u8]>,
         exception: (usize, usize),
-        alignment: usize,
     ) -> Result<Vec<Section>> {
+        let alignment = self.file_align;
         let mut output = Vec::new();
         for &s in sections {
             let flags = s.chars

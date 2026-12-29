@@ -66,20 +66,22 @@ fn raw_backend(name: &str) -> bool {
         || base.ends_with("-ld.wild")
 }
 
-fn stem(path: &OsStr) -> String {
-    let name = Path::new(path)
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+pub(crate) fn linker_stem(path: &OsStr) -> String {
+    // Cross builds can supply a linker path with either separator on any host.
+    let path = path.to_string_lossy();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut stem = name.to_ascii_lowercase();
+    if stem.ends_with(".exe") {
+        stem.truncate(stem.len() - 4);
+    }
+    stem
 }
 
 pub fn infer(argv0: &OsStr, args: &[OsString], config: &Config) -> Flavor {
     if let Some(flavor) = config.flavor {
         return flavor;
     }
-    let backend = config.real.as_deref().map(stem).unwrap_or_default();
+    let backend = config.real.as_deref().map(linker_stem).unwrap_or_default();
     if msvc_backend(&backend) {
         return Flavor::Msvc;
     }
@@ -118,7 +120,7 @@ pub fn infer(argv0: &OsStr, args: &[OsString], config: &Config) -> Flavor {
                 )
                 || s.starts_with("--target=")
         });
-    if (raw_backend(&backend) && !has_cc_flag) || raw_backend(&stem(argv0)) {
+    if (raw_backend(&backend) && !has_cc_flag) || raw_backend(&linker_stem(argv0)) {
         return Flavor::Ld;
     }
     if !backend.is_empty() && !is_plain_mold {
@@ -802,6 +804,7 @@ mod tests {
             ("aarch64-linux-gnu-ld.lld-19", Flavor::Ld),
             ("aarch64-linux-gnu-ld.mold", Flavor::Ld),
             ("aarch64-linux-gnu-ld.wild", Flavor::Ld),
+            (r"C:\LLVM\bin\LD.LLD.EXE", Flavor::Ld),
             ("lld-link", Flavor::Msvc),
             ("lld-link-19", Flavor::Msvc),
             ("mold-link", Flavor::Msvc),
@@ -834,7 +837,11 @@ mod tests {
             Flavor::Msvc
         );
         assert_eq!(
-            infer(OsStr::new("packld"), &args(&["-m", "elf_x86_64"]), &mold_cfg),
+            infer(
+                OsStr::new("packld"),
+                &args(&["-m", "elf_x86_64"]),
+                &mold_cfg
+            ),
             Flavor::Ld
         );
     }
