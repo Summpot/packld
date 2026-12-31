@@ -8,7 +8,7 @@ mod parse;
 #[path = "plz/phrases.rs"]
 mod phrases;
 
-use parse::{Finder, Prices, Sequence};
+use parse::{Finder, Forward, Prices, Sequence};
 
 type SequenceCode = [u8; 3];
 
@@ -396,7 +396,7 @@ impl Stream {
                 self.finish(kind, tokens, &dict, &seq, lit)
             });
         }
-        estimate.then(|| Prices::new(&tables, &byte_tables, mode, parsed))
+        estimate.then(|| Prices::new(&tables, &byte_tables, mode))
     }
 
     fn finish(
@@ -437,14 +437,13 @@ impl Stream {
     }
 }
 
-// Relative costs calibrated on 256 KiB Winc and Argus blocks with the
-// x86-64 PE stub. SIMD staging costs about half as much per byte as the
-// predecessor chain. An escape adds a branch and a dependent lookup.
-// Table setup scales with both encoded frequencies and expanded slots.
-// The ten sequence tables have the same slot count in every candidate.
+// All models stage four independent literals at a time. DELTA also
+// reconstructs a predictor, sometimes with a serial dependency. Table setup
+// scales with encoded frequencies and expanded slots. The seven sequence
+// tables have the same slot count in every candidate.
 fn literal_work(mode: u8, n: usize, header: usize) -> usize {
     let (cost, slots) = match mode {
-        DELTA => (4, 512), // SIMD followed by scalar prediction
+        DELTA => (3, 512),
         POSITION | PREVIOUS => (2, 4 * 512),
         _ => (2, 512),
     };
@@ -474,7 +473,7 @@ impl Candidates {
         // Allow at most 0.5% extra, in whole alignment units.
         let limit = span + (span / 200 / 8) * 8;
         // Require a meaningful gain even inside the budget. One extra
-        // aligned byte should pay for more than an escape.
+        // aligned byte should pay for several literal operations.
         let score = work + 8 * size.next_multiple_of(8);
         if size > limit
             || self
@@ -504,18 +503,11 @@ impl Candidates {
     }
 }
 
-// Compare actual stored costs before applying the decode preference.
-// Short scans are cheap. A large asset can occupy the last busy worker
-// long after the other blocks finish, so require a larger saving there.
-fn refine(len: usize, before: usize, after: usize) -> bool {
-    let gain = before - after;
-    if len <= 64 * 1024 {
-        gain * 100 >= before
-    } else if len > 512 * 1024 {
-        gain * 16 >= before
-    } else {
-        gain * 28 >= before
-    }
+// Compare serialized sizes before the decode preference. A new offset
+// history can take a second pass to settle. Further passes need a gain
+// of at least one aligned word and 0.25% of the preceding size.
+fn refine(before: usize, after: usize) -> bool {
+    before - after >= before.div_ceil(400).max(8)
 }
 
 pub(super) fn compress(input: &[u8], limit: usize) -> Vec<u8> {
@@ -559,20 +551,35 @@ pub(super) fn compress(input: &[u8], limit: usize) -> Vec<u8> {
     if size > limit * 2 || (runs * 256 < input.len() && size >= input.len()) {
         return candidates.select();
     }
-    // Freeze the model during each backwards pass. Reprice from the
-    // actual serialized parse, including the new recent-distance history.
+    // Reprice from actual serialized parses. Keep the whole candidate
+    // set so even a worse pass can seed a better model without losing
+    // the smallest or fastest earlier stream.
+    let mut parser = Forward::new(&finder);
     let mut previous = initial;
-    for pass in 1..=2 {
-        let Some(model) = prices else { break };
-        let parsed = finder.reparse(&model, &previous);
+    for pass in 1..=6 {
+        let Some(model) = &prices else { break };
+        let parsed = parser.reparse(model);
         if parsed == previous {
             break;
         }
-        prices = Stream::default().encode(input, &parsed, pass == 1, &mut candidates);
-        if pass == 1 && !refine(input.len(), size, candidates.smallest()) {
+        let before = candidates.smallest();
+        prices = Stream::default().encode(input, &parsed, true, &mut candidates);
+        previous = parsed;
+        if pass >= 2 && !refine(before, candidates.smallest()) {
             break;
         }
-        previous = parsed;
+    }
+    // On match-heavy blocks, try one lower-work parse using the final
+    // model. It competes within the same global 0.5% size allowance.
+    if previous.len() * 32 >= input.len()
+        && candidates.smallest() * 8 >= input.len()
+        && let Some(mut model) = prices
+    {
+        model.prefer_fewer_sequences();
+        let parsed = parser.reparse(&model);
+        if parsed != previous {
+            Stream::default().encode(input, &parsed, false, &mut candidates);
+        }
     }
     candidates.select()
 }
@@ -594,10 +601,10 @@ pub(super) fn decompress(input: &[u8], size: usize) -> Vec<u8> {
 #[cfg(test)]
 #[test]
 fn plz_reparse_stops_at_convergence() {
-    for (len, minimum_gain) in [(32768, 28), (262144, 100), (1048576, 175)] {
-        assert!(!refine(len, 2800, 2800));
-        assert!(!refine(len, 2800, 2801 - minimum_gain));
-        assert!(refine(len, 2800, 2800 - minimum_gain));
+    for (before, gain) in [(500, 8), (4096, 11), (40000, 100)] {
+        assert!(!refine(before, before));
+        assert!(!refine(before, before + 1 - gain));
+        assert!(refine(before, before - gain));
     }
 }
 

@@ -1,5 +1,63 @@
 # Benchmarks
 
+## Forward PLZ on Windows and Linux
+
+The [measurements](results/plz-v5-forward.json) compare applications linked with `619897b` and with the revised encoder and startup code on a Ryzen 7 9700X. The Windows 11 x86-64 run used Rust 1.101.0 and Clang 21.1.6. The Debian x86-64 run used WSL2, Rust 1.99.1 and Clang 22.1.8. Both drivers linked the same inputs on each host.
+
+| Platform and input | Previous bytes | New bytes | Previous P50 / P95 (ms) | New P50 / P95 (ms) | Native P50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows, plain | 78,848 | 76,288 | 6.07 / 7.66 | 5.80 / 7.28 | 5.43 |
+| Windows, 8 MiB catalog | 394,240 | 299,008 | 13.41 / 16.51 | 7.87 / 10.51 | 6.14 |
+| Windows, source text | 190,464 | 186,368 | 6.51 / 7.92 | 6.31 / 7.68 | 5.24 |
+| Linux, plain | 230,368 | 189,408 | 1.60 / 1.78 | 1.42 / 1.59 | 0.57 |
+| Linux, 8 MiB catalog | 558,288 | 459,984 | 7.97 / 10.05 | 7.23 / 9.68 | 0.89 |
+| Linux, source text | 353,488 | 349,392 | 2.20 / 2.61 | 1.84 / 2.16 | 0.60 |
+
+Startup covers process creation through the first flushed line, with a warm file cache. Each case used three warmups per variant and 150 balanced rounds. Every launch completed with the same output as the native build. All six applications had lower median and P95 startup times in this run. Native launches remained faster. The 8 MiB catalog used eight decode jobs on Windows and one on Linux. Its Stage A record fell from 310,264 to 218,104 bytes on both platforms.
+
+Within each round the catalog started a median 5.44 ms earlier on Windows (95% interval 5.30–5.56 ms) and 0.66 ms earlier on Linux (0.55–0.87 ms). The JSON includes all launch samples in microseconds. The `order_key` for each case expands the compact launch orders. The `paired_us` array gives the median of the per-round differences and a two-sided 95% sign-test interval. These measurements describe this host and workload. Cold starts and GUI first frames require separate measurements.
+
+The final packed applications matched the SHA-256 digests measured before the scheduler and search-window changes on both hosts. In the earlier Windows session the catalog medians were 11.37 and 6.70 ms. With background compilation they were 17.12 and 10.84 ms, and the plain probe's median rose from 9.52 to 9.69 ms. In a separate run with heavy contention, even the native catalog median reached 50.49 ms. The two packed catalog medians were then 91.05 and 92.83 ms. The JSON keeps these sessions separate.
+
+The Windows x64 .NET Native AOT tests exercised both an executable and a shared library. With .NET 10, the packed outputs changed from 563,200 to 556,032 bytes and from 526,848 to 523,776 bytes, respectively. With .NET 11, the corresponding changes were 565,248 to 563,200 and 532,992 to 526,336 bytes.
+
+### Cost at link time
+
+Five Windows builds per driver with randomized order measured the full `rustc` invocation. The median for the 8 MiB catalog fell from 3.43 to 1.87 seconds. For the plain application it increased from 269 to 300 ms and for the source text from 665 to 774 ms. Image compression alone rose from 49 to 70 ms on the plain probe.
+
+The [pre-link benchmark](#pre-link-data-and-archive-costs) used fixed objects, eight workers, one warmup and five timed rounds. Peak memory covers the packld process, excluding the native linker. Each input below produced a working application with image compression disabled.
+
+| Windows input | Previous → new pre-link (ms) | Previous → new peak (MiB) | Previous → new bytes |
+| --- | ---: | ---: | ---: |
+| Eight small tables | 46.6 → 4.4 | 16.5 → 18.5 | 116,736 → 115,712 |
+| 8 MiB catalog | 2,878 → 1,442 | 292.5 → 438.0 | 424,960 → 331,264 |
+| Catalog and seven 128 KiB tables | 3,576 → 1,525 | 338.2 → 440.7 | 466,432 → 359,936 |
+| Same tables in one library | 5,229 → 1,755 | 248.2 → 439.9 | 466,432 → 359,936 |
+
+A separate five-round experiment isolated the scheduler. Both drivers used the same forward parser, release profile and fixed objects. With chili 0.2.1 the median pre-link times for the catalog alone, mixed inputs and archive were 5.59, 7.01 and 9.51 seconds. With Rayon 1.12 they were 1.91, 2.26 and 2.14 seconds. All output hashes matched. Active workers keep separate search buffers. On the mixed inputs the peak grew from 256 to 601 MiB. A subsequent three-round comparison reduced the Rayon peak from 601 to 439 MiB by retaining full path state only for the next 128 positions. The output hashes still matched.
+
+A three-round comparison on the same mixed inputs limited Rayon to three workers to bring the peak close to that of eight chili workers. The first two rows use the same parser. The remaining rows use the final bounded window and precomputed match-length prices. Every run had the same output digest.
+
+| Link workers | Median pre-link (s) | Median peak (MiB) |
+| --- | ---: | ---: |
+| chili, 8 | 7.16 | 257.6 |
+| Rayon, 3 | 4.71 | 246.1 |
+| Final, 1 | 8.67 | 81.9 |
+| Final, 2 | 4.61 | 133.7 |
+| Final, 4 | 2.55 | 238.1 |
+| Final, 8 | 1.68 | 440.4 |
+
+On this workload, `PACKLD_JOBS=4` kept the driver's peak below 240 MiB. The JSON also includes a separate worker-count sweep during concurrent compilation.
+
+### Repeating the measurements
+
+Build the previous driver in a separate checkout. The optional source-text input used 488,473 bytes of concatenated baseline Rust and C sources and headers. Its exact digest is in the JSON.
+
+```sh
+python benchmarks/compare.py --no-upx --baseline path/to/previous/packld --starts 150 --output comparison.json
+python benchmarks/prelink.py --skew --packld path/to/current/packld --baseline path/to/previous/packld --jobs 8 --rounds 5 --output prelink.json
+```
+
 ## Winc startup on Windows x86-64
 
 ![Distribution of Winc launch times to the first frame for native MSVC, packld 0.1.2 and packld 0.1.3](results/winc-0.1.3.svg)
@@ -47,7 +105,7 @@ The probe benchmark compares native linking, adaptive PLZ and UPX. UPX uses its 
 
 ## Codec comparison
 
-Run from the repository root with the locked Cargo dependencies cached. The comparison builds packld in a separate temporary target directory. On Windows it uses the static CRT for packld itself. Each packld variant uses the same dependencies and a fresh final link. UPX processes the corresponding native executable. The optional `--input FILE` adds a fourth workload alongside the generated catalog.
+Run from the repository root with the locked Cargo dependencies cached. The comparison builds packld in a separate temporary target directory. On Windows it uses the static CRT for packld itself. Each packld variant uses the same dependencies and a fresh final link. UPX processes the corresponding native executable. Pass `--no-upx` to skip both UPX variants and their tool dependency. The optional `--input FILE` adds a fourth workload alongside the generated catalog.
 
 ```sh
 python benchmarks/compare.py --starts 80 120 --output comparison.json
@@ -264,6 +322,11 @@ The benchmark reuses identical objects, disables image compression, warms up eac
 | `unchanged` | A large, unreferenced archive member and a small function | Scanning without a rewrite |
 | `one_member` | The same members plus a 2 MiB catalog | Staging one compressed member and relocating the index |
 | `small_tables` | Eight separate constant arrays in one object | Automatic selection of subthreshold tables |
+| `large_asset` (with `--skew`) | One 8 MiB catalog | Splitting a large input into independent blocks |
+| `skewed_objects` (with `--skew`) | Seven 128 KiB tables followed by that catalog | Reusing workers as the small inputs finish |
+| `skewed_archive` (with `--skew`) | All eight tables in one library | Work sharing across archive members and blocks |
+
+Pass `--skew` to include the last three workloads. The reader checks a rolling checksum over every byte of each linked table. For a scheduling-only comparison, use the same compression algorithm, release profile, linker and worker count in both builds. The output digests should match across drivers in that comparison.
 
 The [Windows x86-64 measurements](results/windows-x86_64-prelink.json) use Clang 23.1.3, eight workers and seven timed links per driver. The JSON includes the SHA-256 digests of both drivers and each output.
 

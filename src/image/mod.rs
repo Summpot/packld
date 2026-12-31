@@ -99,6 +99,7 @@ pub struct CodeStats {
 }
 
 pub fn pack_image(
+    pool: &encoder::Pool,
     path: &Path,
     config: &Config,
     stats: &Stats,
@@ -108,14 +109,12 @@ pub fn pack_image(
         Ok(b) => b,
         Err(_) => return Ok(None),
     };
-    let pool = encoder::pool(config.jobs, config.trace);
-    let mut scope = pool.scope();
     let packed = if bytes.starts_with(b"MZ") {
-        let plain_assets = flavor == Flavor::Msvc && stats.assets > 1 && stats.fixups == 0;
-        pe::pack(&mut scope, &bytes, config, plain_assets)?
+        let plain_assets = flavor == Flavor::Msvc && stats.assets != 0 && stats.fixups == 0;
+        pe::pack(pool, &bytes, config, plain_assets)?
     } else if bytes.starts_with(b"\x7fELF") {
         elf::pack(
-            &mut scope,
+            pool,
             &bytes,
             stats.assets > 0,
             config.code_prefix,

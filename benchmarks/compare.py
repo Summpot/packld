@@ -37,7 +37,9 @@ def build(work, upx, env, extra=None, baseline=None):
     cargo = ["cargo", "rustc", "--release", "--locked", "--offline", "--bin", "packld",
              "--manifest-path", HERE.parent / "Cargo.toml"]
     files, cases = {}, {}
-    modes = MODES + (["baseline-plz"] if baseline else [])
+    modes = [m for m in MODES if upx or m not in UPX]
+    if baseline:
+        modes.append("baseline-plz")
     for case in CASES:
         if case == "input" and extra is None:
             continue
@@ -161,7 +163,10 @@ def compare_pair(cases, files, env, sessions):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--upx", default=shutil.which("upx"))
+    compressors = parser.add_mutually_exclusive_group()
+    compressors.add_argument("--upx", default=shutil.which("upx"))
+    compressors.add_argument("--no-upx", action="store_true",
+                             help="compare native and packld builds without requiring UPX")
     parser.add_argument("--baseline", type=Path, help="also link the same inputs with another PLZ driver")
     parser.add_argument("--starts", type=int, nargs="+", default=[80, 120],
                         help="number of timed rounds in each session")
@@ -170,8 +175,10 @@ def main():
     parser.add_argument("--input", type=Path, help="also embed this file in the assets probe")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not args.upx or not shutil.which(args.upx):
-        parser.error("install UPX or specify its path with --upx")
+    if args.no_upx:
+        args.upx = None
+    elif not args.upx or not shutil.which(args.upx):
+        parser.error("install UPX, specify its path with --upx or pass --no-upx")
     if min(args.starts) < 1:
         parser.error("starts must be positive")
     if args.pair_starts and (not args.baseline or min(args.pair_starts) < 1):
@@ -189,7 +196,7 @@ def main():
         "host": f"{platform.system()} {platform.release()} {platform.machine()}",
         "rust": run(["rustc", "-V"], env),
         "clang": run(["clang", "--version"], env).splitlines()[0],
-        "upx": run([args.upx, "--version"], env).splitlines()[0],
+        "upx": run([args.upx, "--version"], env).splitlines()[0] if args.upx else None,
         "sessions": args.starts, "warmups": 3,
     }
     with tempfile.TemporaryDirectory(prefix="packld-compare-") as tmp:

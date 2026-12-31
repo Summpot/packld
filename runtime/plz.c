@@ -1,4 +1,4 @@
-// PLZ v5 (4-lane SIMD staged literals, no Order-1).
+// PLZ v5 with four interleaved literal lanes.
 #include <stddef.h>
 #include <stdint.h>
 #include "early.h"
@@ -9,9 +9,7 @@
 #define PK_ABI
 #endif
 
-#if defined(__x86_64__)
-#include <nmmintrin.h>
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
@@ -75,70 +73,12 @@ static inline byte symbol(Words *in, uint32_t *state, const uint32_t *table, uns
     return (byte)slot;
 }
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__aarch64__)
 static const uint8_t pk_refill[16][8] = {
 #define PLZ_ROW(a, b, c, d, e, f, g, h) {a, b, c, d, e, f, g, h},
 #include "plz_refill.h"
 #undef PLZ_ROW
 };
-#endif
-
-#if defined(__x86_64__)
-static inline int fast_literals(void) {
-    unsigned a, b, c, d;
-    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-    const unsigned required = (1u << 9) | (1u << 19) | (1u << 23);
-    return (c & required) == required;
-}
-
-static __attribute__((noinline, target("ssse3,sse4.1,popcnt"))) PK_ABI const byte *
-pk_plz_literals_simd(Ans *a, const uint32_t *table, const byte *next, const byte *end,
-                     byte *out, unsigned groups) {
-    __m128i v_x = _mm_loadu_si128((const __m128i *)a->x);
-    __m128i v_base = _mm_loadu_si128((const __m128i *)a->base);
-    __m128i v_ctx = v_base;
-    __m128i v_prev = _mm_set1_epi32((int)a->previous);
-    __m128i mask511 = _mm_set1_epi32(511);
-    __m128i zero = _mm_setzero_si128();
-    __m128i pack4 = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-
-    do {
-        if (next > end) return NULL;
-        __m128i v_idx = _mm_or_si128(_mm_and_si128(v_x, mask511), v_ctx);
-        v_x = _mm_srli_epi32(v_x, 9);
-        unsigned i0 = (unsigned)_mm_extract_epi16(v_idx, 0);
-        unsigned i1 = (unsigned)_mm_extract_epi16(v_idx, 2);
-        unsigned i2 = (unsigned)_mm_extract_epi16(v_idx, 4);
-        unsigned i3 = (unsigned)_mm_extract_epi16(v_idx, 6);
-        __m128i s01 = _mm_insert_epi32(_mm_cvtsi32_si128((int)table[i0]), (int)table[i1], 1);
-        __m128i s23 = _mm_insert_epi32(_mm_cvtsi32_si128((int)table[i2]), (int)table[i3], 1);
-        __m128i v_slot = _mm_unpacklo_epi64(s01, s23);
-        __m128i v_freq = _mm_srli_epi32(v_slot, 17);
-        __m128i v_off = _mm_and_si128(_mm_srli_epi32(v_slot, 8), mask511);
-        v_x = _mm_add_epi32(_mm_mullo_epi32(v_freq, v_x), v_off);
-
-        __m128i v_need = _mm_cmpeq_epi32(_mm_srli_epi32(v_x, 16), zero);
-        unsigned m = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(v_need));
-        uint64_t raw8, shuf8;
-        __builtin_memcpy_inline(&raw8, next, 8);
-        __builtin_memcpy_inline(&shuf8, pk_refill[m], 8);
-        next += 2u * (unsigned)__builtin_popcount(m);
-        __m128i v_low = _mm_cvtepu16_epi32(
-            _mm_shuffle_epi8(_mm_cvtsi64_si128((long long)raw8),
-                             _mm_cvtsi64_si128((long long)shuf8)));
-        v_x = _mm_or_si128(_mm_blendv_epi8(v_x, _mm_slli_epi32(v_x, 16), v_need), v_low);
-        v_ctx = _mm_or_si128(_mm_and_si128(_mm_slli_epi32(v_slot, 3), v_prev), v_base);
-
-        uint32_t four = (uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi8(v_slot, pack4));
-        __builtin_memcpy_inline(out, &four, 4);
-        out += 4;
-    } while (--groups);
-
-    _mm_storeu_si128((__m128i *)a->x, v_x);
-    return next;
-}
-#elif defined(__aarch64__)
-static inline int fast_literals(void) { return 1; }
 
 static __attribute__((noinline)) const byte *
 pk_plz_literals_simd(Ans *a, const uint32_t *table, const byte *next, const byte *end,
@@ -185,18 +125,31 @@ pk_plz_literals_simd(Ans *a, const uint32_t *table, const byte *next, const byte
     vst1q_u32(a->x, v_x);
     return next;
 }
-#else
-#define fast_literals() 0
 #endif
 
-// The scalar tail also handles complete streams on pre-SSE4.1 CPUs.
+// On x86-64 let independent integer multiplies and table loads overlap.
+// Each group can consume at most eight bytes of the readable trailer.
+// Keep the previous four symbols in a register for the PREVIOUS model.
 static int literals(Ans *a, const uint32_t *table, Words *in, byte *out, unsigned count) {
     unsigned i = 0;
-#if defined(__x86_64__) || defined(__aarch64__)
-    if (count >= 4 && fast_literals()) {
+#if defined(__aarch64__)
+    if (count >= 4) {
         in->next = pk_plz_literals_simd(a, table, in->next, in->end, out, count / 4);
         if (!in->next || in->next > in->end) return 0;
         i = count & ~3u;
+    }
+#else
+    uint32_t previous = 0;
+    for (; i + 4 <= count; i += 4) {
+        uint32_t four = 0;
+        #pragma clang loop unroll(full)
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned ctx = a->base[j] | (((previous >> (8 * j)) << 3) & a->previous);
+            four |= (uint32_t)symbol(in, &a->x[j], table + ctx, 9) << (j * 8);
+        }
+        if (in->next > in->end) return 0;
+        __builtin_memcpy_inline(out + i, &four, 4);
+        previous = four;
     }
 #endif
     for (; i < count; ++i) {
@@ -218,18 +171,25 @@ static inline unsigned take(uint64_t *data, uint32_t *bit, unsigned width) {
 
 // A full vector may only overwrite the gap before unread literals.
 // Short matches double their initialized history up to a vector width.
-static inline void match_copy(byte *p, unsigned d, size_t len, size_t gap) {
-    while (gap >= 16) {
+static inline __attribute__((always_inline)) void match_copy(byte *p, unsigned d, size_t len, size_t gap) {
+    while (d < 16 && gap >= 16) {
         byte chunk[16];
         __builtin_memcpy_inline(chunk, p - d, 16);
         __builtin_memcpy_inline(p, chunk, 16);
-        unsigned n = d < 16 ? d : 16;
-        if (len <= n) return;
-        p += n;
-        len -= n;
-        gap -= n;
-        if (d < 16) d *= 2;
+        if (len <= d) return;
+        p += d;
+        len -= d;
+        gap -= d;
+        d *= 2;
     }
+    while (gap >= 16) {
+        __builtin_memcpy_inline(p, p - d, 16);
+        if (len <= 16) return;
+        p += 16;
+        len -= 16;
+        gap -= 16;
+    }
+    #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
     for (size_t i = 0; i < len; ++i) p[i] = (p - d)[i];
 }
 
@@ -392,13 +352,21 @@ int packld_decode_v1(byte *out, size_t size, const byte *src, size_t len) {
             if (code >= 11) distance = (distance << 4) | low;
         }
         if (bit > nbits || count > size - lit) return 0;
-        if (!delta && count <= 16 && lit - pos >= 16 && size - lit >= 16) {
-            __builtin_memcpy_inline(out + pos, out + lit, 16);
-        } else if (delta && count == 1) {
-            unsigned value = out[lit];
-            if (pos >= r0) value += out[pos - r0];
-            out[pos] = (byte)value;
+        // Residuals can be added in parallel only when no byte in this
+        // run depends on a preceding byte of the same run.
+        if (count <= 16 && lit - pos >= 16 && size - lit >= 16 &&
+            (!delta || (r0 >= count && pos >= r0))) {
+            typedef byte Bytes __attribute__((vector_size(16)));
+            Bytes values;
+            __builtin_memcpy_inline(&values, out + lit, 16);
+            if (delta) {
+                Bytes pred;
+                __builtin_memcpy_inline(&pred, out + pos - r0, 16);
+                values += pred;
+            }
+            __builtin_memcpy_inline(out + pos, &values, 16);
         } else if (delta || pos != lit) {
+            #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
             for (size_t j = 0; j < count; ++j) {
                 unsigned value = out[lit + j];
                 if (delta && pos + j >= r0) value += out[pos + j - r0];

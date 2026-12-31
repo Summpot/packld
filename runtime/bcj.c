@@ -29,11 +29,23 @@ PK_ABI void pk_unbcj(uint8_t *p, size_t len, const uint8_t *src, size_t stored, 
 #ifdef __x86_64__
 #include <emmintrin.h>
 
+static inline __m128i masked_eq(__m128i v, unsigned mask, unsigned value) {
+    return _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)mask)), _mm_set1_epi8((char)value));
+}
+
+// Screen the opcode and ModRM together. Most REX prefixes and 0xff
+// bytes are not operands. Allow false positives (e.g. 8f) here and
+// leave the exact prefix and bounds checks to match_x64.
 static inline unsigned candidates_vec(__m128i b) {
-    __m128i rex = _mm_cmpeq_epi8(_mm_and_si128(b, _mm_set1_epi8((char)0xf0)), _mm_set1_epi8(0x40));
-    __m128i jmp = _mm_cmpeq_epi8(_mm_and_si128(b, _mm_set1_epi8((char)0xfe)), _mm_set1_epi8((char)0xe8));
-    __m128i jcc = _mm_cmpeq_epi8(b, _mm_set1_epi8(0x0f));
-    __m128i ind = _mm_cmpeq_epi8(b, _mm_set1_epi8((char)0xff));
+    __m128i op = _mm_srli_si128(b, 1);
+    __m128i mr = _mm_srli_si128(b, 2);
+    __m128i rex = masked_eq(b, 0xf0, 0x40);
+    __m128i mem = _mm_or_si128(masked_eq(mr, 0xc7, 5), masked_eq(mr, 0xc0, 0x80));
+    __m128i ops = _mm_or_si128(masked_eq(op, 0xf9, 0x89), masked_eq(op, 0xfd, 0x39));
+    rex = _mm_and_si128(_mm_and_si128(rex, mem), ops);
+    __m128i jmp = masked_eq(b, 0xfe, 0xe8);
+    __m128i jcc = _mm_and_si128(masked_eq(b, 0xff, 0x0f), masked_eq(op, 0xf0, 0x80));
+    __m128i ind = _mm_and_si128(masked_eq(b, 0xff, 0xff), masked_eq(op, 0xcf, 5));
     return (unsigned)_mm_movemask_epi8(
         _mm_or_si128(_mm_or_si128(rex, jmp), _mm_or_si128(jcc, ind)));
 }
@@ -58,8 +70,8 @@ static inline void pk_unpack_sub(uint8_t *dst, size_t raw, const uint8_t *src, s
 }
 
 // Prefix-free match for x86-64 stream separation:
-// 1 = BCJ target (E8, FF 15/25, REX + op + RIP-relative ModRM)
-// 2 = raw disp32 (E9, 0F 80..8F, REX + op + [reg+disp32] ModRM)
+// 1 = BCJ target (E8/E9, 0F 80..8F, FF 15/25, REX + op + RIP-relative ModRM)
+// 2 = raw disp32 (REX + op + [reg+disp32] ModRM)
 static inline int match_x64(const uint8_t *out, size_t mpos, size_t opos, size_t raw, size_t *plen) {
     uint8_t b0 = out[mpos];
     size_t left = raw - opos;
@@ -72,14 +84,12 @@ static inline int match_x64(const uint8_t *out, size_t mpos, size_t opos, size_t
                 if ((m & 0xc0u) == 0x80u && (m & 7u) != 4u) { *plen = 3; return 2; }
             }
         }
-    } else if (b0 == 0xe8) {
+    } else if ((b0 & 0xfe) == 0xe8) {
         if (left >= 5) { *plen = 1; return 1; }
-    } else if (b0 == 0xe9) {
-        if (left >= 5) { *plen = 1; return 2; }
     } else if (b0 == 0x0f) {
         if (left >= 6 && mpos + 1 < raw && (uint8_t)(out[mpos + 1] - 0x80u) < 16u) {
             *plen = 2;
-            return 2;
+            return 1;
         }
     } else if (b0 == 0xff) {
         if (left >= 6 && mpos + 1 < raw && (out[mpos + 1] == 0x15 || out[mpos + 1] == 0x25)) {
@@ -103,39 +113,16 @@ PK_ABI void pk_unsplit_x64(
         if (mpos + 16 <= raw && mpos - opos >= 16) {
             __m128i v = _mm_loadu_si128((const __m128i *)(out + mpos));
             _mm_storeu_si128((__m128i *)(out + opos), v);
-            unsigned hits = candidates_vec(v);
-            while (hits) {
-                unsigned skip = (unsigned)__builtin_ctz(hits);
-                size_t plen = 0;
-                int kind = match_x64(out, mpos + skip, opos + skip, raw, &plen);
-                if (kind) {
-                    if (skip + plen > 16) {
-                        for (size_t k = 0; k < plen; ++k)
-                            out[opos + skip + k] = out[mpos + skip + k];
-                    }
-                    mpos += skip + plen;
-                    opos += skip + plen + 4;
-                    uint32_t w;
-                    if (kind == 1) {
-                        if ((size_t)(t_end - tp) < 4) __builtin_trap();
-                        w = pk_u32(tp);
-                        tp += 4;
-                        if (w + 0x01000000u < 0x02000000u) {
-                            w = (uint32_t)((int32_t)((w - (uint32_t)opos) << 7) >> 7);
-                        }
-                    } else {
-                        if ((size_t)(d_end - dp) < 4) __builtin_trap();
-                        w = pk_u32(dp);
-                        dp += 4;
-                    }
-                    __builtin_memcpy_inline(out + opos - 4, &w, 4);
-                    goto next_iter;
-                }
-                hits &= hits - 1;
+            // The final two starts need lookahead from the next vector.
+            unsigned hits = candidates_vec(v) & 0x3fff;
+            if (!hits) {
+                mpos += 14;
+                opos += 14;
+                continue;
             }
-            opos += 16;
-            mpos += 16;
-            continue;
+            unsigned skip = (unsigned)__builtin_ctz(hits);
+            opos += skip;
+            mpos += skip;
         }
 #endif
         size_t plen = 0;
@@ -161,9 +148,6 @@ PK_ABI void pk_unsplit_x64(
             dp += 4;
         }
         __builtin_memcpy_inline(out + opos - 4, &v, 4);
-#ifdef __x86_64__
-    next_iter:;
-#endif
     }
     if (opos != raw || mpos != raw || tp != t_end || dp != d_end) {
         __builtin_trap();

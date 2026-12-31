@@ -7,6 +7,8 @@
 #define MAP_PRIVATE 0x02
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED 2
 
 static inline intptr_t pk_syscall6(
     long n,
@@ -92,51 +94,53 @@ __attribute__((visibility("hidden"))) PK_ABI uint8_t *pk_scratch_buf(void *ctx, 
     return s->buf;
 }
 
+// Decode straight from the original file mapping. Move the private output
+// pages into place in one operation, without copying the compressed stream
+// or touching the zero-filled tail. The stub itself is already out of line.
+static void pk_restore(uint8_t *dest, size_t raw, size_t extent,
+                       const uint8_t *payload, size_t stored, PkScratch *scratch) {
+    uint8_t *out = pk_mmap(NULL, extent, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS);
+    pk_unpack_blocks(out, raw, payload, stored, pk_unbcj, scratch);
+#ifdef __x86_64__
+    long nr = 25;
+#else
+    long nr = 216;
+#endif
+    intptr_t moved = pk_syscall6(nr, (uintptr_t)out, extent, extent,
+                                  MREMAP_MAYMOVE | MREMAP_FIXED, (uintptr_t)dest, 0);
+    if ((uint8_t *)moved != dest) {
+        // Some emulators do not implement fixed-address mremap.
+        pk_mmap(dest, extent, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED);
+        memcpy(dest, out, raw);
+        pk_munmap(out, extent);
+    }
+}
+
 __attribute__((noinline, noreturn))
 void packld_elf_stage2(
     uintptr_t orig_sp,
     uintptr_t orig_fini,
-    uintptr_t orig_cfg_va,
-    uint8_t *tmp,
-    size_t stub_pages,
-    size_t payload_pages
+    uintptr_t orig_cfg_va
 ) {
     const PackldStubConfig *cfg = pk_cfg();
     uintptr_t target_va = (uintptr_t)((intptr_t)orig_cfg_va + cfg->target_delta);
     uintptr_t orig_entry_va = (uintptr_t)((intptr_t)orig_cfg_va + cfg->entry_delta);
 
-    void *mapped = pk_mmap(
-        (void *)target_va,
-        (size_t)cfg->target_map_size,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED);
-    if ((uintptr_t)mapped != target_va) {
-        __builtin_trap();
-    }
-
     PkScratch scratch = {0};
-    pk_unpack_blocks(
-        (uint8_t *)target_va,
-        (size_t)cfg->target_raw_size,
-        tmp + stub_pages,
-        (size_t)cfg->payload_size,
-        pk_unbcj,
-        &scratch);
+    pk_restore((uint8_t *)target_va, cfg->target_raw_size, cfg->target_map_size,
+               (const uint8_t *)(orig_cfg_va + cfg->payload_delta), cfg->payload_size, &scratch);
 
     if (cfg->ro_payload_size) {
         uint8_t *ro = (uint8_t *)(orig_cfg_va + cfg->ro_delta);
-        if (pk_mmap(ro, cfg->ro_map_size, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != ro)
-            __builtin_trap();
-        pk_unpack_blocks(ro, cfg->ro_raw_size, tmp + stub_pages + cfg->payload_size,
-                         cfg->ro_payload_size, pk_unbcj, &scratch);
+        pk_restore(ro, cfg->ro_raw_size, cfg->ro_map_size, ro, cfg->ro_payload_size, &scratch);
         pk_mprotect(ro, cfg->ro_map_size, PROT_READ);
     }
     if (scratch.buf) pk_munmap(scratch.buf, scratch.cap);
 
     pk_flush_icache(target_va, (size_t)cfg->target_raw_size);
     pk_mprotect((void *)target_va, (size_t)cfg->target_map_size, PROT_READ | PROT_EXEC);
-    pk_munmap(tmp + stub_pages, payload_pages);
 
 #ifdef __x86_64__
     __asm__ volatile(
@@ -161,7 +165,7 @@ void packld_elf_stage2(
     __builtin_unreachable();
 }
 
-typedef void (*stage2_fn)(uintptr_t, uintptr_t, uintptr_t, uint8_t *, size_t, size_t);
+typedef void (*stage2_fn)(uintptr_t, uintptr_t, uintptr_t);
 
 __attribute__((noreturn))
 void packld_elf_stage1(uintptr_t orig_sp, uintptr_t orig_fini) {
@@ -170,24 +174,17 @@ void packld_elf_stage1(uintptr_t orig_sp, uintptr_t orig_fini) {
     const uint8_t *stub_start = (const uint8_t *)&packld_elf_entry;
     size_t page = (size_t)cfg->page_size;
     size_t stub_pages = ((size_t)cfg->stub_size + page - 1u) & ~(page - 1u);
-    size_t payload_pages = (cfg->payload_size + cfg->ro_payload_size + page - 1u) & ~(page - 1u);
-    size_t allocation = stub_pages + payload_pages;
-
     uint8_t *tmp = (uint8_t *)pk_mmap(
         NULL,
-        allocation,
+        stub_pages,
         PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS);
     memcpy(tmp, stub_start, (size_t)cfg->stub_size);
-    memcpy(tmp + stub_pages, cfg_addr + cfg->payload_delta, (size_t)cfg->payload_size);
-    if (cfg->ro_payload_size)
-        memcpy(tmp + stub_pages + cfg->payload_size, cfg_addr + cfg->ro_delta, cfg->ro_payload_size);
     pk_flush_icache((uintptr_t)tmp, (size_t)cfg->stub_size);
     pk_mprotect(tmp, stub_pages, PROT_READ | PROT_EXEC);
 
     uintptr_t stage2_off = (uintptr_t)&packld_elf_stage2 - (uintptr_t)stub_start;
-    ((stage2_fn)(tmp + stage2_off))(
-        orig_sp, orig_fini, (uintptr_t)cfg_addr, tmp, stub_pages, payload_pages);
+    ((stage2_fn)(tmp + stage2_off))(orig_sp, orig_fini, (uintptr_t)cfg_addr);
     __builtin_unreachable();
 }
 

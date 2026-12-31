@@ -1,22 +1,19 @@
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use std::{
-    num::NonZero,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
-
-pub(crate) use chili::Scope;
 
 static TRACE_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
+/// Shared by every level of a link, from input files down to blocks.
 pub(crate) struct Pool {
-    pool: chili::ThreadPool,
+    jobs: usize,
+    workers: OnceLock<Option<ThreadPool>>,
     trace: bool,
-}
-
-impl Pool {
-    pub fn scope(&self) -> Scope<'_> {
-        self.pool.scope()
-    }
 }
 
 impl Drop for Pool {
@@ -32,87 +29,115 @@ pub(crate) fn pool(jobs: usize, trace: bool) -> Pool {
         TRACE_DEPTH.fetch_add(1, Ordering::Relaxed);
     }
     Pool {
-        pool: chili::ThreadPool::with_config(chili::Config {
-            thread_count: NonZero::new(jobs.max(1)),
-            heartbeat_interval: Duration::from_micros(100),
-        }),
+        jobs,
+        workers: OnceLock::new(),
         trace,
     }
 }
 
-/// Map `items` in parallel while preserving input order. Triggering a
-/// heartbeat before running a leaf shares queued work immediately on
-/// coarse-grained compression blocks instead of waiting for the first leaf.
-pub(crate) fn par_map<'a, T: Sync, R: Send>(
-    scope: &mut Scope<'_>,
-    items: &'a [T],
-    f: &(impl Fn(&mut Scope<'_>, &'a T) -> R + Sync),
-) -> Vec<R> {
-    fn run<'a, T: Sync, R: Send>(
-        scope: &mut Scope<'_>,
-        items: &'a [T],
-        out: &mut [Option<R>],
-        f: &(impl Fn(&mut Scope<'_>, &'a T) -> R + Sync),
-    ) {
-        if items.is_empty() {
-            return;
+impl Pool {
+    // Defer startup until work can split. A single input may still contain
+    // many members or blocks. If pool creation fails, use the same serial
+    // path as PACKLD_JOBS=1, without touching Rayon's global pool.
+    fn workers(&self) -> Option<&ThreadPool> {
+        if self.jobs <= 1 {
+            return None;
         }
-        if items.len() == 1 {
-            scope.join_with_heartbeat_every::<1, _, _, _, _>(
-                |s| out[0] = Some(f(s, &items[0])),
-                |_| (),
-            );
-            return;
-        }
-        let mid = items.len() / 2;
-        let (li, ri) = items.split_at(mid);
-        let (lo, ro) = out.split_at_mut(mid);
-        scope.join_with_heartbeat_every::<1, _, _, _, _>(
-            |s| run(s, li, lo, f),
-            |s| run(s, ri, ro, f),
-        );
+        self.workers
+            .get_or_init(|| ThreadPoolBuilder::new().num_threads(self.jobs).build().ok())
+            .as_ref()
     }
-    let mut out = Vec::with_capacity(items.len());
-    out.resize_with(items.len(), || None);
-    run(scope, items, &mut out, f);
-    out.into_iter().map(Option::unwrap).collect()
-}
 
-#[allow(dead_code)]
-pub(crate) fn par_chunks_map<'a, T: Sync, R: Send>(
-    scope: &mut Scope<'_>,
-    data: &'a [T],
-    chunk_size: usize,
-    f: &(impl Fn(&'a [T]) -> R + Sync),
-) -> Vec<R> {
-    if data.is_empty() {
-        return Vec::new();
+    pub(crate) fn join<A: Send, B: Send>(
+        &self,
+        left: impl FnOnce() -> A + Send,
+        right: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        match self.workers() {
+            Some(workers) => workers.install(|| rayon::join(left, right)),
+            None => (left(), right()),
+        }
     }
-    let count = data.len().div_ceil(chunk_size);
-    let mut out = Vec::with_capacity(count);
-    out.resize_with(count, || None);
-    fn run<'a, T: Sync, R: Send>(
-        scope: &mut Scope<'_>,
+
+    // Indexed parallel iterators preserve input order when collecting.
+    pub(crate) fn map<'a, T: Sync, R: Send>(
+        &self,
+        items: &'a [T],
+        f: impl Fn(&'a T) -> R + Sync + Send,
+    ) -> Vec<R> {
+        if items.len() > 1
+            && let Some(workers) = self.workers()
+        {
+            workers.install(|| items.par_iter().map(f).collect())
+        } else {
+            items.iter().map(f).collect()
+        }
+    }
+
+    pub(crate) fn map_chunks<'a, T: Sync, R: Send>(
+        &self,
         data: &'a [T],
         chunk_size: usize,
-        out: &mut [Option<R>],
-        f: &(impl Fn(&'a [T]) -> R + Sync),
-    ) {
-        if out.len() == 1 {
-            scope.join_with_heartbeat_every::<1, _, _, _, _>(|_| out[0] = Some(f(data)), |_| ());
-            return;
+        f: impl Fn(&'a [T]) -> R + Sync + Send,
+    ) -> Vec<R> {
+        if data.len() > chunk_size
+            && let Some(workers) = self.workers()
+        {
+            workers.install(|| data.par_chunks(chunk_size).map(f).collect())
+        } else {
+            data.chunks(chunk_size).map(f).collect()
         }
-        let mid_chunks = out.len() / 2;
-        let mid_bytes = mid_chunks * chunk_size;
-        let (ld, rd) = data.split_at(mid_bytes);
-        let (lo, ro) = out.split_at_mut(mid_chunks);
-        scope.join_with_heartbeat_every::<1, _, _, _, _>(
-            |s| run(s, ld, chunk_size, lo, f),
-            |s| run(s, rd, chunk_size, ro, f),
-        );
     }
-    run(scope, data, chunk_size, &mut out, f);
-    out.into_iter().map(Option::unwrap).collect()
+}
+
+#[test]
+fn nested_maps_share_one_budget_and_keep_input_order() {
+    use std::thread;
+
+    let rows = [0, 3, 5, 37, 1, 21, 100, 8, 41];
+    let caller = thread::current().id();
+    for jobs in [1, 2, 4, 8] {
+        let pool = pool(jobs, false);
+        let check_worker = || {
+            if jobs == 1 {
+                assert_eq!(thread::current().id(), caller);
+            } else {
+                let workers = pool.workers.get().unwrap().as_ref().unwrap();
+                assert!(workers.current_thread_index().is_some());
+                assert_eq!(rayon::current_num_threads(), jobs);
+            }
+        };
+        let values = pool.map(&rows, |&n| {
+            let items = (0..n).collect::<Vec<_>>();
+            pool.map_chunks(&items, 1, |item| {
+                pool.join(
+                    || {
+                        check_worker();
+                        n
+                    },
+                    || {
+                        check_worker();
+                        item[0]
+                    },
+                )
+            })
+        });
+        for (row, n) in values.iter().zip(rows) {
+            assert!(row.iter().copied().eq((0..n).map(|i| (n, i))));
+        }
+        assert_eq!(pool.workers.get().is_none(), jobs == 1);
+    }
+}
+
+#[test]
+fn a_single_input_can_split_lazily() {
+    let pool = pool(2, false);
+    let values = pool.map(&[1], |&x| {
+        assert!(pool.workers.get().is_none());
+        pool.map(&[2, 3], |&y| x + y)
+    });
+    assert_eq!(values, [[3, 4]]);
+    assert!(pool.workers.get().is_some());
 }
 
 // Workers accumulate inclusive times. The driver drains the counters at

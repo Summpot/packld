@@ -17,10 +17,25 @@ pub(super) struct Batch {
     pub trim_len: u32,
     pub seals: Vec<(u32, u32)>,
     pub count: usize,
+    pub raw: usize,
     marker_offset: usize,
 }
 
 impl Batch {
+    pub fn jobs(&self, image_bytes: usize, cap: usize) -> usize {
+        cap.min(((image_bytes + self.raw) / (1 << 20)).max(1))
+    }
+
+    pub fn schedule(self, image_bytes: usize, cap: usize) -> (Self, usize) {
+        let jobs = self.jobs(image_bytes, cap);
+        if jobs == 1 {
+            // The serial stub leaves the marker intact for the CRT.
+            (Self::default(), 1)
+        } else {
+            (self, jobs)
+        }
+    }
+
     pub fn mark(&self, image: &mut [u8]) {
         if self.count != 0 {
             image[self.marker_offset] |= 1;
@@ -62,6 +77,7 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
     let records = &data[8..data.len() - 8];
     let mut left = records;
     let mut ranges = Vec::new();
+    let mut raw = 0;
     while !left.is_empty() {
         let header = left.get(..24)?;
         let dest = u64_le(header, 0);
@@ -83,6 +99,7 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
             return None;
         }
         ranges.push((dest..end, info & READONLY != 0));
+        raw += usize::try_from(size).ok()?;
         left = &left[24 + len as usize..];
     }
     // Link order need not match destination order. Require one owner per
@@ -107,7 +124,7 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
             }
         }
     }
-    if ranges.len() < 2 || next != hi {
+    if next != hi {
         return None;
     }
     Some(Batch {
@@ -121,6 +138,7 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
             .ok()?,
         seals,
         count: ranges.len(),
+        raw,
         marker_offset: stream.raw_ptr,
     })
 }
@@ -128,6 +146,51 @@ pub(super) fn find(bytes: &[u8], sections: &[Section], image_base: u64) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_one_multiblock_record_by_its_restored_size() {
+        use crate::codec;
+        let base = 0x140000000;
+        let mut bytes = MARKER.to_le_bytes().to_vec();
+        let mut input = vec![0u8; (3 << 20) + 137];
+        for (i, chunk) in input.chunks_mut(1 << 20).enumerate() {
+            chunk.fill(i as u8);
+        }
+        let mut record = codec::record(&codec::encoder::pool(1, false), &input, true, 0, false)
+            .unwrap()
+            .unwrap()
+            .bytes;
+        record[..8].copy_from_slice(&(base + 8192u64).to_le_bytes());
+        bytes.extend(record);
+        bytes.extend([0; 8]);
+        let stream = Section {
+            header_off: 0,
+            name: *b".pkld\0\0\0",
+            virtual_addr: 4096,
+            virtual_size: bytes.len(),
+            raw_ptr: 0,
+            raw_size: bytes.len(),
+            chars: IMAGE_SCN_MEM_READ,
+        };
+        let output = Section {
+            name: *b".data\0\0\0",
+            virtual_addr: 8192,
+            virtual_size: input.len().next_multiple_of(PAGE_SIZE),
+            raw_size: 0,
+            chars: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            ..stream
+        };
+        for (cap, expected) in [(1, 1), (2, 2), (8, 3)] {
+            let batch = find(&bytes, &[stream, output], base).unwrap();
+            assert_eq!((batch.count, batch.raw), (1, input.len()));
+            let (batch, jobs) = batch.schedule(128 << 10, cap);
+            assert_eq!(jobs, expected);
+            let mut image = bytes.clone();
+            batch.mark(&mut image);
+            assert_eq!(image[0], u8::from(cap > 1));
+            assert_eq!(batch.seals.len(), usize::from(cap > 1));
+        }
+    }
 
     #[test]
     fn only_claim_a_complete_disjoint_stream() {

@@ -13,24 +13,35 @@ pub(super) struct Payload {
     pub bcj_saved: usize,
 }
 
+// Prefer the longest history which still leaves two full blocks per
+// worker. Small sections use 256 KiB blocks to balance other work.
+fn block_size(len: usize, jobs: usize) -> usize {
+    let per_job = len / jobs;
+    if jobs == 1 || per_job >= 2 << 20 {
+        1 << 20
+    } else if per_job >= 1 << 20 {
+        1 << 19
+    } else {
+        CODE_BLOCK_SIZE
+    }
+}
+
 pub(super) fn compress(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     input: &[u8],
     target: Target,
     bcj: Bcj,
     jobs: usize,
 ) -> Payload {
     let try_bcj = bcj != Bcj::Off;
-    // A single decoder can use a longer history without reducing the
-    // number of work items available to parallel startup.
-    let block_size = if jobs == 1 { 1 << 20 } else { CODE_BLOCK_SIZE };
-    let parts = encoder::par_chunks_map(scope, input, block_size, &|block| {
+    let block_size = block_size(input.len(), jobs);
+    let parts = pool.map_chunks(input, block_size, |block| {
         if !try_bcj {
-            codec::encode_block(block, None)
+            codec::encode_block(pool, block, None)
         } else if target.arm() {
-            codec::encode_block(block, Some(arm_bl))
+            codec::encode_block(pool, block, Some(arm_bl))
         } else {
-            codec::encode_split3(block, x86_split3)
+            codec::encode_split3(pool, block, x86_split3)
         }
     });
     let total = parts.iter().map(|b| b.span()).sum();
@@ -52,14 +63,13 @@ pub(super) fn compress(
 }
 
 // Prefix-free x86-64 stream separation matching runtime/bcj.c:
-// - targets (BCJ-normalized): E8, FF 15/25, REX + {8d,8b,89,3b,39} + RIP-relative ModRM
-// - disps (raw 4-byte): E9, 0F 80..8F, REX + {8d,8b,89,3b,39} + [reg+disp32] ModRM
+// - targets (BCJ-normalized): E8/E9, 0F 80..8F, FF 15/25, REX + {8d,8b,89,3b,39} + RIP-relative ModRM
+// - disps (raw 4-byte): REX + {8d,8b,89,3b,39} + [reg+disp32] ModRM
 // Prefix bytes stay in `main`, guaranteeing a lossless bijection on any byte stream.
 fn match_x86(s: &[u8]) -> Option<(usize, bool)> {
     match s {
-        [0xe8, _, _, _, _, ..] => Some((1, true)),
-        [0xe9, _, _, _, _, ..] => Some((1, false)),
-        [0x0f, 0x80..=0x8f, _, _, _, _, ..] => Some((2, false)),
+        [0xe8 | 0xe9, _, _, _, _, ..] => Some((1, true)),
+        [0x0f, 0x80..=0x8f, _, _, _, _, ..] => Some((2, true)),
         [0xff, 0x15 | 0x25, _, _, _, _, ..] => Some((2, true)),
         [
             0x40..=0x4f,
@@ -140,6 +150,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn longer_histories_keep_parallel_blocks_available() {
+        let mib = 1 << 20;
+        assert_eq!(block_size(mib, 1), mib);
+        for jobs in 2..=8 {
+            assert_eq!(block_size(jobs * mib - 1, jobs), mib / 4);
+            assert_eq!(block_size(jobs * mib, jobs), mib / 2);
+            assert_eq!(block_size(2 * jobs * mib - 1, jobs), mib / 2);
+            assert_eq!(block_size(2 * jobs * mib, jobs), mib);
+        }
+    }
+
+    #[test]
     fn compression_is_independent_of_worker_count() {
         // Exercise distinct block sizes and dense branch targets.
         let mut input = vec![0x90; CODE_BLOCK_SIZE + 8197];
@@ -150,7 +172,7 @@ mod tests {
         }
         let run = |jobs| {
             let pool = encoder::pool(jobs, false);
-            compress(&mut pool.scope(), &input, Target::WindowsX64, Bcj::Auto, 8).bytes
+            compress(&pool, &input, Target::WindowsX64, Bcj::Auto, 8).bytes
         };
         assert_eq!(run(1), run(8));
     }
@@ -277,6 +299,14 @@ mod tests {
         assert_eq!(&t[4..8], &[0; 4]);
         assert!(d.is_empty());
 
+        // Near calls, jumps and conditional jumps to the same label
+        // should become identical words in the target stream.
+        let branches = [0xe8, 11, 0, 0, 0, 0xe9, 6, 0, 0, 0, 0x0f, 0x8c, 0, 0, 0, 0];
+        let (m, t, d) = x86_split3(&branches);
+        assert_eq!(m, [0xe8, 0xe9, 0x0f, 0x8c]);
+        assert_eq!(t, 16u32.to_le_bytes().repeat(3));
+        assert!(d.is_empty());
+
         let mut arm = vec![0; 4096];
         arm.extend_from_slice(&0xf0ff_ffffu32.to_le_bytes());
         assert!(arm_bl(&mut arm));
@@ -325,7 +355,7 @@ mod tests {
         raw.extend_from_slice(&[0xe8; 3]);
         let pack = |bcj, jobs| {
             compress(
-                &mut encoder::Scope::global(),
+                &encoder::pool(1, false),
                 &raw,
                 Target::WindowsX64,
                 bcj,
@@ -354,14 +384,14 @@ mod tests {
         assert_eq!(filtered.bytes, pack(Bcj::On, 8).bytes);
         // Repeated E8 00 00 00 00 compresses better unfiltered than after normalization.
         let calls = [0xe8, 0, 0, 0, 0].repeat(8192);
-        let b = codec::encode_split3(&calls, x86_split3);
+        let b = codec::encode_split3(&encoder::pool(1, false), &calls, x86_split3);
         assert_eq!(b.saved, 0);
         let mut bytes = Vec::new();
         b.append_to(&mut bytes);
         assert_eq!(
             bytes,
             compress(
-                &mut encoder::Scope::global(),
+                &encoder::pool(1, false),
                 &calls,
                 Target::LinuxX64,
                 Bcj::Off,

@@ -14,19 +14,22 @@ import subprocess
 import tempfile
 import time
 
+from bench import catalog
+
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures/c"
 MSVC = os.name == "nt"
 APP = "probe.exe" if MSVC else "probe"
 
 
-def fixtures(root, size):
+def fixtures(root, size, skew=False):
     arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
-    cc = ["clang", "-O2", "-c"]
+    cc = ["clang", "-c"]
     if MSVC:
         cc.append(f"--target={arch}-pc-windows-msvc")
 
     def build(src, obj, *flags):
-        subprocess.run([*cc, *flags, src, "-o", obj], cwd=root, check=True)
+        optimize = ["-O2"] if Path(src).suffix == ".c" else []
+        subprocess.run([*cc, *optimize, *flags, src, "-o", obj], cwd=root, check=True)
 
     def library(name, objects):
         lib = name + (".lib" if MSVC else ".a")
@@ -52,10 +55,52 @@ int main(void) {
     build(FIXTURES / "tail.c", "tail.o")
     build(FIXTURES / "group.c", "group.o")
     build(FIXTURES / "group.c", "reader.o", "-DGROUP_MAIN")
-    return {
+    cases = {
         "unchanged": ["main.o", library("unchanged", ["unused.o", "tail.o"])],
         "one_member": ["catalog.o", library("mixed", ["asset.o", "unused.o", "tail.o"])],
         "small_tables": ["reader.o", "group.o"],
+    }
+    if skew:
+        cases.update(skewed_fixtures(root, build, library))
+    return cases
+
+
+def skewed_fixtures(root, build, library):
+    """Keep the big asset splittable even when the small inputs finish first."""
+    catalog(root / "catalog.bin", 8 << 20)
+    data = (root / "catalog.bin").read_bytes()
+    small = 128 << 10
+    section = '.section .packld,"dr"' if MSVC else '.section .packld,"a",%progbits'
+    declarations, checks, objects = [], [], []
+    for i in range(8):
+        name = f"table_{i}"
+        start, length = (0, len(data)) if i == 0 else (i * small, small)
+        source = (f'{section}\n.p2align 6\n.globl {name}\n'
+                  f'{name}: .incbin "catalog.bin", {start}, {length}\n')
+        if not MSVC:
+            source += '.section .note.GNU-stack,"",%progbits\n'
+        (root / f"{name}.s").write_text(source)
+        build(f"{name}.s", f"{name}.o")
+        objects.append(f"{name}.o")
+        expected = 0
+        for byte in data[start:start + length]:
+            expected = (31 * expected + byte) & 0xFFFFFFFF
+        declarations.append(f"extern const unsigned char {name}[{length}];")
+        checks.append(f"h = 0; for (unsigned j = 0; j < {length}; ++j) "
+                      f"h = h * 31 + {name}[j]; if (h != {expected}u) return {i + 1};")
+
+    def reader(name, count):
+        source = [*declarations[:count], "int main(void) { unsigned h;",
+                  *checks[:count], "return 0; }"]
+        (root / f"{name}.c").write_text("\n".join(source) + "\n")
+        build(f"{name}.c", f"{name}.o")
+        return f"{name}.o"
+
+    read_all = reader("read_all", 8)
+    return {
+        "large_asset": [objects[0], reader("read_one", 1)],
+        "skewed_objects": [*objects[1:], objects[0], read_all],
+        "skewed_archive": [read_all, library("skew", objects)],
     }
 
 
@@ -109,9 +154,11 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--mib", type=int, default=64)
+    parser.add_argument("--skew", action="store_true",
+                        help="also measure an 8 MiB catalog alone, with small inputs and in an archive")
     opts = parser.parse_args()
-    if opts.rounds < 1 or not 1 <= opts.mib <= 1024:
-        parser.error("Use at least one round and a library size of 1 to 1024 MiB")
+    if opts.rounds < 1 or not 1 <= opts.mib <= 1024 or not 1 <= opts.jobs <= 256:
+        parser.error("Use at least one round, 1 to 1024 MiB and 1 to 256 jobs")
     drivers = {"current": opts.packld}
     if opts.baseline:
         drivers["baseline"] = opts.baseline
@@ -131,7 +178,7 @@ def main():
               "unused_mib": opts.mib, "workloads": {}}
     with tempfile.TemporaryDirectory(prefix="packld-prelink-") as directory:
         root = Path(directory)
-        for workload, objects in fixtures(root, opts.mib).items():
+        for workload, objects in fixtures(root, opts.mib, opts.skew).items():
             samples = {label: [] for label in drivers}
             for i in range(opts.rounds + 1):
                 order = list(drivers) if i % 2 == 0 else list(reversed(drivers))

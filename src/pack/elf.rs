@@ -88,7 +88,7 @@ struct Asset {
 }
 
 fn encode(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     c: Candidate,
     relocations: Relocations,
     file: &ElfFile64<'_, LE>,
@@ -105,7 +105,7 @@ fn encode(
     let record = match relocations {
         Relocations::Unsupported => return Ok(None),
         Relocations::None => {
-            let Some(data) = codec::record(scope, raw, c.readonly, saving, policy.shuffle)? else {
+            let Some(data) = codec::record(pool, raw, c.readonly, saving, policy.shuffle)? else {
                 return Ok(None);
             };
             shuffle_saved = data.shuffle_saved;
@@ -167,7 +167,7 @@ fn encode(
                 fields.push((r.r_offset.get(LE) as usize, field));
             }
             let Some(record) = codec::relocated_record(
-                scope,
+                pool,
                 raw,
                 true,
                 &fields,
@@ -240,11 +240,7 @@ pub(super) fn possible<'a>(
     false
 }
 
-pub fn transform(
-    scope: &mut encoder::Scope<'_>,
-    bytes: &[u8],
-    policy: &Policy,
-) -> Result<Option<Changed>> {
+pub fn transform(pool: &encoder::Pool, bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     if policy.data == Data::Off || bytes.len() < policy.min_bytes {
         return Ok(None);
     }
@@ -354,7 +350,7 @@ pub fn transform(
     let mut stats = Stats::default();
     for c in candidates {
         let relocs = relocated[c.index];
-        if let Some(asset) = encode(scope, c, relocs, &file, bytes, target, policy)? {
+        if let Some(asset) = encode(pool, c, relocs, &file, bytes, target, policy)? {
             let packed = asset.record.bytes.len() + asset.record.slots.len();
             stats.section(target, asset.candidate.size, packed);
             stats.fixups += asset.fixups.len() as u64;

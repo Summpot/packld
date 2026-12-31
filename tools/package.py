@@ -49,7 +49,8 @@ def distribution_files():
                  ".github/workflows/publish.yml", "tools/package.py", "tools/bootstrap.py",
                  "tools/nuget.py", "tools/test_nuget.py", "nuget/Packld.nuspec",
                  "nuget/Packld.targets", "nuget/packld-cc.sh", "nuget/README.md",
-                 "benchmarks/README.md", "benchmarks/bench.py", "benchmarks/prelink.py",
+                 "src/codec/plz.md", "benchmarks/README.md", "benchmarks/bench.py",
+                 "benchmarks/compare.py", "benchmarks/decoder_size.py", "benchmarks/prelink.py",
                  "benchmarks/probe.rs", "benchmarks/winc.py"]:
         yield name, (ROOT / name).read_bytes()
     for directory in ["src", "runtime", "tests", "benchmarks/results"]:

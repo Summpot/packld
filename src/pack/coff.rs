@@ -173,15 +173,15 @@ pub(super) fn possible<'a>(
 }
 
 pub fn transform(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     bytes: &[u8],
     target: Target,
     policy: &Policy,
 ) -> Result<Option<Changed>> {
     if bytes.starts_with(ANON_SIGNATURE) {
-        rewrite::<AnonObjectHeaderBigobj>(scope, bytes, target, policy)
+        rewrite::<AnonObjectHeaderBigobj>(pool, bytes, target, policy)
     } else {
-        rewrite::<ImageFileHeader>(scope, bytes, target, policy)
+        rewrite::<ImageFileHeader>(pool, bytes, target, policy)
     }
 }
 
@@ -203,7 +203,7 @@ struct SectionRecord {
 impl Section<'_> {
     fn compress(
         &self,
-        scope: &mut encoder::Scope<'_>,
+        pool: &encoder::Pool,
         target: Target,
         policy: &Policy,
     ) -> Result<Option<SectionRecord>> {
@@ -224,7 +224,7 @@ impl Section<'_> {
         let mut positions = Vec::with_capacity(sorted.len());
         let record = if let Some(tables) = tables {
             let Some(record) = codec::record_with_literals(
-                scope,
+                pool,
                 raw,
                 readonly,
                 &tables,
@@ -242,7 +242,7 @@ impl Section<'_> {
         } else {
             let fields: Vec<_> = sorted.iter().map(|r| (r.0, r.1)).collect();
             let Some(mut record) = codec::relocated_record(
-                scope,
+                pool,
                 raw,
                 readonly,
                 &fields,
@@ -266,7 +266,7 @@ impl Section<'_> {
 }
 
 fn rewrite<H: EditableHeader>(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     bytes: &[u8],
     target: Target,
     policy: &Policy,
@@ -405,9 +405,7 @@ fn rewrite<H: EditableHeader>(
 
     // Keep the BTreeMap order through indexed parallel collection. The
     // relocation budget and record offsets depend on earlier acceptances.
-    let compressed = encoder::par_map(scope, &candidates, &|scope, c| {
-        c.compress(scope, target, policy)
-    });
+    let compressed = pool.map(&candidates, |c| c.compress(pool, target, policy));
     let kind = if target.arm() {
         IMAGE_REL_ARM64_ADDR64
     } else {
@@ -688,7 +686,7 @@ mod tests {
             bytes.extend(4u32.to_le_bytes());
             let run = |jobs| {
                 let pool = encoder::pool(jobs, false);
-                let change = transform(&mut pool.scope(), &bytes, Target::WindowsX64, &policy)
+                let change = transform(&pool, &bytes, Target::WindowsX64, &policy)
                     .unwrap()
                     .unwrap();
                 assert_eq!(change.stats.assets, N as u64);
@@ -703,7 +701,7 @@ mod tests {
                 assert_eq!(relocation.symbol_table_index.get(LE), i as u32);
                 let start = data + i * LEN;
                 let expected = codec::record(
-                    &mut encoder::Scope::global(),
+                    &encoder::pool(1, false),
                     &bytes[start..start + LEN],
                     true,
                     codec::DECODER_COST,
@@ -787,8 +785,8 @@ mod tests {
             input_index: 3,
             member_offset: 0,
         };
-        let mut scope = encoder::Scope::global();
-        let change = pack::object(&mut scope, &bytes, &policy).unwrap().unwrap();
+        let pool = encoder::pool(1, false);
+        let change = pack::object(&pool, &bytes, &policy).unwrap().unwrap();
         assert_eq!(change.stats.assets, 1);
         let file = CoffFile::<_, AnonObjectHeaderBigobj>::parse(&*change.bytes).unwrap();
         assert_eq!(file.coff_header().number_of_sections(), COUNT as u32 + 1);
@@ -807,7 +805,7 @@ mod tests {
         writeln!(archive, "{:<48}{:<10}\x60", "big.obj/", bytes.len()).unwrap();
         archive.extend_from_slice(&bytes);
         let result = pack::archive::transform(
-            &mut scope,
+            &pool,
             &*archive,
             &Policy {
                 gnu: false,
@@ -820,7 +818,7 @@ mod tests {
 
         let (header, _) = pod::from_bytes_mut::<AnonObjectHeaderBigobj>(&mut bytes).unwrap();
         header.meta_data_size.set(LE, 4);
-        assert!(pack::object(&mut scope, &bytes, &policy).unwrap().is_none());
+        assert!(pack::object(&pool, &bytes, &policy).unwrap().is_none());
     }
 
     #[test]

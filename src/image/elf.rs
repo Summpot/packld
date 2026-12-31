@@ -26,12 +26,13 @@ struct Phdr {
     align: usize,
 }
 
-// A suffix occupies whole private pages. Its compressed blocks stay in
-// the same load until the entry stub has copied them to scratch storage.
+// The stub reads compressed blocks directly from the original mapping.
+// The restored pages replace it only after the last block is decoded.
 struct Suffix {
     segment: Phdr,
     address: usize,
     offset: usize,
+    end: usize,
     map_size: usize,
     shift_align: usize,
     payload: blocks::Payload,
@@ -40,19 +41,28 @@ struct Suffix {
 }
 
 impl Suffix {
-    fn end(&self) -> usize {
-        self.segment.offset + self.segment.filesz
+    fn tail(&self) -> usize {
+        self.segment.offset + self.segment.filesz - self.end
     }
 
     fn raw_size(&self) -> usize {
-        self.end() - self.offset
+        self.end - self.offset
+    }
+
+    fn saving(&self, extra: usize) -> usize {
+        let available = (self.end - self.segment.offset).saturating_sub(self.filesz + extra);
+        available / self.shift_align * self.shift_align
     }
 
     fn fit(&mut self, header: usize, page: usize, extra: usize) -> bool {
-        let extent = (header + self.payload.bytes.len()).next_multiple_of(page);
+        // The extra program headers can share the last file page with
+        // the payload. They have their own permanent read-only mapping.
+        // For a large-page ELF running on a 4 KiB kernel, keep the full
+        // file-backed page up to the start of the BSS reservation.
+        let align = if extra != 0 && page == 4096 { 8 } else { page };
+        let extent = (header + self.payload.bytes.len()).next_multiple_of(align);
         self.filesz = self.offset - self.segment.offset + extent;
-        self.delta =
-            self.raw_size().saturating_sub(extent + extra) / self.shift_align * self.shift_align;
+        self.delta = self.saving(extra);
         self.delta >= MIN_SAVING.max(page)
     }
 }
@@ -66,32 +76,41 @@ fn reserve_code_tail(
     out: &mut [u8],
     phdrs: &[Phdr],
     code: &Suffix,
+    split_ro: Option<&Suffix>,
     page: usize,
     table_size: usize,
 ) -> Option<()> {
     let rx = code.segment;
     let offset = (u64_le(out, rx.off + 8) as usize).checked_add(code.filesz)?;
-    let end = phdrs
+    let tail = rx
+        .vaddr
+        .checked_add(code.filesz)?
+        .checked_next_multiple_of(page)?;
+    let table_va = phdrs
         .iter()
         .filter(|p| p.typ == PT_LOAD)
         .map(|p| p.vaddr + p.memsz)
         .max()?
-        .checked_next_multiple_of(page)?;
-    end.checked_add(table_size)?;
+        .checked_next_multiple_of(page)?
+        .checked_add(offset % page)?;
+    table_va.checked_add(table_size)?;
     let mut table = Vec::with_capacity(table_size);
-    let header = |kind: u32, address: usize, filesz: usize, memsz: usize, align: usize| {
-        let mut b = [0u8; 56];
-        put_u32(&mut b, 0, kind);
-        put_u32(&mut b, 4, PF_R);
-        put_u64(&mut b, 8, offset as u64);
-        put_u64(&mut b, 16, address as u64);
-        put_u64(&mut b, 24, address as u64);
-        put_u64(&mut b, 32, filesz as u64);
-        put_u64(&mut b, 40, memsz as u64);
-        put_u64(&mut b, 48, align as u64);
-        b
-    };
-    table.extend_from_slice(&header(PT_PHDR, end, table_size, table_size, 8));
+    let header =
+        |kind: u32, offset: usize, address: usize, filesz: usize, memsz: usize, align: usize| {
+            let mut b = [0u8; 56];
+            put_u32(&mut b, 0, kind);
+            put_u32(&mut b, 4, PF_R);
+            put_u64(&mut b, 8, offset as u64);
+            put_u64(&mut b, 16, address as u64);
+            put_u64(&mut b, 24, address as u64);
+            put_u64(&mut b, 32, filesz as u64);
+            put_u64(&mut b, 40, memsz as u64);
+            put_u64(&mut b, 48, align as u64);
+            b
+        };
+    table.extend_from_slice(&header(
+        PT_PHDR, offset, table_va, table_size, table_size, 8,
+    ));
     for p in phdrs {
         if p.typ == PT_PHDR {
             continue;
@@ -102,16 +121,35 @@ fn reserve_code_tail(
             table.extend_from_slice(&original);
             table.extend_from_slice(&header(
                 PT_LOAD,
-                rx.vaddr + code.filesz,
+                offset & !(page - 1),
+                tail,
                 0,
-                rx.memsz - code.filesz,
+                rx.vaddr + rx.memsz - tail,
+                page,
+            ));
+        } else if let Some(ro) = split_ro.filter(|r| r.segment.off == p.off) {
+            // A trailing ABI note must be visible to the loader before
+            // e_entry. Map the original last page, including its padding.
+            let prefix = ro.end - p.offset;
+            let start = u64_le(&original, 8) as usize + prefix - ro.delta;
+            put_u64(&mut original, 40, prefix as u64);
+            table.extend_from_slice(&original);
+            table.extend_from_slice(&header(
+                PT_LOAD,
+                start,
+                p.vaddr + prefix,
+                ro.tail(),
+                p.memsz - prefix,
                 page,
             ));
         } else {
             table.extend_from_slice(&original);
         }
     }
-    table.extend_from_slice(&header(PT_LOAD, end, table_size, table_size, page));
+    table.extend_from_slice(&header(
+        PT_LOAD, offset, table_va, table_size, table_size, page,
+    ));
+    debug_assert_eq!(table.len(), table_size);
     out.get_mut(offset..offset + table_size)?
         .copy_from_slice(&table);
     put_u64(out, 32, offset as u64);
@@ -140,7 +178,7 @@ fn put_u64(b: &mut [u8], off: usize, v: u64) {
 }
 
 pub fn pack(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     bytes: &[u8],
     has_runtime: bool,
     code_prefix: usize,
@@ -243,8 +281,9 @@ pub fn pack(
     } else {
         4096
     };
-    let mut suffix = |load: Phdr, mut keep: usize, filter| -> Result<Option<Suffix>> {
+    let suffix = |load: Phdr, mut keep: usize, filter| -> Result<Option<Suffix>> {
         let ro = load.flags & PF_X == 0;
+        let mut end = load.offset + load.filesz;
         if load.offset < ph_end {
             keep = keep.max(load.vaddr.saturating_add(ph_end - load.offset));
         }
@@ -252,6 +291,20 @@ pub fn pack(
             // The unwinder follows PT_GNU_EH_FRAME by VA after restoration.
             if matches!(p.typ, PT_LOAD | PT_NULL | PT_GNU_STACK) || (ro && p.typ == PT_GNU_EH_FRAME)
             {
+                continue;
+            }
+            // GNU ld can place .note.ABI-tag after the unwind tables.
+            // Keep its page mapped at the original VA without pinning the
+            // entire read-only load. Require matching VA and file ranges.
+            if load.flags == PF_R
+                && p.typ == PT_NOTE
+                && p.filesz != 0
+                && p.filesz == p.memsz
+                && p.offset >= load.offset
+                && p.offset.checked_add(p.filesz) == Some(load.offset + load.filesz)
+                && p.vaddr == load.vaddr + (p.offset - load.offset)
+            {
+                end = end.min(p.offset & !(page_align - 1));
                 continue;
             }
             if p.vaddr < load.vaddr + load.memsz {
@@ -269,12 +322,18 @@ pub fn pack(
             return Ok(None);
         };
         let prefix = address - load.vaddr;
-        if load.filesz.saturating_sub(prefix) < if ro { page_align * 2 } else { 16384 } {
+        if end.saturating_sub(load.offset).saturating_sub(prefix)
+            < if ro { page_align * 2 } else { 16384 }
+        {
             return Ok(None);
         }
         let offset = load.offset + prefix;
-        let end = load.offset + load.filesz;
-        let Some(map_end) = (load.vaddr + load.memsz).checked_next_multiple_of(page_align) else {
+        let extent = if end < load.offset + load.filesz {
+            end - load.offset
+        } else {
+            load.memsz
+        };
+        let Some(map_end) = (load.vaddr + extent).checked_next_multiple_of(page_align) else {
             return Ok(None);
         };
         // Both the removed file bytes and the last mapped page must be
@@ -297,9 +356,12 @@ pub fn pack(
             segment: load,
             address,
             offset,
-            map_size: map_end - address,
+            end,
+            // The kernel rounds the length to the actual system page.
+            // A larger link-time p_align can include an unmapped gap.
+            map_size: extent - prefix,
             shift_align,
-            payload: blocks::compress(scope, &bytes[offset..end], target, filter, 1),
+            payload: blocks::compress(pool, &bytes[offset..end], target, filter, 1),
             delta: 0,
             filesz: 0,
         }))
@@ -338,6 +400,18 @@ pub fn pack(
     let Some(mut code) = suffix(seg, keep_until, bcj)? else {
         return Ok(None);
     };
+    let base_table = if library {
+        0
+    } else {
+        (phdrs.iter().filter(|p| p.typ != PT_PHDR).count() + 3) * 56
+    };
+    let stub = target.stub(false);
+    let header = if library { 0 } else { stub.bytes.len() };
+    if base_table > 65536 || !code.fit(header, page_align, base_table) {
+        return Ok(None);
+    }
+    let mut table_size = base_table;
+    let mut delta = code.delta;
     // A preinitializer can consume constants or Stage A records before
     // e_entry. Only entry-driven images can defer the read-only load.
     let mut ro: Option<Suffix> = None;
@@ -354,36 +428,30 @@ pub fn pack(
                 };
                 keep = keep.max(required.end);
             }
-            if let Some(mut candidate) = suffix(load, keep, Bcj::Off)?
+            let Some(mut candidate) = suffix(load, keep, Bcj::Off)? else {
+                continue;
+            };
+            // A separate PT_LOAD for a trailing note can cost an entire
+            // alignment unit in the code load. Compare total file savings
+            // and keep the code-only layout if that header will not fit.
+            let table = base_table + usize::from(candidate.tail() != 0) * 56;
+            let code_delta = code.saving(table);
+            if table <= 65536
+                && code_delta >= MIN_SAVING.max(page_align)
                 && candidate.fit(0, page_align, 0)
-                && ro
-                    .as_ref()
-                    .is_none_or(|other| candidate.delta > other.delta)
+                && code_delta + candidate.delta > delta
             {
+                table_size = table;
+                code.delta = code_delta;
+                delta = code_delta + candidate.delta;
                 ro = Some(candidate);
             }
         }
     }
-    let table_size = if library {
-        0
-    } else {
-        (phdrs.iter().filter(|p| p.typ != PT_PHDR).count() + 3) * 56
-    };
-    if table_size > 65536 {
-        return Ok(None);
-    }
-    let stub = target.stub();
-    if !code.fit(
-        if library { 0 } else { stub.bytes.len() },
-        page_align,
-        table_size,
-    ) {
-        return Ok(None);
-    }
+    let split_ro = ro.as_ref().filter(|r| r.tail() != 0);
 
     let mut runs: Vec<_> = std::iter::once(&code).chain(ro.iter()).collect();
     runs.sort_unstable_by_key(|r| r.offset);
-    let delta: usize = runs.iter().map(|r| r.delta).sum();
     let mut out = Vec::with_capacity(bytes.len() - delta);
     let mut cursor = 0;
     for run in &runs {
@@ -416,7 +484,7 @@ pub fn pack(
         }
         out.extend_from_slice(&run.payload.bytes);
         out.resize(start + run.raw_size() - run.delta, 0);
-        cursor = run.end();
+        cursor = run.end;
         put_u64(&mut out, run.segment.off + 32, run.filesz as u64);
     }
     out.extend_from_slice(&bytes[cursor..]);
@@ -426,13 +494,13 @@ pub fn pack(
     let translate = |offset: usize| {
         let shift: usize = runs
             .iter()
-            .filter(|r| r.end() <= offset)
+            .filter(|r| r.end <= offset)
             .map(|r| r.delta)
             .sum();
         offset - shift
     };
     if let Some(info) = library_init {
-        if info.marker_offset < code.end() && info.marker_offset + 48 > code.offset {
+        if info.marker_offset < code.end && info.marker_offset + 48 > code.offset {
             return Ok(None);
         }
         let off = translate(info.marker_offset);
@@ -449,7 +517,7 @@ pub fn pack(
         let mut offset = p.offset;
         if let Some(r) = &ro
             && p.typ == PT_GNU_EH_FRAME
-            && p.offset < r.end()
+            && p.offset < r.end
             && p.offset.saturating_add(p.filesz) > r.offset
         {
             offset = offset.min(r.offset);
@@ -461,7 +529,9 @@ pub fn pack(
         }
         put_u64(&mut out, p.off + 8, translate(offset) as u64);
     }
-    if !library && reserve_code_tail(&mut out, &phdrs, &code, page_align, table_size).is_none() {
+    if !library
+        && reserve_code_tail(&mut out, &phdrs, &code, split_ro, page_align, table_size).is_none()
+    {
         return Ok(None);
     }
     let new_shoff = translate(e_shoff);
@@ -472,7 +542,7 @@ pub fn pack(
         let size = u64_le(&out, sh + 32) as usize;
         if let Some(run) = runs
             .iter()
-            .find(|r| offset < r.end() && offset.saturating_add(size) > r.offset)
+            .find(|r| offset < r.end && offset.saturating_add(size) > r.offset)
         {
             // Preserve the original section index, VA and extent.
             put_u32(&mut out, sh + 4, SHT_NOBITS);

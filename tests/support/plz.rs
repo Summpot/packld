@@ -29,7 +29,7 @@ fn plz_is_deterministic_across_workers() {
     let mut batch = Vec::new();
     let encode = |jobs| {
         let pool = plz::encoder::pool(jobs, true);
-        plz::encoder::par_map(&mut pool.scope(), &inputs, &|_, v| compress(v))
+        pool.map(&inputs, |v| compress(v))
     };
     let blocks = encode(1);
     assert_eq!(blocks, encode(8));
@@ -95,6 +95,20 @@ fn plz_rust_and_c_decoders_agree() {
         mixed.extend_from_slice(format!("sku={n}, product={:04}, amount={n}\n", n % 27).as_bytes());
     }
     roundtrip(&mixed);
+    // Alternate match distances, overlap the copied bytes, then leave
+    // exactly one literal after a jump over a long match.
+    let mut changing: Vec<_> = (0..4096).map(|_| random()).collect();
+    for pass in 0..96 {
+        let d = [1, 2, 4, 17, 1031, 3072, 1031, 17][pass % 8];
+        let len = [2, 17, 66, 127, 128, 129, 513][pass % 7];
+        for _ in 0..len {
+            changing.push(changing[changing.len() - d]);
+        }
+        changing.push(random());
+    }
+    changing.resize(1 << 20, 0x37);
+    changing[(1 << 20) - 1] = 0xff;
+    roundtrip(&changing);
     let mut far: Vec<u8> = (0..131073).map(|_| random()).collect();
     far.extend_from_within(..);
     far.resize(1 << 20, 0x54);

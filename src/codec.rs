@@ -103,14 +103,14 @@ fn append_literal(record: &mut DataRecord, input: &[u8], range: Range<usize>) ->
 pub const DECODER_COST: usize = 4096;
 
 pub fn record(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     input: &[u8],
     readonly: bool,
     min_saving: usize,
     shuffle: bool,
 ) -> Result<Option<DataRecord>> {
     record_with_literals(
-        scope,
+        pool,
         input,
         readonly,
         std::slice::from_ref(&(0..input.len())),
@@ -123,7 +123,7 @@ pub fn record(
 /// relocation records permuted the same way. A missed check would turn
 /// two overlapping writes into order-dependent initialization.
 pub fn relocated_record(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     input: &[u8],
     readonly: bool,
     fields: &[(usize, Field)],
@@ -200,7 +200,7 @@ pub fn relocated_record(
         }
     }
     let Some(DataRecord { mut bytes, .. }) = record(
-        scope,
+        pool,
         &masked,
         readonly,
         min_saving.saturating_add(overhead),
@@ -249,7 +249,7 @@ pub fn relocated_record(
 /// Partition each table into fixed blocks. Bytes between the tables stay
 /// literal so the native linker can resolve their data relocations.
 pub fn record_with_literals(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     input: &[u8],
     readonly: bool,
     tables: &[Range<usize>],
@@ -272,9 +272,7 @@ pub fn record_with_literals(
     }
     total += literal_size(&input[cursor..]);
     let try_shuffle = shuffle && readonly && input.len().is_multiple_of(4);
-    let parts = encoder::par_map(scope, &blocks, &|_, (_, data)| {
-        block::encode_data(data, try_shuffle)
-    });
+    let parts = pool.map(&blocks, |(_, data)| block::encode_data(data, try_shuffle));
     total += parts.iter().map(|b| b.span()).sum::<usize>();
     if input.len().saturating_sub(total) <= min_saving {
         return Ok(None);
@@ -331,7 +329,7 @@ mod tests {
             .collect::<Vec<_>>();
         let encode = |n| {
             let pool = encoder::pool(n, false);
-            record(&mut pool.scope(), &input, true, DECODER_COST, true)
+            record(&pool, &input, true, DECODER_COST, true)
                 .unwrap()
                 .unwrap()
                 .bytes
@@ -363,16 +361,10 @@ mod tests {
         let noise = input.len();
         input.extend((0..8192).map(|_| random() as u8));
         let tables = [0..4096, 4096..records, records..noise, noise..input.len()];
-        let record = record_with_literals(
-            &mut encoder::Scope::global(),
-            &input,
-            true,
-            &tables,
-            0,
-            false,
-        )
-        .unwrap()
-        .unwrap();
+        let record =
+            record_with_literals(&encoder::pool(1, false), &input, true, &tables, 0, false)
+                .unwrap()
+                .unwrap();
         assert_eq!(unpack(&record.bytes), input);
 
         let mut blocks = &record.bytes[HEADER..];
@@ -397,7 +389,7 @@ mod tests {
         let n = 2 * BLOCK + 64;
         let input = vec![0x29; n + 3];
         let mut record = record_with_literals(
-            &mut encoder::Scope::global(),
+            &encoder::pool(1, false),
             &input,
             true,
             &[16..BLOCK + 24, BLOCK + 40..n - 16],
@@ -429,7 +421,7 @@ mod tests {
         for (gap, width) in [(0, 1), (252, 1), (256, 2), (65532, 2), (65536, 4)] {
             let fields = [(gap, Field::Relative32), (gap + 4, Field::Rva)];
             let record = relocated_record(
-                &mut encoder::Scope::global(),
+                &encoder::pool(1, false),
                 &raw,
                 true,
                 &fields,
@@ -464,17 +456,10 @@ mod tests {
             (16, Field::Address),
         ];
         for storage in [SlotStorage::Coff, SlotStorage::ElfRelro] {
-            let record = relocated_record(
-                &mut encoder::Scope::global(),
-                &raw,
-                true,
-                &fields,
-                0,
-                0,
-                storage,
-            )
-            .unwrap()
-            .unwrap();
+            let record =
+                relocated_record(&encoder::pool(1, false), &raw, true, &fields, 0, 0, storage)
+                    .unwrap()
+                    .unwrap();
             let blocks = u64::from_le_bytes(record.bytes[16..24].try_into().unwrap());
             let trailer = &record.bytes[HEADER + blocks as usize..];
             assert_eq!(&trailer[..4], &(BYTE_GAPS | 3).to_le_bytes());
@@ -492,17 +477,10 @@ mod tests {
             .map(|i| (65536 + i * 8, Field::Relative32))
             .collect();
         for storage in [SlotStorage::Coff, SlotStorage::ElfRelro] {
-            let record = relocated_record(
-                &mut encoder::Scope::global(),
-                &raw,
-                true,
-                &fields,
-                0,
-                0,
-                storage,
-            )
-            .unwrap()
-            .unwrap();
+            let record =
+                relocated_record(&encoder::pool(1, false), &raw, true, &fields, 0, 0, storage)
+                    .unwrap()
+                    .unwrap();
             let blocks = u64::from_le_bytes(record.bytes[16..24].try_into().unwrap());
             let trailer = &record.bytes[HEADER + blocks as usize..];
             assert_eq!(&trailer[4..8], &(ULEB_GAPS | 1026).to_le_bytes());
@@ -519,7 +497,7 @@ mod tests {
         let raw = vec![0x54; BLOCK + 8];
         let encode = |fields: &[(usize, Field)], minimum, saving, storage| {
             relocated_record(
-                &mut encoder::Scope::global(),
+                &encoder::pool(1, false),
                 &raw,
                 true,
                 fields,

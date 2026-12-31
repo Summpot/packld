@@ -105,46 +105,50 @@ fn correlated(input: &[u8]) -> bool {
     same * 16 > total
 }
 
-pub(crate) fn encode_block(input: &[u8], filter: Option<Filter>) -> Block<'_> {
-    let Some(transform) = filter else {
-        return Block::local(input);
-    };
-    let timer = encoder::BCJ_TRIAL.time();
-    let mut buf = input.to_vec();
-    if !transform(&mut buf) {
-        drop(timer);
-        return Block::local(input);
-    }
-    let encoded = plz::compress(&buf, input.len());
-    drop(timer);
-    // Sparse edits and extreme ratios include already repetitive code
-    // where normalization can destroy cheap matches. Count only enough
-    // changed bytes to cross the density threshold.
-    let threshold = input.len().div_ceil(256).max(8);
-    let compare = encoded.len() * 8 < input.len()
-        || encoded.len() * 8 > input.len() * 7
-        || input
-            .iter()
-            .zip(&buf)
-            .filter(|(a, b)| a != b)
-            .take(threshold)
-            .count()
-            < threshold;
-    let mut block = if compare {
-        Block::local(input)
-    } else {
-        Block::literal(input)
-    };
+// Compare the actual padded sizes. Apparent branch operands can be
+// embedded data, so keep the unfiltered encoding on ties.
+fn trial<'a>(
+    pool: &encoder::Pool,
+    input: &'a [u8],
+    filtered: impl FnOnce() -> Vec<u8> + Send,
+) -> Block<'a> {
+    let (mut block, encoded) = pool.join(
+        || Block::local(input),
+        || {
+            let _timer = encoder::BCJ_TRIAL.time();
+            filtered()
+        },
+    );
     block.select(encoded, true);
     block
 }
 
-pub(crate) fn encode_split3<'a>(input: &'a [u8], split: Split3) -> Block<'a> {
-    let timer = encoder::BCJ_TRIAL.time();
+pub(crate) fn encode_block<'a>(
+    pool: &encoder::Pool,
+    input: &'a [u8],
+    filter: Option<Filter>,
+) -> Block<'a> {
+    let Some(transform) = filter else {
+        return Block::local(input);
+    };
+    trial(pool, input, || {
+        let mut buf = input.to_vec();
+        if transform(&mut buf) {
+            plz::compress(&buf, input.len())
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+pub(crate) fn encode_split3<'a>(pool: &encoder::Pool, input: &'a [u8], split: Split3) -> Block<'a> {
+    trial(pool, input, || pack_split3(pool, input, split))
+}
+
+fn pack_split3(pool: &encoder::Pool, input: &[u8], split: Split3) -> Vec<u8> {
     let (main, targets, disps) = split(input);
     if targets.is_empty() && disps.is_empty() {
-        drop(timer);
-        return Block::local(input);
+        return Vec::new();
     }
     debug_assert_eq!(main.len() + targets.len() + disps.len(), input.len());
     let pack_sub = |sub: &[u8]| -> Vec<u8> {
@@ -158,9 +162,10 @@ pub(crate) fn encode_split3<'a>(input: &'a [u8], split: Split3) -> Block<'a> {
             sub.to_vec()
         }
     };
-    let m = pack_sub(&main);
-    let t = pack_sub(&targets);
-    let d = pack_sub(&disps);
+    let (m, (t, d)) = pool.join(
+        || pack_sub(&main),
+        || pool.join(|| pack_sub(&targets), || pack_sub(&disps)),
+    );
     let mut combined = Vec::with_capacity(24 + m.len() + t.len() + d.len());
     for word in [
         main.len() as u32,
@@ -175,23 +180,7 @@ pub(crate) fn encode_split3<'a>(input: &'a [u8], split: Split3) -> Block<'a> {
     combined.extend_from_slice(&m);
     combined.extend_from_slice(&t);
     combined.extend_from_slice(&d);
-    drop(timer);
-    // Skip the redundant plain compression pass on normal code blocks where
-    // stream separation extracted a healthy share of targets/displacements.
-    let extracted = targets.len() + disps.len();
-    let compare = input.len() < 4096
-        || combined.len() * 8 < input.len()
-        || combined.len() * 8 > input.len() * 7
-        || m.len() * 8 < main.len()
-        || extracted * 32 < input.len()
-        || extracted * 2 > input.len();
-    let mut block = if compare {
-        Block::local(input)
-    } else {
-        Block::literal(input)
-    };
-    block.select(combined, true);
-    block
+    combined
 }
 
 // Independent 1 KiB tiles bound the inverse's stack use. Gather the four

@@ -1,12 +1,12 @@
 //! Match selection for PLZ blocks.
 use super::{
-    ALIGN_LOG, ALIGNED, DELTA, LITERAL_LOG, RECENT, SEQUENCE_LOG, Table, context, distance_code,
-    encoder, remember,
+    ALIGN_LOG, ALIGNED, DELTA, LITERAL_LOG, RECENT, SEQUENCE_LOG, Table, distance_code, encoder,
+    remember,
 };
 
 use std::cell::Cell;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Sequence {
     pub literals: u32,
     pub matched: u32,
@@ -83,7 +83,6 @@ fn common(bytes: &[u8], a: usize, b: usize) -> usize {
 // also lets a reentrant call start with fresh scratch instead of aliasing.
 thread_local! {
     static INDEX: Cell<Index> = Cell::default();
-    static DP: Cell<Workspace> = Cell::default();
 }
 
 #[derive(Default)]
@@ -201,9 +200,8 @@ impl<'a> Finder<'a> {
     fn matches(
         &self,
         pos: usize,
-        recent: [usize; 4],
+        recent: &[usize],
         depth: usize,
-        next: Match,
         mut offer: impl FnMut(usize, usize, i32),
     ) {
         if pos >= self.index.pairs.len() {
@@ -214,13 +212,7 @@ impl<'a> Finder<'a> {
             if self.bytes[pos + *longest] != self.bytes[at + *longest] {
                 return false;
             }
-            // Reuse the LCP at the next position when walking backwards.
-            // This keeps long runs and repeated regions linear in length.
-            let len = if next.distance == pos - at && self.bytes[pos] == self.bytes[at] {
-                next.len + 1
-            } else {
-                common(self.bytes, pos, at)
-            };
+            let len = common(self.bytes, pos, at);
             if len > *longest
                 && (len >= 3 || (len == 2 && (cost <= 4 || pos - at <= SHORT_DISTANCE)))
             {
@@ -229,7 +221,7 @@ impl<'a> Finder<'a> {
             }
             len >= NICE_LEN || pos + len == self.bytes.len()
         };
-        for (i, distance) in recent.into_iter().enumerate() {
+        for (i, &distance) in recent.iter().enumerate() {
             if pos >= distance && consider(pos - distance, 1 + i as i32, &mut longest) {
                 return;
             }
@@ -295,7 +287,7 @@ impl<'a> Finder<'a> {
 
     fn best(&self, pos: usize, recent: [usize; 4], search: Search) -> Match {
         let mut best = Match::default();
-        self.matches(pos, recent, 32, Match::default(), |len, distance, cost| {
+        self.matches(pos, &recent, 32, |len, distance, cost| {
             let score = (len as i32 - 1) * search.literal_bits - cost;
             if score > best.score {
                 best = Match {
@@ -381,259 +373,320 @@ pub(super) struct Prices {
     align: [u32; 256],
     literal: Vec<[u32; 256]>,
     mode: u8,
-    history: Vec<[usize; 4]>,
 }
 
 impl Prices {
-    pub(super) fn new(tables: &[Table], bytes: &[Table], mode: u8, parsed: &[Sequence]) -> Self {
-        let mut recent = RECENT;
-        let history = parsed
-            .iter()
-            .map(|s| {
-                let old = recent;
-                remember(&mut recent, s.distance as usize);
-                old
-            })
-            .collect();
+    pub(super) fn new(tables: &[Table], bytes: &[Table], mode: u8) -> Self {
+        // Values 16..63 have both direct and extended encodings. Price
+        // them once per model, outside the match-prefix loop.
+        let mut ml = prices(&tables[1], SEQUENCE_LOG);
+        for v in 16usize..64 {
+            let w = v.ilog2();
+            ml[v] = ml[v].min(ml[60 + w as usize] + BIT * w);
+        }
         Self {
             ll: prices(&tables[0], SEQUENCE_LOG),
-            ml: prices(&tables[1], SEQUENCE_LOG),
+            ml,
             distance: std::array::from_fn(|i| prices(&tables[2 + i], SEQUENCE_LOG)),
             align: prices(&tables[6], ALIGN_LOG),
             literal: bytes.iter().map(|t| prices(t, LITERAL_LOG)).collect(),
             mode,
-            history,
-        }
-    }
-}
-
-// The high half is the cost and the low half breaks ties by position.
-// Only complete groups of eight need sparse-table entries. At most two
-// partial groups are scanned at either end of a long length interval.
-const INF: u64 = u64::MAX;
-const GROUP: usize = 8;
-#[derive(Default)]
-struct Workspace {
-    suffix: Minima,
-    matches: Minima,
-    prefix: Vec<u32>,
-    literals: Vec<u8>,
-    hit: Vec<[(u32, u32); 2]>,
-    choice: Vec<u32>,
-}
-
-#[derive(Default)]
-struct Minima {
-    points: Vec<u64>,
-    levels: Vec<Vec<u64>>,
-}
-
-impl Minima {
-    fn reset(&mut self, n: usize) {
-        let groups = (n + 1) / GROUP;
-        reset(&mut self.points, n + 1, INF);
-        let count = groups.ilog2() as usize + 1;
-        while self.levels.len() < count {
-            self.levels.push(Vec::new());
-        }
-        // insert stops at the last level that fits the current group count.
-        for level in &mut self.levels[..count] {
-            reset(level, groups, INF);
         }
     }
 
-    fn insert(&mut self, i: usize, cost: u32) {
-        self.points[i] = (u64::from(cost) << 32) | i as u64;
-        if i.is_multiple_of(GROUP) && i + GROUP <= self.points.len() {
-            let j = i / GROUP;
-            let mut best = *self.points[i..i + GROUP].iter().min().unwrap();
-            self.levels[0][j] = best;
-            for level in 1..self.levels.len() {
-                if j + (1 << level) > self.levels[0].len() {
+    // Each sequence has exactly one literal-length symbol. Charging it
+    // an extra 2.5 bits favours longer copies and fewer decoder iterations.
+    pub(super) fn prefer_fewer_sequences(&mut self) {
+        for cost in &mut self.ll {
+            *cost += 5 * BIT / 2;
+        }
+    }
+
+    fn literal_length(&self, len: usize) -> u32 {
+        if len < 16 {
+            self.ll[len]
+        } else {
+            let w = len.ilog2();
+            self.ll[12 + w as usize] + BIT * w
+        }
+    }
+
+    fn match_length(&self, len: usize) -> u32 {
+        let v = len - 2;
+        if v < 64 {
+            return self.ml[v];
+        }
+        let w = v.ilog2();
+        self.ml[60 + w as usize] + BIT * w
+    }
+}
+
+// One path ending in a match per byte boundary, plus an open literal run.
+// Only the next NICE_LEN boundaries need full predictor state. Longer
+// matches jump directly to their endpoint and discard all shorter paths.
+#[derive(Clone, Copy)]
+struct Step {
+    cost: u32,
+    start: u32,
+    matched: u32,
+    recent: [u32; 4],
+    context: u32,
+}
+
+impl Step {
+    const EMPTY: Self = Self {
+        cost: u32::MAX,
+        start: 0,
+        matched: 0,
+        recent: [0; 4],
+        context: 0,
+    };
+
+    fn root() -> Self {
+        Self {
+            cost: 0,
+            recent: RECENT.map(|d| d as u32),
+            ..Self::EMPTY
+        }
+    }
+
+    fn literal(mut self, bytes: &[u8], i: usize, prices: &Prices) -> Self {
+        let mut b = bytes[i];
+        let row = match prices.mode {
+            super::POSITION => {
+                let lane = self.context & 3;
+                self.context += 1;
+                lane
+            }
+            super::PREVIOUS => {
+                let prev = self.context >> 30;
+                self.context = (self.context << 8) | u32::from(b);
+                prev
+            }
+            _ => {
+                let d = self.recent[0] as usize;
+                if prices.mode == DELTA && d <= i {
+                    b = b.wrapping_sub(bytes[i - d]);
+                }
+                0
+            }
+        };
+        self.cost += prices.literal[row as usize][b as usize];
+        self
+    }
+
+    // Close the literal run with each attainable match and relax the
+    // cost at its endpoint. A jump takes the longest offered match,
+    // breaking ties on cost just like a regular endpoint.
+    fn relax(
+        self,
+        bytes: &[u8],
+        i: usize,
+        prices: &Prices,
+        matches: &[(u32, u32)],
+        steps: &mut [Step; NICE_LEN],
+        jump: &mut Step,
+    ) {
+        let recent = self.recent.map(|d| d as usize);
+        let ll = i - self.start as usize;
+        let prefix = self.cost + prices.literal_length(ll);
+        let mut longest = 1;
+        let mut offer = |len: usize, d: usize| {
+            if len <= longest {
+                return;
+            }
+            let (code, width) = distance_code(recent, d);
+            let base = prefix
+                + BIT * width
+                + if code >= ALIGNED {
+                    prices.align[d & 15]
+                } else {
+                    0
+                };
+            let mut next = recent;
+            remember(&mut next, d);
+            let first = (longest + 1).max(if d <= SHORT_DISTANCE || code < 4 {
+                2
+            } else {
+                3
+            });
+            longest = len;
+            let row = usize::from(ll == 0);
+            let short = base + prices.distance[2 + row][code];
+            let normal = base + prices.distance[row][code];
+            let path = Step {
+                recent: next.map(|d| d as u32),
+                ..self
+            };
+            if len >= NICE_LEN {
+                let cost = normal + prices.match_length(len);
+                if len > jump.matched as usize || (len == jump.matched as usize && cost < jump.cost)
+                {
+                    *jump = Step {
+                        cost,
+                        matched: len as u32,
+                        ..path
+                    };
+                }
+                return;
+            }
+            // Test short prefixes individually. Beyond the direct
+            // length alphabet offer only the full match.
+            let mut update = |l: usize, cost| {
+                let step = &mut steps[(i + l) % NICE_LEN];
+                if cost < step.cost {
+                    *step = Step {
+                        cost,
+                        matched: l as u32,
+                        ..path
+                    };
+                }
+            };
+            for l in first..=len.min(64) {
+                let cost = if l < 4 { short } else { normal };
+                update(l, cost + prices.ml[l - 2]);
+            }
+            if len > 64 {
+                update(len, normal + prices.match_length(len));
+            }
+        };
+        for d in recent {
+            if d <= i && bytes[i] == bytes[i - d] {
+                let len = common(bytes, i, i - d);
+                offer(len, d);
+                if len >= NICE_LEN {
                     break;
                 }
-                best = best.min(self.levels[level - 1][j + (1 << (level - 1))]);
-                self.levels[level][j] = best;
             }
         }
-    }
-
-    fn range(&self, lo: usize, end: usize) -> u64 {
-        let a = lo.div_ceil(GROUP);
-        let b = end / GROUP;
-        if a >= b {
-            return *self.points[lo..end].iter().min().unwrap();
+        for &(len, d) in matches {
+            offer(len as usize, d as usize);
         }
-        let k = (b - a).ilog2() as usize;
-        let middle = self.levels[k][a].min(self.levels[k][b - (1 << k)]);
-        self.points[lo..a * GROUP]
-            .iter()
-            .chain(&self.points[b * GROUP..end])
-            .fold(middle, |best, &item| best.min(item))
     }
 }
 
-impl Finder<'_> {
-    // D[i] is the cheapest complete parse of the suffix at i. M[j] is
-    // the cheapest match starting at j, including D at its endpoint.
-    // D[i] = min_j LL(j-i) + prefix[j] - prefix[i] + M[j]. Inserting
-    // prefix[j] + M[j] lets each logarithmic length bucket use one RMQ.
-    // Recent offsets and context prices are frozen from the preceding
-    // pass. The chosen path is always recoded with its true history.
-    pub(super) fn reparse(&self, prices: &Prices, parsed: &[Sequence]) -> Vec<Sequence> {
+// A block owns this search cache across all its pricing passes.
+pub(super) struct Forward<'a> {
+    finder: &'a Finder<'a>,
+    trace: Vec<Sequence>,
+    cache: MatchCache,
+}
+
+// Cache increasing-length chain results, independent of recent offsets.
+// Limit the retained list to four pairs per input byte on average.
+struct MatchCache {
+    spans: Vec<(u32, u32)>,
+    pairs: Vec<(u32, u32)>,
+    used: usize,
+}
+
+impl MatchCache {
+    fn matches(&mut self, finder: &Finder<'_>, i: usize) -> &[(u32, u32)] {
+        let (start, end) = self.spans[i];
+        if start != NONE {
+            return &self.pairs[start as usize..end as usize];
+        }
+        self.pairs.truncate(self.used);
+        let start = self.used;
+        finder.matches(i, &[], finder.depth, |len, d, _| {
+            self.pairs.push((len as u32, d as u32));
+        });
+        if self.pairs.len() <= self.spans.len() * 4 {
+            self.used = self.pairs.len();
+            self.spans[i] = (start as u32, self.used as u32);
+        }
+        &self.pairs[start..]
+    }
+}
+
+impl<'a> Forward<'a> {
+    pub(super) fn new(finder: &'a Finder<'a>) -> Self {
+        let n = finder.bytes.len();
+        Self {
+            finder,
+            trace: vec![Sequence::literals(0); n + 1],
+            cache: MatchCache {
+                spans: vec![(NONE, 0); n],
+                pairs: Vec::with_capacity(n),
+                used: 0,
+            },
+        }
+    }
+
+    pub(super) fn reparse(&mut self, prices: &Prices) -> Vec<Sequence> {
         let _timer = encoder::REPARSE.time();
-        let n = self.bytes.len();
-        let mut scratch = DP.take();
-        let Workspace {
-            prefix,
-            literals,
-            suffix,
-            matches,
-            hit,
-            choice,
-        } = &mut scratch;
-        reset(prefix, 1, 0);
-        prefix.reserve(n);
-        literals.clear();
-        for (s, recent) in parsed.iter().zip(&prices.history) {
-            let start = prefix.len() - 1;
-            for i in start..start + (s.literals + s.matched) as usize {
-                let b = self.bytes[i];
-                let symbol = if prices.mode == DELTA && i >= recent[0] {
-                    b.wrapping_sub(self.bytes[i - recent[0]])
-                } else {
-                    b
+        let bytes = self.finder.bytes;
+        let n = bytes.len();
+        let mut steps = [Step::EMPTY; NICE_LEN];
+        let mut open = Step::root();
+        let mut best = open;
+        let mut i = 0;
+        loop {
+            // Once a boundary is reached, only its incoming sequence is
+            // needed to trace the path backwards at the end of the pass.
+            if best.cost != u32::MAX {
+                self.trace[i] = Sequence {
+                    literals: i as u32 - best.start - best.matched,
+                    matched: best.matched,
+                    distance: best.recent[0],
                 };
-                let model = context(prices.mode, literals.len(), literals);
-                prefix.push(prefix[i] + prices.literal[model][symbol as usize]);
-                if i - start < s.literals as usize {
-                    literals.push(b);
+            }
+            if i == n {
+                break;
+            }
+            let fresh = Step {
+                start: i as u32,
+                ..best
+            };
+            let alternatives = fresh.cost != u32::MAX && open.start != fresh.start;
+            let matches = self.cache.matches(self.finder, i);
+            let mut jump = Step::EMPTY;
+            open.relax(bytes, i, prices, matches, &mut steps, &mut jump);
+            if alternatives {
+                fresh.relax(bytes, i, prices, matches, &mut steps, &mut jump);
+            }
+            if jump.matched != 0 {
+                i += jump.matched as usize;
+                steps.fill(Step::EMPTY);
+                best = jump;
+                open = Step {
+                    start: i as u32,
+                    ..jump
+                };
+                continue;
+            }
+            open = open.literal(bytes, i, prices);
+            if alternatives {
+                let new = fresh.literal(bytes, i, prices);
+                if new.cost + prices.ll[1]
+                    < open.cost + prices.literal_length(i + 1 - open.start as usize)
+                {
+                    open = new;
                 }
             }
-        }
-        suffix.reset(n);
-        matches.reset(n);
-        // The distance row changes for a zero-length literal run. The
-        // interval minima hold the positive-run price and D[i] checks
-        // the zero-run alternative separately.
-        reset(hit, n + 1, [(0, 0); 2]);
-        reset(choice, n, 0);
-        let mut ml = [0; 64];
-        for (i, cost) in ml.iter_mut().enumerate() {
-            *cost = prices.ml[i];
-            if i >= 16 {
-                let w = i.ilog2();
-                *cost = (*cost).min(prices.ml[60 + w as usize] + BIT * w);
-            }
-        }
-        let mut bound = [u32::MAX; 22];
-        for w in (4..=20).rev() {
-            bound[w] = bound[w + 1].min(prices.ll[12 + w] + BIT * w as u32);
-        }
-        suffix.insert(n, 0);
-        let terminal = prefix[n] + prices.ml[0] + prices.distance[2][0];
-        matches.insert(n, terminal);
-        let mut cheapest = terminal;
-        let mut next = Match::default();
-        let mut i = n;
-        for (sequence, &recent) in parsed.iter().zip(&prices.history).rev() {
-            let start = i - (sequence.literals + sequence.matched) as usize;
-            while i > start {
-                i -= 1;
-                let mut score = [u32::MAX; 2];
-                let mut longest = Match::default();
-                self.matches(i, recent, self.depth, next, |len, distance, _| {
-                    let (code, width) = distance_code(recent, distance);
-                    let base = BIT * width
-                        + if code >= ALIGNED {
-                            prices.align[distance & 15]
-                        } else {
-                            0
-                        };
-                    let mut first =
-                        (longest.len + 1).max(if distance <= SHORT_DISTANCE || code < 4 {
-                            2
-                        } else {
-                            3
-                        });
-                    longest = Match {
-                        len,
-                        distance,
-                        score: 0,
-                    };
-                    while first <= len {
-                        let v = first - 2;
-                        let (edge, price, last) = if v < 64 {
-                            (suffix.points[i + first], ml[v], first)
-                        } else {
-                            let w = v.ilog2();
-                            let last = len.min((2 << w) + 1);
-                            (
-                                suffix.range(i + first, i + last + 1),
-                                prices.ml[60 + w as usize] + BIT * w,
-                                last,
-                            )
-                        };
-                        let cost = base + price + (edge >> 32) as u32;
-                        for (j, best) in score.iter_mut().enumerate() {
-                            let cost = cost + prices.distance[2 * usize::from(v < 2) + j][code];
-                            if cost < *best {
-                                *best = cost;
-                                hit[i][j] = (edge as u32 - i as u32, distance as u32);
-                            }
-                        }
-                        first = last + 1;
-                    }
-                });
-                next = longest;
-                let value = score[0].saturating_add(prefix[i]);
-                matches.insert(i, value);
-                cheapest = cheapest.min(value);
-                let ll = &prices.ll;
-                let mut best = score[1].saturating_add(prefix[i] + ll[0]);
-                choice[i] = i as u32;
-                let mut l = 1;
-                while l <= n - i {
-                    let (edge, price, last) = if l < 16 {
-                        (matches.points[i + l], ll[l], l)
-                    } else {
-                        let w = l.ilog2();
-                        if best <= cheapest.saturating_add(bound[w as usize]) {
-                            break;
-                        }
-                        let last = (n - i).min((2 << w) - 1);
-                        (
-                            matches.range(i + l, i + last + 1),
-                            ll[12 + w as usize] + BIT * w,
-                            last,
-                        )
-                    };
-                    let cost = ((edge >> 32) as u32).saturating_add(price);
-                    if cost < best {
-                        best = cost;
-                        choice[i] = edge as u32;
-                    }
-                    l = last + 1;
-                }
-                suffix.insert(i, best - prefix[i]);
-            }
+            i += 1;
+            best = std::mem::replace(&mut steps[i % NICE_LEN], Step::EMPTY);
         }
         let mut result = Vec::new();
-        let mut prev = 1;
-        while i < n {
-            let j = choice[i] as usize;
-            let (matched, distance) = hit[j][usize::from(i == j)];
-            if matched != 0 {
-                prev = distance;
-            }
+        let tail = n - open.start as usize;
+        if tail != 0
+            && open.cost + prices.literal_length(tail) + prices.ml[0] + prices.distance[2][0]
+                < best.cost
+        {
             result.push(Sequence {
-                literals: (j - i) as u32,
-                matched,
-                distance: prev,
+                literals: tail as u32,
+                matched: 0,
+                distance: open.recent[0],
             });
-            i = j + matched as usize;
+            i -= tail;
         }
-        DP.set(scratch);
+        while i != 0 {
+            let seq = self.trace[i];
+            debug_assert!(seq.matched >= 2);
+            result.push(seq);
+            i -= (seq.literals + seq.matched) as usize;
+        }
+        result.reverse();
         result
     }
 }
@@ -668,11 +721,7 @@ mod tests {
         let mut raw: Vec<u8> = (0..32).collect();
         raw.extend([0, 1]);
         let finder = Finder::new(&raw);
-        let seed = [Sequence {
-            literals: 34,
-            matched: 0,
-            distance: 1,
-        }];
+        let mut parser = Forward::new(&finder);
         let mut model = Prices {
             ll: [0; 256],
             ml: [0; 256],
@@ -680,16 +729,15 @@ mod tests {
             align: [0; 256],
             literal: vec![[8 * BIT; 256]],
             mode: super::super::DIRECT,
-            history: vec![RECENT],
         };
-        let pair = finder.reparse(&model, &seed);
+        let pair = parser.reparse(&model);
         assert_eq!(
             (pair[0].literals, pair[0].matched, pair[0].distance),
             (32, 2, 32)
         );
         model.align[0] = 10 * BIT;
         model.literal[0][0] = BIT;
-        let literals = finder.reparse(&model, &seed);
+        let literals = parser.reparse(&model);
         assert_eq!((literals[0].literals, literals[0].matched), (34, 0));
     }
 
@@ -703,18 +751,25 @@ mod tests {
     }
 
     #[test]
-    fn plz_suffix_minima_include_partial_groups_and_long_intervals() {
-        let n = 513;
-        let mut minima = Minima::default();
-        minima.reset(n);
-        for start in (0..=n).rev() {
-            let cost = ((start * 137 + start * start) % 89) as u32;
-            minima.insert(start, cost);
-            let mut best = INF;
-            for end in start..=n {
-                best = best.min(minima.points[end]);
-                assert_eq!(minima.range(start, end + 1), best);
-            }
+    fn plz_forward_cache_reuses_only_matches_from_the_same_block() {
+        let bytes = b"abcabcabxabcabcabcXabcabcabxabcabcabcY".repeat(90);
+        let finder = Finder::new(&bytes);
+        let mut parser = Forward::new(&finder);
+        for &i in &[0, 5, 14, 111, 34, 111, 884, 0, bytes.len() - 3] {
+            let expected = Forward::new(&finder).cache.matches(&finder, i).to_vec();
+            assert_eq!(parser.cache.matches(&finder, i), expected);
+        }
+        // Once the cache is full, transient searches must not overwrite
+        // previously saved spans or retain stale matches at the next byte.
+        let cached = parser.cache.matches(&finder, 14).to_vec();
+        parser.cache.used = bytes.len() * 4;
+        parser.cache.pairs.resize(parser.cache.used, (0, 0));
+        for i in [31, 32, 31] {
+            let expected = Forward::new(&finder).cache.matches(&finder, i).to_vec();
+            assert!(!expected.is_empty());
+            assert_eq!(parser.cache.matches(&finder, i), expected);
+            assert_eq!(parser.cache.spans[i].0, NONE);
+            assert_eq!(parser.cache.matches(&finder, 14), cached);
         }
     }
 }

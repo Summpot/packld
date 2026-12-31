@@ -53,7 +53,7 @@ impl Plan {
     // still be compressed and restored in place.
     pub fn data_sections(
         &mut self,
-        scope: &mut encoder::Scope<'_>,
+        pool: &encoder::Pool,
         bytes: &[u8],
         sections: &[Section],
         native: &NativeRanges,
@@ -135,7 +135,7 @@ impl Plan {
                         original
                     };
                     let compressed =
-                        blocks::compress(scope, input, self.target, Bcj::Off, self.decode_jobs);
+                        blocks::compress(pool, input, self.target, Bcj::Off, self.decode_jobs);
                     let last = stop == end;
                     let removed = if last {
                         remaining.raw_size - prefix
@@ -261,13 +261,17 @@ fn clamp_prefix_for_relocs(
 }
 
 fn pdata_delta(bytes: &mut [u8]) {
-    let (mut last_begin, mut last_unwind) = (0, 0);
+    // Consecutive functions usually start at the next 16-byte boundary.
+    // Rotate away the common two zero bits of aligned unwind RVAs while
+    // preserving flagged entries and backwards references verbatim.
+    let (mut predicted, mut last_unwind) = (0, 0);
     for tuple in bytes.as_chunks_mut::<12>().0 {
         let (begin, end, unwind) = (u32_le(tuple, 0), u32_le(tuple, 4), u32_le(tuple, 8));
-        put_u32(tuple, 0, begin.wrapping_sub(last_begin));
+        put_u32(tuple, 0, begin.wrapping_sub(predicted));
         put_u32(tuple, 4, end.wrapping_sub(begin));
-        put_u32(tuple, 8, unwind.wrapping_sub(last_unwind));
-        (last_begin, last_unwind) = (begin, unwind);
+        put_u32(tuple, 8, unwind.wrapping_sub(last_unwind).rotate_right(2));
+        predicted = end.wrapping_add(15) & !15;
+        last_unwind = unwind;
     }
 }
 
@@ -277,8 +281,7 @@ pub(super) struct Relocations {
     pub count: usize,
 }
 
-// Omit restored DIR64 slots from the loader's table. Encode their sorted
-// RVA gaps in base 128 so dense pointer arrays cost one byte per slot.
+// Omit restored DIR64 slots from the loader's table.
 pub(super) fn relocations(table: &[u8], plan: &Plan) -> Option<Relocations> {
     let mut native = Vec::new();
     let mut slots = Vec::new();
@@ -334,20 +337,51 @@ pub(super) fn relocations(table: &[u8], plan: &Plan) -> Option<Relocations> {
         put_u32(&mut native, 4, 8);
     }
     slots.sort_unstable();
-    let mut replay = Vec::new();
-    let mut last = 0;
-    for &rva in &slots {
-        let mut gap = rva - last;
-        while gap >= 128 {
-            replay.push(gap as u8 | 128);
-            gap >>= 7;
-        }
-        replay.push(gap as u8);
-        last = rva;
-    }
     Some(Relocations {
         native,
-        replay,
+        replay: encode_gaps(&slots),
         count: slots.len(),
     })
+}
+
+// A positive ULEB128 is a single gap. Zero introduces a count and
+// stride, so even a long pointer array takes just a few bytes. Encode
+// a duplicate RVA as a run of stride zero to preserve all additions.
+fn encode_gaps(mut slots: &[u32]) -> Vec<u8> {
+    let mut replay = Vec::new();
+    let mut emit = |mut value: u32| {
+        while value >= 128 {
+            replay.push(value as u8 | 128);
+            value >>= 7;
+        }
+        replay.push(value as u8);
+    };
+    let mut last = 0;
+    while let Some(&first) = slots.first() {
+        let gap = first - last;
+        let count = 1 + slots.windows(2).take_while(|w| w[1] - w[0] == gap).count();
+        if gap == 0 || count >= 3 {
+            emit(0);
+            emit(count as u32);
+            emit(gap);
+        } else {
+            for _ in 0..count {
+                emit(gap);
+            }
+        }
+        last = slots[count - 1];
+        slots = &slots[count..];
+    }
+    replay
+}
+
+#[test]
+fn pe_replay_encodes_strides_and_preserves_duplicate_slots() {
+    let dense: Vec<_> = (1..=98304).map(|i| i * 8).collect();
+    assert_eq!(encode_gaps(&dense), [0, 0x80, 0x80, 6, 8]);
+    assert_eq!(
+        encode_gaps(&[1, 2, 2, 130, 258, 386, 393]),
+        [1, 1, 0, 1, 0, 0, 3, 0x80, 1, 7]
+    );
+    assert!(encode_gaps(&[]).is_empty());
 }

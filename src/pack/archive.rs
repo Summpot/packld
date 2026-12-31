@@ -170,7 +170,7 @@ impl Output {
 }
 
 pub fn transform<'a>(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     input: impl ReadRef<'a>,
     policy: &Policy,
 ) -> Result<Output> {
@@ -235,22 +235,23 @@ pub fn transform<'a>(
     if !members.iter().any(|member| member.data.is_some()) {
         return Ok(out);
     }
-    let edits = encoder::par_map(scope, &members, &|scope, member| {
-        let Some(data) = member.data else {
-            return Ok(None);
-        };
-        super::object(
-            scope,
-            data,
-            &Policy {
-                member_offset: member.offset,
-                ..*policy
-            },
-        )
-        .with_context(|| format!("archive member {}", String::from_utf8_lossy(member.name)))
-    })
-    .into_iter()
-    .collect::<Result<Vec<_>>>()?;
+    let edits = pool
+        .map(&members, |member| {
+            let Some(data) = member.data else {
+                return Ok(None);
+            };
+            super::object(
+                pool,
+                data,
+                &Policy {
+                    member_offset: member.offset,
+                    ..*policy
+                },
+            )
+            .with_context(|| format!("archive member {}", String::from_utf8_lossy(member.name)))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     if edits.iter().all(Option::is_none) {
         return Ok(out);
     }
@@ -368,15 +369,15 @@ mod tests {
             bytes: 0,
             reads: 0,
         });
-        let mut scope = encoder::Scope::global();
-        let result = transform(&mut scope, &cache, &policy).unwrap();
+        let pool = encoder::pool(1, false);
+        let result = transform(&pool, &cache, &policy).unwrap();
         assert!(result.bitcode && result.patches.is_empty());
         let meter = cache.into_inner();
         assert!(meter.reads < 64 && meter.bytes < bytes.len() / 4);
         let mut copy = Vec::new();
         result.write_to(Cursor::new(&bytes), &mut copy).unwrap();
         assert_eq!(copy, bytes);
-        assert!(transform(&mut scope, &bytes[..bytes.len() - 2], &policy).is_err());
+        assert!(transform(&pool, &bytes[..bytes.len() - 2], &policy).is_err());
         assert!(
             result
                 .write_to(Cursor::new(&bytes[..bytes.len() - 2]), &mut io::sink())

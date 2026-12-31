@@ -800,7 +800,9 @@ fn pe_decode_jobs_respect_tls_and_native_prefix() {
         let payload = data.data().unwrap();
         let mut pos = 0;
         let mut has_stored_block = false;
-        let block_size = if cap == 1 { 1 << 20 } else { 1 << 18 };
+        // The 10 MiB section supplies two full 512 KiB blocks per job
+        // at the eight-job cap, and 1 MiB blocks for one or two jobs.
+        let block_size = if cap == 8 { 1 << 19 } else { 1 << 20 };
         while pos + 8 <= payload.len() {
             let word = |p| u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
             let (stored, raw) = (word(pos) & 0x7fff_ffff, word(pos + 4));

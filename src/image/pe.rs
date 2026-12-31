@@ -2,7 +2,7 @@ mod assets;
 mod loader;
 mod restore;
 
-use super::{CODE_BLOCK_SIZE, CodeStats, blocks};
+use super::{CodeStats, blocks};
 use crate::{codec::encoder, config::Config, pack::Target};
 use anyhow::{Result, ensure};
 use object::pe::*;
@@ -67,7 +67,7 @@ fn overlaps(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool 
 }
 
 pub fn pack(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     bytes: &[u8],
     config: &Config,
     plain_assets: bool,
@@ -250,23 +250,19 @@ pub fn pack(
     // TLS callbacks and DLL entries run under the loader lock. Never wait
     // for worker threads there. Also keep exported EXEs serial since a DLL
     // may call an export on thread attach before .text has been restored.
-    let decode_jobs = if !orig_tls_cbs.is_empty()
+    let serial = !orig_tls_cbs.is_empty()
         || u16_le(bytes, coff_off + 18) & IMAGE_FILE_DLL != 0
         || dir(0).0 != 0
-    {
-        1
-    } else {
-        // Amortize thread startup across at least four full blocks per job.
-        config
-            .decode_jobs
-            .min((text_bytes.len() / (4 * CODE_BLOCK_SIZE)).max(1))
-    };
-
-    let assets = if plain_assets && decode_jobs > 1 {
+        || config.decode_jobs == 1;
+    let assets = if !serial && plain_assets {
         assets::find(bytes, &sections, image_base).unwrap_or_default()
     } else {
         assets::Batch::default()
     };
+    // Count only records validated in the linked image. An archive can
+    // contain many more assets than the native linker actually extracted.
+    let cap = if serial { 1 } else { config.decode_jobs };
+    let block_jobs = assets.jobs(text_bytes.len(), cap);
 
     // Collect existing IMAGE_IMPORT_DESCRIPTORs (20 bytes each, excluding null terminator).
     let (imp_rva, imp_size) = dir(1);
@@ -303,9 +299,9 @@ pub fn pack(
         None
     };
 
-    let code = blocks::compress(scope, text_bytes, target, config.bcj, decode_jobs);
+    let code = blocks::compress(pool, text_bytes, target, config.bcj, block_jobs);
     let (bcj_blocks, bcj_saved) = (code.bcj_blocks, code.bcj_saved);
-    let mut plan = restore::Plan::new(text, prefix, code, target, decode_jobs, file_align);
+    let mut plan = restore::Plan::new(text, prefix, code, target, block_jobs, file_align);
     let mut layout = if section_align == PAGE_SIZE
         && file_align <= PAGE_SIZE
         && let Some(ranges) =
@@ -321,10 +317,14 @@ pub fn pack(
         }) {
             return Ok(None);
         }
-        plan.data_sections(scope, bytes, &sections, &ranges, reloc_table, dir(3))?
+        plan.data_sections(pool, bytes, &sections, &ranges, reloc_table, dir(3))?
     } else {
         sections.clone()
     };
+    // Large linked data tables can dominate a small executable. Count
+    // them only after the savings and loader-page checks have succeeded.
+    let image_bytes = plan.descriptors.iter().map(|d| d.raw_size as usize).sum();
+    let (assets, decode_jobs) = assets.schedule(image_bytes, cap);
     let mut patched_reloc = None;
     let mut reloc_count = 0;
     let mut replay = Vec::new();
@@ -336,7 +336,7 @@ pub fn pack(
         replay = relocs.replay;
         patched_reloc = Some(relocs.native);
     }
-    let stub = target.stub();
+    let stub = target.stub(decode_jobs > 1);
     let stub_tls_off = stub.tls_offset.expect("PE stub must expose tls_offset");
 
     // Layout new RVAs after all existing sections.
@@ -486,7 +486,6 @@ pub fn pack(
     // Patch StubConfig in .pkstub.
     let mut pkstub = stub.bytes.to_vec();
     let cfg_rva = pkstub_rva + stub.cfg_offset;
-    // The single-worker x64 stub reads only the common 36-byte prefix.
     // Keep the field order in sync with PackldStubConfig in stub_common.h.
     let fields = [
         cfg_rva,
@@ -520,7 +519,6 @@ pub fn pack(
     let first_data_off = align_up(new_hdr_end.max(size_of_headers), file_align);
 
     // Each restore descriptor owns a distinct section of the final layout.
-    // The worker stub reserves one block cursor per possible PE section.
     if new_sec_count > 96
         || plan.descriptors.len() > num_sections
         || first_data_off > sections[0].virtual_addr
@@ -696,7 +694,7 @@ pub fn pack(
         bcj_blocks,
         bcj_saved,
         parallel_assets: assets.count,
-        raw: plan.descriptors.iter().map(|d| u64::from(d.raw_size)).sum(),
+        raw: image_bytes as u64,
         prefix,
         packed: payload_size as u64,
         saved: (bytes.len() - out.len()) as u64,

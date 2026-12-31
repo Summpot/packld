@@ -7,7 +7,7 @@ fn pack(
     bcj: Bcj,
 ) -> Result<Option<(Vec<u8>, CodeStats)>> {
     super::pack(
-        &mut encoder::Scope::global(),
+        &encoder::pool(1, false),
         bytes,
         has_runtime,
         code_prefix,
@@ -114,7 +114,10 @@ fn only_compress_pages_after_the_last_native_write() {
         assert_eq!(u32_le(&out, tail), PT_LOAD);
         assert_eq!(u32_le(&out, tail + 4), PF_R);
         assert_eq!(u64_le(&out, tail + 32), 0);
-        assert_eq!(u64_le(&out, tail + 16), u64_le(&out, rx + 40));
+        assert_eq!(
+            u64_le(&out, tail + 16),
+            u64_le(&out, rx + 40).next_multiple_of(page as u64)
+        );
         assert_eq!(
             u64_le(&out, tail + 16) + u64_le(&out, tail + 40),
             LEN as u64
@@ -203,10 +206,81 @@ fn a_partial_first_page_is_preserved_and_a_shared_last_page_is_rejected() {
     assert_eq!(u64_le(&out, 24), 0x2000);
     assert_eq!(&out[0x500..0x1000], &bytes[0x500..0x1000]);
     let rx = find_header(&out, PT_LOAD, PF_R | PF_X);
-    assert_eq!((0x500 + u64_le(&out, rx + 32)) % 4096, 0);
+    let payload_end = 0x500 + u64_le(&out, rx + 32);
+    let table = find_header(&out, PT_PHDR, PF_R);
+    assert_eq!(table as u64, payload_end);
+    assert_eq!(u64_le(&out, table + 16) % 4096, payload_end % 4096);
+    assert_eq!(
+        u64_le(&out, rx + 56 + 16),
+        0x1000 + payload_end.next_multiple_of(4096)
+    );
     let next = u64_le(&out, find_header(&out, PT_LOAD, PF_R | PF_W) + 8);
     assert_eq!(next + stats.saved, (LEN - 0x100) as u64);
     assert_eq!(&out[next as usize..], &bytes[LEN - 0x100..]);
+}
+
+#[test]
+fn a_trailing_abi_note_keeps_its_page_without_pinning_the_whole_load() {
+    let mut bytes = image(EM_X86_64, 4096);
+    let half = LEN / 2;
+    let note = EXTRA + 56;
+    bytes[56..58].copy_from_slice(&3u16.to_le_bytes());
+    put_u64(&mut bytes, LOAD + 32, half as u64);
+    put_u64(&mut bytes, LOAD + 40, half as u64);
+    let tail = LEN - 4096;
+    let start = tail + 0x810;
+    for (off, kind, begin, size) in [
+        (EXTRA, PT_LOAD, half, start + 32 - half),
+        (note, PT_NOTE, start, 32),
+    ] {
+        put_u32(&mut bytes, off, kind);
+        put_u32(&mut bytes, off + 4, PF_R);
+        put_u64(&mut bytes, off + 8, begin as u64);
+        put_u64(&mut bytes, off + 16, (begin + 4096) as u64);
+        put_u64(&mut bytes, off + 32, size as u64);
+        put_u64(&mut bytes, off + 40, size as u64);
+        put_u64(&mut bytes, off + 48, 4096);
+    }
+    bytes[tail..start + 32].fill(0x71);
+    let (out, stats) = pack(&bytes, false, 0, Bcj::Auto).unwrap().unwrap();
+    assert_eq!(stats.raw as usize, tail - 4096);
+    let note_out = find_header(&out, PT_NOTE, PF_R);
+    let last = note_out - 56;
+    let first = last - 56;
+    assert_eq!(u32_le(&out, last), PT_LOAD);
+    assert_eq!(u32_le(&out, last + 4), PF_R);
+    assert_eq!(u64_le(&out, last + 16) as usize, tail + 4096);
+    assert_eq!(u64_le(&out, last + 32), 0x830);
+    assert_eq!(u64_le(&out, first + 40) as usize, tail - half);
+    let offset = u64_le(&out, last + 8) as usize;
+    assert_eq!(offset + stats.saved as usize, tail);
+    assert_eq!(u64_le(&out, note_out + 8) as usize, offset + 0x810);
+    assert_eq!(u64_le(&out, note_out + 16) as usize, start + 4096);
+    assert_eq!(&out[offset..], &bytes[tail..]);
+
+    // Include PT_NULL padding to reach the minimum code size. Leave
+    // exactly one page after the stub, a repeat block and the headers.
+    // A further PT_LOAD for the note would lose that page.
+    let mut tight = bytes.clone();
+    let prefix = 4 * 4096;
+    let headers = 224u16;
+    tight[56..58].copy_from_slice(&headers.to_le_bytes());
+    let raw = (Target::LinuxX64.stub(false).bytes.len() + 16).next_multiple_of(8)
+        + usize::from(headers + 3) * 56
+        + 4096;
+    for field in [32, 40] {
+        put_u64(&mut tight, LOAD + field, (prefix + raw) as u64);
+    }
+    let (out, stats) = pack(&tight, false, prefix, Bcj::Auto).unwrap().unwrap();
+    assert_eq!(stats.raw as usize, raw);
+    assert_eq!(stats.saved, 4096);
+    assert_eq!(u16_le(&out, 56), headers + 3);
+    assert_eq!(&out[half - 4096..], &tight[half..]);
+
+    // An ambiguous file-to-VA mapping still excludes the read-only load.
+    put_u64(&mut bytes, note + 16, (start + 4100) as u64);
+    let (_, stats) = pack(&bytes, false, 0, Bcj::Auto).unwrap().unwrap();
+    assert_eq!(stats.raw as usize, half - 4096);
 }
 
 #[test]
@@ -281,7 +355,7 @@ fn separate_readonly_load_keeps_loader_pages_in_either_file_order() {
         );
         assert_eq!(stats.saved as usize, LEN - out.len());
         let entry = u64_le(&out, 24) as usize;
-        let stub = stats.target.stub();
+        let stub = stats.target.stub(false);
         let cfg = rx_off + (entry - rx_start) + stub.cfg_offset;
         assert_eq!(u64_le(&out, cfg), crate::image::STUB_MAGIC);
         assert_eq!(

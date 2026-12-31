@@ -81,8 +81,18 @@ impl Target {
         })
     }
 
-    pub fn stub(self) -> Stub {
+    pub fn stub(self, parallel: bool) -> Stub {
         let (range, cfg_offset, tls_offset) = match self {
+            Self::WindowsX64 if !parallel => (
+                X86_64_WINDOWS_PLZ_SERIAL,
+                X86_64_WINDOWS_PLZ_SERIAL_CFG,
+                Some(X86_64_WINDOWS_PLZ_SERIAL_TLS),
+            ),
+            Self::WindowsArm64 if !parallel => (
+                AARCH64_WINDOWS_PLZ_SERIAL,
+                AARCH64_WINDOWS_PLZ_SERIAL_CFG,
+                Some(AARCH64_WINDOWS_PLZ_SERIAL_TLS),
+            ),
             Self::WindowsX64 => (
                 X86_64_WINDOWS_PLZ_STUB,
                 X86_64_WINDOWS_PLZ_STUB_CFG,
@@ -252,18 +262,14 @@ pub fn possible<'a>(
     }
 }
 
-pub fn object(
-    scope: &mut encoder::Scope<'_>,
-    bytes: &[u8],
-    policy: &Policy,
-) -> Result<Option<Changed>> {
+pub fn object(pool: &encoder::Pool, bytes: &[u8], policy: &Policy) -> Result<Option<Changed>> {
     if policy.data == Data::Off || bytes.len() < policy.min_bytes {
         return Ok(None);
     }
     match Target::detect(bytes) {
-        Some(Target::LinuxX64 | Target::LinuxArm64) => elf::transform(scope, bytes, policy),
+        Some(Target::LinuxX64 | Target::LinuxArm64) => elf::transform(pool, bytes, policy),
         Some(target @ (Target::WindowsX64 | Target::WindowsArm64)) => {
-            coff::transform(scope, bytes, target, policy)
+            coff::transform(pool, bytes, target, policy)
         }
         _ => Ok(None),
     }

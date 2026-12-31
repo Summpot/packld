@@ -23,6 +23,11 @@ def find_lld():
 def decoder_sizes(build):
     """Count live code and constants without headers, alignment or shared helpers."""
     ranges = (build / "ranges.rs").read_text()
+
+    def stub_size(tag):
+        match = re.search(rf"const {tag}: .* = (\d+)\.\.(\d+);", ranges)
+        return int(match[2]) - int(match[1]) if match else 0
+
     lld = find_lld()
     results = {}
     with tempfile.TemporaryDirectory(prefix="packld-sizes-") as tmp:
@@ -41,12 +46,14 @@ def decoder_sizes(build):
                         name = fields[-1].split(".")
                         if len(name) >= 2 and not name[0] and name[1] in sections:
                             sections[name[1]] += int(fields[2], 16)
-                tag = key.replace("-", "_").upper() + "_STUB"
-                match = re.search(rf"const {tag}: .* = (\d+)\.\.(\d+);", ranges)
-                if not match or not sections["text"]:
+                tag = key.replace("-", "_").upper()
+                size = stub_size(tag + "_STUB")
+                if not size or not sections["text"]:
                     raise ValueError(f"missing linked sections for {key}")
                 results[key] = {**sections, "decoder": sum(sections.values()),
-                                "stub": int(match[2]) - int(match[1])}
+                                "stub": size}
+                if serial := stub_size(tag + "_SERIAL"):
+                    results[key]["serial_stub"] = serial
     return results
 
 

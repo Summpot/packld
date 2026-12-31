@@ -7,10 +7,11 @@ extern IMAGE_DOS_HEADER __ImageBase;
 
 // Keep the pointer table in Stage B. The three marked records go through
 // Stage A, with enough incompressible bytes to occupy multiple source pages.
+// Match Clang's 16-byte alignment for vector loads from large extern arrays.
 __asm__(".section .text$pad,\"xr\"\n"
-        ".globl pad\npad: .fill 2097152,1,0x33\n"
+        ".p2align 4\n.globl pad\npad: .fill 2097152,1,0x33\n"
         ".section .rdata$refs,\"dr\"\n"
-        ".p2align 3\n.globl refs\nrefs:\n"
+        ".p2align 4\n.globl refs\nrefs:\n"
         ".rept 98304\n.quad pad\n.endr\n"
         ".section .packld.a,\"dr\"\n"
         ".globl a\na: .incbin \"noise.bin\"\n.fill 131072,1,0x41\n"

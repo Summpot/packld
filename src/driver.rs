@@ -138,7 +138,7 @@ impl Staging<'_> {
 }
 
 fn prepare(
-    scope: &mut encoder::Scope<'_>,
+    pool: &encoder::Pool,
     input: &Input,
     plan: &Plan,
     config: &Config,
@@ -161,7 +161,7 @@ fn prepare(
         let archive = bytes.starts_with(b"!<arch>\n");
         if archive && !skip {
             let result =
-                pack::archive::transform(scope, &object::read::ReadCache::new(&mut file), &policy)?;
+                pack::archive::transform(pool, &object::read::ReadCache::new(&mut file), &policy)?;
             return stage_archive(staging, input, file, result, stable_path);
         }
         if !bytes.starts_with(b"!<thin>\n")
@@ -208,7 +208,7 @@ fn prepare(
         skip = false;
     }
     if !skip && buf.starts_with(b"!<arch>\n") {
-        let archive = pack::archive::transform(scope, buf.as_slice(), &policy)?;
+        let archive = pack::archive::transform(pool, buf.as_slice(), &policy)?;
         return stage_archive(
             staging,
             input,
@@ -225,7 +225,7 @@ fn prepare(
     };
     // Flush each transformed input on its own worker. A large link should not
     // have to retain every rewritten archive in memory until the last finishes.
-    if !skip && let Some(change) = pack::object(scope, &buf, &policy)? {
+    if !skip && let Some(change) = pack::object(pool, &buf, &policy)? {
         result.stats = change.stats;
         result.replacement = Some(stage_input(staging.path()?, input, |out| {
             out.write_all(&change.bytes)
@@ -445,16 +445,16 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
         dir: OnceLock::new(),
     };
     let mut pdb = None;
+    let pool = encoder::pool(config.jobs, config.trace);
     if !config.disabled && !plan.query {
         if !plan.inputs.is_empty() {
-            let pool = encoder::pool(config.jobs, config.trace);
-            let mut scope = pool.scope();
-            let prepared = encoder::par_map(&mut scope, &plan.inputs, &|scope, input| {
-                prepare(scope, input, &plan, &config, &staging)
-                    .with_context(|| format!("preparing {}", input.path.display()))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+            let prepared = pool
+                .map(&plan.inputs, |input| {
+                    prepare(&pool, input, &plan, &config, &staging)
+                        .with_context(|| format!("preparing {}", input.path.display()))
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
             let detected = prepared.iter().find_map(|p| p.target);
             let mut redundant_names = Vec::new();
             for (input, prepared) in plan.inputs.iter().zip(prepared) {
@@ -627,7 +627,8 @@ pub fn run(argv0: OsString, mut original: Vec<OsString>) -> Result<ExitStatus> {
             && config.code != Code::Off
         {
             let img_start = Instant::now();
-            if let Some(code_stats) = image::pack_image(&plan.output, &config, &stats, flavor)?
+            if let Some(code_stats) =
+                image::pack_image(&pool, &plan.output, &config, &stats, flavor)?
                 && config.trace
             {
                 eprintln!(

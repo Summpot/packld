@@ -31,7 +31,7 @@ Each literal length symbol counts as a token. A phrase consumes one token regard
 | `53` | Position | `i & 3` |
 | `54` | Previous byte in the same lane | `literal[i - 4] >> 6`, or 0 for the first four literals |
 
-All four modes stage literals at the end of the output buffer and decode four literals at a time with SIMD. Here `i` is the ordinal in the literal stream. Matches consume no literal positions. A residual is the difference modulo 256 from the byte at the most recent match distance. The prediction is zero when the source precedes the start of the block. Update recent distances only after emitting the literals.
+All four modes stage literals at the end of the output buffer and decode them in groups of four. Here `i` is the ordinal in the literal stream. Matches consume no literal positions. A residual is the difference modulo 256 from the byte at the most recent match distance. The prediction is zero when the source precedes the start of the block. Update recent distances only after emitting the literals.
 
 ## Models
 
@@ -90,14 +90,14 @@ A literal length symbol `s >= 33` starts a phrase at dictionary word `s - 33`. E
 
 ## Storage and parsing
 
-SSE4.1 and NEON kernels decode groups of four staged literals. A four-bit mask identifies lanes that need a refill. A shuffle distributes the selected words from an eight-byte load and the cursor advances by twice the population count. The state trailer supplies readable lookahead. The scalar path handles tails and x86-64 processors without SSSE3, SSE4.1 and POPCNT.
+The decoder stages four literals at a time. On x86-64 the four rANS states use independent integer multiplies and table loads. On AArch64 a NEON shuffle distributes refill words to the lanes selected by a four-bit mask. The state trailer supplies readable lookahead. Both architectures finish partial groups with scalar operations.
 
-The decoder uses stack-resident tables and needs no heap allocation. PE kernels probe guard pages. Every target uses the same full PLZ decoder.
+Each PLZ decoder uses stack-resident tables. PE kernels probe guard pages before touching the model area. Residual prediction uses a 16-byte vector when the predictor lies entirely before the literal run and the write cannot overwrite unread literals. Short overlapping matches double their initialized prefix until they can use full-width copies.
 
-The encoder seeds its models with a lazy parse. Sparse matches and trivial parses skip backward search. The backward search follows up to 128 links per chain for inputs up to 64 KiB, and 64 for longer inputs. To justify a second pass, the first must reduce the smallest serialized size by at least 1% for blocks up to 64 KiB, 1/28 for blocks through 512 KiB, or 1/16 for larger blocks.
+The encoder seeds the models with a lazy parse. Sparse matches and trivial parses can skip the forward search. Hash chains have a depth limit of 128 for inputs up to 64 KiB and 64 for larger blocks. Two-byte matches are eligible at recent distances or within 1,024 bytes. The search caches increasing-length matches independently of recent offsets, retaining at most four pairs per input byte on average.
 
-Each backward pass freezes the preceding parse's recent offsets and normalized prices in units of 1/64 bit. The match finder considers two-byte matches at recent distances or within 1,024 bytes. Distance prices include the selected row, raw bits and alignment symbol.
+Each forward pass uses the preceding parse's normalized symbol prices in units of 1/64 bit. At a byte boundary the encoder compares the cheapest path ending in a match with an open literal run. Each path maintains its own recent offsets and literal context. The price of closing a run includes its length, the chosen distance row, extra bits, alignment symbol and match length. Only the next 128 positions retain full path state. Earlier positions retain the incoming sequence for backtracking. A match of at least 128 bytes jumps directly to the longest endpoint and clears the window.
 
-For a literal run from `i` to `j`, the suffix cost is the literal prefix-sum difference plus the run length price and the cheapest match at `j` including its own suffix. Empty runs have a separate distance model. Range minima cover each extended length bucket. The encoder serializes each candidate with its actual history.
+The encoder serializes each new parse before updating the model. It stops on an unchanged parse or after six passes. From the second pass onward, continuing requires a reduction of at least eight bytes and 0.25% of the previous minimum. For blocks with many short matches the encoder also tries a final pass that charges an extra 2.5 bits per sequence to reduce decoder iterations.
 
 All parses of an independent block share one size budget. The encoder considers streams up to 0.5% larger than the smallest aligned stream, rounding the allowance down to whole eight-byte units. It scores candidates using aligned size, sequence and literal work, and table setup. The size floor for further searches always comes from the smallest stream.

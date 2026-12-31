@@ -43,10 +43,12 @@ fn compile_unit(
     out_obj: &Path,
     extra_flags: &[&str],
 ) {
-    let opt = if matches!(src, "runtime/plz.c" | "runtime/bcj.c") {
-        "-O2"
-    } else {
-        "-Oz"
+    let opt = match src {
+        // Keep the x86-64 hot loops inline without expanding the short
+        // copy tails and table builders in every embedded decoder.
+        "runtime/plz.c" | "runtime/bcj.c" if arch == "x86_64" => "-Os",
+        "runtime/plz.c" | "runtime/bcj.c" => "-O2",
+        _ => "-Oz",
     };
     let mut cc = Command::new(tc.clang);
     cc.arg(format!("--target={triple}"))
@@ -94,6 +96,7 @@ fn build_stub(
     out: &Path,
     arch: &str,
     os: &str,
+    serial: bool,
 ) -> (Vec<u8>, usize, Option<usize>) {
     let triple = format!("{arch}-unknown-linux-gnu");
     let mut cflags = vec![
@@ -123,28 +126,37 @@ fn build_stub(
         stub_flags.push("-mgeneral-regs-only");
     }
 
+    let suffix = if serial { "-serial" } else { "" };
     let stub_src = if os == "windows" {
+        stub_flags.push(if serial {
+            "-DPACKLD_PARALLEL=0"
+        } else {
+            "-DPACKLD_PARALLEL=1"
+        });
         "runtime/stub_pe.c"
     } else {
         "runtime/stub_elf.c"
     };
     let dec_src = "runtime/plz.c";
-    let stub_obj = out.join(format!("{arch}-{os}-plz-stub.o"));
+    let stub_obj = out.join(format!("{arch}-{os}-plz-stub{suffix}.o"));
     let dec_obj = out.join(format!("{arch}-{os}-plz-dec.o"));
     let bcj_obj = out.join(format!("{arch}-{os}-plz-bcj.o"));
-    let linked = out.join(format!("{arch}-{os}-plz-stub.elf"));
+    let linked = out.join(format!("{arch}-{os}-plz-stub{suffix}.elf"));
 
     compile_unit(tc, &triple, arch, "stub", stub_src, &stub_obj, &stub_flags);
-    compile_unit(tc, &triple, arch, "stub", dec_src, &dec_obj, &cflags);
-    compile_unit(
-        tc,
-        &triple,
-        arch,
-        "stub",
-        "runtime/bcj.c",
-        &bcj_obj,
-        &cflags,
-    );
+    // Both PE variants use the same decoder and BCJ object files.
+    if !serial {
+        compile_unit(tc, &triple, arch, "stub", dec_src, &dec_obj, &cflags);
+        compile_unit(
+            tc,
+            &triple,
+            arch,
+            "stub",
+            "runtime/bcj.c",
+            &bcj_obj,
+            &cflags,
+        );
+    }
     let entry = if os == "windows" {
         "packld_pe_entry"
     } else {
@@ -346,17 +358,23 @@ fn main() {
                 writeln!(ranges, "const {name}: &[(usize, usize)] = &{pieces:?};").unwrap();
             }
 
-            let (blob, cfg_off, tls_off) = build_stub(&tc, &out, arch, os);
-            let name = format!("{arch}_{os}_PLZ_STUB").to_ascii_uppercase();
-            let (start, end) = bundle.append(&blob);
-            writeln!(
-                ranges,
-                "const {name}: std::ops::Range<usize> = {start}..{end};"
-            )
-            .unwrap();
-            writeln!(ranges, "const {name}_CFG: usize = {cfg_off};").unwrap();
-            if let Some(tls) = tls_off {
-                writeln!(ranges, "const {name}_TLS: usize = {tls};").unwrap();
+            for serial in [false, true] {
+                if serial && os != "windows" {
+                    continue;
+                }
+                let (blob, cfg_off, tls_off) = build_stub(&tc, &out, arch, os, serial);
+                let kind = if serial { "SERIAL" } else { "STUB" };
+                let name = format!("{arch}_{os}_PLZ_{kind}").to_ascii_uppercase();
+                let (start, end) = bundle.append(&blob);
+                writeln!(
+                    ranges,
+                    "const {name}: std::ops::Range<usize> = {start}..{end};"
+                )
+                .unwrap();
+                writeln!(ranges, "const {name}_CFG: usize = {cfg_off};").unwrap();
+                if let Some(tls) = tls_off {
+                    writeln!(ranges, "const {name}_TLS: usize = {tls};").unwrap();
+                }
             }
         }
     }
